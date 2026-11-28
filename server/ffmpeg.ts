@@ -1,0 +1,592 @@
+import { execFile } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { promisify } from 'util';
+import {
+  computePersonCropPlan,
+  createDefaultSplitScreenConfig,
+} from './splitScreen.ts';
+import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
+import type {
+  AspectRatio,
+  FramingMode,
+  SplitScreenConfig,
+  SubtitleStyle,
+  TranscriptSegment,
+} from './types.ts';
+
+const execFileAsync = promisify(execFile);
+
+const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
+const FFPROBE_PATH = process.env.FFPROBE_PATH || '/usr/bin/ffprobe';
+
+export interface VideoProbeResult {
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  videoCodec: string;
+  audioCodec: string;
+  hasAudio: boolean;
+}
+
+function parseFps(rateStr?: string): number {
+  if (!rateStr) return 30;
+  const parts = rateStr.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (den > 0 && Number.isFinite(num)) {
+      return Math.round((num / den) * 100) / 100;
+    }
+  }
+  const val = Number(rateStr);
+  return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : 30;
+}
+
+export async function probeVideo(filePath: string): Promise<VideoProbeResult> {
+  const { stdout } = await execFileAsync(FFPROBE_PATH, [
+    '-v',
+    'quiet',
+    '-print_format',
+    'json',
+    '-show_format',
+    '-show_streams',
+    filePath,
+  ]);
+
+  const data = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      avg_frame_rate?: string;
+      r_frame_rate?: string;
+      duration?: string;
+    }>;
+  };
+
+  const videoStream = data.streams?.find((s) => s.codec_type === 'video');
+  const audioStream = data.streams?.find((s) => s.codec_type === 'audio');
+
+  if (!videoStream || !videoStream.width || !videoStream.height) {
+    throw new Error('O arquivo enviado não contém um stream de vídeo válido.');
+  }
+
+  const durationRaw =
+    Number(data.format?.duration) || Number(videoStream.duration) || 0;
+
+  return {
+    durationSec: Math.max(0, Math.round(durationRaw * 100) / 100),
+    width: videoStream.width,
+    height: videoStream.height,
+    fps: parseFps(videoStream.avg_frame_rate || videoStream.r_frame_rate),
+    videoCodec: videoStream.codec_name || 'unknown',
+    audioCodec: audioStream?.codec_name || 'none',
+    hasAudio: Boolean(audioStream),
+  };
+}
+
+export async function extractThumbnail(
+  videoPath: string,
+  outImagePath: string,
+  timestampSec: number = 1
+): Promise<void> {
+  await fs.promises.mkdir(path.dirname(outImagePath), { recursive: true });
+  await execFileAsync(FFMPEG_PATH, [
+    '-y',
+    '-ss',
+    String(Math.max(0, timestampSec)),
+    '-i',
+    videoPath,
+    '-vframes',
+    '1',
+    '-q:v',
+    '2',
+    outImagePath,
+  ]);
+}
+
+export async function extractAudio(
+  videoPath: string,
+  outAudioPath: string
+): Promise<void> {
+  await fs.promises.mkdir(path.dirname(outAudioPath), { recursive: true });
+  await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-y',
+      '-i',
+      videoPath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-b:a',
+      '64k',
+      '-f',
+      'mp3',
+      outAudioPath,
+    ],
+    { maxBuffer: 1024 * 1024 * 10 }
+  );
+}
+
+function hexToAssColor(hex: string, alphaHex: string = '00'): string {
+  const clean = hex.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return `&H${alphaHex}FFFFFF`;
+  }
+  const r = clean.slice(0, 2).toUpperCase();
+  const g = clean.slice(2, 4).toUpperCase();
+  const b = clean.slice(4, 6).toUpperCase();
+  return `&H${alphaHex}${b}${g}${r}`;
+}
+
+function formatAssTime(seconds: number): string {
+  const clamped = Math.max(0, seconds);
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = Math.floor(clamped % 60);
+  const cs = Math.min(99, Math.floor((clamped % 1) * 100));
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}');
+}
+
+export function getTargetDimensions(aspectRatio: AspectRatio): { width: number; height: number } {
+  switch (aspectRatio) {
+    case '9:16':
+      return { width: 1080, height: 1920 };
+    case '1:1':
+      return { width: 1080, height: 1080 };
+    case '16:9':
+    default:
+      return { width: 1920, height: 1080 };
+  }
+}
+
+export function generateAssContent(
+  segments: TranscriptSegment[],
+  style: SubtitleStyle,
+  aspectRatio: AspectRatio,
+  clipStart: number,
+  clipEnd: number
+): string {
+  const { width, height } = getTargetDimensions(aspectRatio);
+  const primaryAss = hexToAssColor(style.primaryColor, '00');
+  const highlightAss = hexToAssColor(style.highlightColor, '00');
+  const outlineAss = hexToAssColor(style.outlineColor, '00');
+  const backAss = style.backgroundBox
+    ? hexToAssColor(style.backgroundColor, '30')
+    : '&H80000000';
+
+  // Alignment: 8 = top center, 5 = middle center, 2 = bottom center
+  const alignment = style.position === 'top' ? 8 : style.position === 'middle' ? 5 : 2;
+  const marginV =
+    aspectRatio === '9:16'
+      ? style.position === 'middle'
+        ? 0
+        : 260
+      : style.position === 'middle'
+        ? 0
+        : 90;
+  const borderStyle = style.backgroundBox ? 3 : 1;
+  const outlineWidth = style.backgroundBox ? 8 : 4;
+  const shadow = style.backgroundBox ? 0 : 2;
+  const scaledFontSize =
+    aspectRatio === '9:16' ? style.fontSize : Math.round(style.fontSize * 0.85);
+
+  const header = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${width}
+PlayResY: ${height}
+ScaledBorderAndShadow: yes
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+
+  const lines: string[] = [];
+  const clipDuration = Math.max(0.1, clipEnd - clipStart);
+
+  for (const seg of segments) {
+    if (seg.end <= clipStart || seg.start >= clipEnd) continue;
+
+    const words =
+      seg.words && seg.words.length > 0
+        ? seg.words
+        : seg.text
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((w, idx, arr) => {
+              const span = (seg.end - seg.start) / Math.max(1, arr.length);
+              return {
+                word: w,
+                start: seg.start + idx * span,
+                end: seg.start + (idx + 1) * span,
+              };
+            });
+
+    // Group words into compact 3-4 word lines for vertical readability
+    const chunkSize = aspectRatio === '9:16' ? 3 : 6;
+    for (let i = 0; i < words.length; i += chunkSize) {
+      const chunk = words.slice(i, i + chunkSize);
+      if (chunk.length === 0) continue;
+
+      const chunkStart = Math.max(0, chunk[0].start - clipStart);
+      const chunkEnd = Math.min(clipDuration, chunk[chunk.length - 1].end - clipStart);
+      if (chunkEnd <= chunkStart) continue;
+
+      if (style.wordHighlight) {
+        for (let wIdx = 0; wIdx < chunk.length; wIdx++) {
+          const active = chunk[wIdx];
+          const wStart = Math.max(chunkStart, active.start - clipStart);
+          const nextStart =
+            wIdx + 1 < chunk.length
+              ? Math.max(wStart + 0.05, chunk[wIdx + 1].start - clipStart)
+              : chunkEnd;
+          const wEnd = Math.min(clipDuration, Math.max(wStart + 0.05, nextStart));
+          if (wEnd <= wStart) continue;
+
+          const formattedWords = chunk.map((w, idx) => {
+            const raw = style.uppercase ? w.word.toUpperCase() : w.word;
+            const escaped = escapeAssText(raw);
+            if (idx === wIdx) {
+              return `{\\c${highlightAss}\\fscx108\\fscy108}${escaped}{\\c${primaryAss}\\fscx100\\fscy100}`;
+            }
+            return escaped;
+          });
+
+          lines.push(
+            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${formattedWords.join(' ')}`
+          );
+        }
+      } else {
+        const text = chunk
+          .map((w) => escapeAssText(style.uppercase ? w.word.toUpperCase() : w.word))
+          .join(' ');
+        lines.push(
+          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${text}`
+        );
+      }
+    }
+  }
+
+  return header + lines.join('\n') + '\n';
+}
+
+function escapeFilterPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+}
+
+export interface RenderClipParams {
+  originalPath: string;
+  outClipPath: string;
+  assPath?: string;
+  startTime: number;
+  endTime: number;
+  srcWidth: number;
+  srcHeight: number;
+  hasAudio: boolean;
+  aspectRatio: AspectRatio;
+  cropOffsetX: number; // 0..1
+  framingMode?: FramingMode;
+  splitScreen?: SplitScreenConfig;
+  adaptiveFraming?: AdaptiveFramingPlan;
+  subtitleEnabled: boolean;
+}
+
+async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveFraming: AdaptiveFramingPlan }): Promise<void> {
+  const { originalPath, outClipPath, assPath, startTime, endTime, srcWidth, srcHeight, hasAudio, adaptiveFraming } = params;
+  const duration = Math.max(0.5, endTime - startTime);
+  const hasSubtitles = Boolean(params.subtitleEnabled && assPath && fs.existsSync(assPath));
+  const intervals = adaptiveFraming.intervals.length
+    ? adaptiveFraming.intervals
+    : [{ start: 0, end: duration, speakers: [] }];
+  const scenes = intervals.map((interval) => {
+    const people = [...new Set(interval.speakers
+      .map((speaker) => adaptiveFraming.speakerToPerson[speaker])
+      .filter((personId): personId is string => Boolean(personId && adaptiveFraming.people[personId])))];
+    return { start: Math.max(0, interval.start), end: Math.min(duration, interval.end), people };
+  }).filter((scene) => scene.end - scene.start >= 0.04);
+  if (!scenes.length) throw new Error('Não foi possível montar a linha do tempo de enquadramento por falante.');
+
+  const branches = scenes.reduce((count, scene) => count + Math.max(1, scene.people.length), 0);
+  const filters: string[] = [];
+  const sourceLabels = Array.from({ length: branches }, (_, index) => `[src${index}]`).join('');
+  filters.push(branches === 1 ? `[0:v]null${sourceLabels}` : `[0:v]split=${branches}${sourceLabels}`);
+  let branchIndex = 0;
+  const sceneLabels: string[] = [];
+
+  for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
+    const scene = scenes[sceneIndex];
+    const activePeople = scene.people.length ? scene.people : ['__center__'];
+    const cellBaseHeight = activePeople.length === 1
+      ? 1920
+      : Math.max(2, Math.floor((1920 / activePeople.length) / 2) * 2);
+    const cellLabels: string[] = [];
+    for (let personIndex = 0; personIndex < activePeople.length; personIndex++) {
+      const personId = activePeople[personIndex];
+      const cellHeight = personIndex === activePeople.length - 1
+        ? 1920 - cellBaseHeight * (activePeople.length - 1)
+        : cellBaseHeight;
+      const inputLabel = `[src${branchIndex++}]`;
+      const cellLabel = `[cell${sceneIndex}_${personIndex}]`;
+      if (personId === '__center__') {
+        const cropW = Math.max(2, Math.min(srcWidth - (srcWidth % 2), Math.floor((srcHeight * 9 / 16) / 2) * 2));
+        const cropH = Math.max(2, srcHeight - (srcHeight % 2));
+        const x = Math.max(0, Math.floor((srcWidth - cropW) / 2));
+        filters.push(`${inputLabel}crop=w=${cropW}:h=${cropH}:x=${x}:y=0,scale=1080:${cellHeight}:flags=lanczos,trim=start=${scene.start.toFixed(3)}:end=${scene.end.toFixed(3)},setpts=PTS-STARTPTS${cellLabel}`);
+      } else {
+        const person = adaptiveFraming.people[personId];
+        const plan = computePersonCropPlan(person, srcWidth, srcHeight, 1080 / cellHeight);
+        filters.push(`${inputLabel}crop=w=${plan.cropW}:h=${plan.cropH}:x='${plan.xExpr}':y='${plan.yExpr}',scale=1080:${cellHeight}:flags=lanczos,trim=start=${scene.start.toFixed(3)}:end=${scene.end.toFixed(3)},setpts=PTS-STARTPTS${cellLabel}`);
+      }
+      cellLabels.push(cellLabel);
+    }
+
+    const sceneLabel = `[scene${sceneIndex}]`;
+    const stack = cellLabels.length === 1
+      ? `${cellLabels[0]}setsar=1${sceneLabel}`
+      : `${cellLabels.join('')}vstack=inputs=${cellLabels.length},scale=1080:1920:flags=lanczos,setsar=1${sceneLabel}`;
+    filters.push(stack);
+    sceneLabels.push(sceneLabel);
+  }
+
+  const subtitleFilter = hasSubtitles ? `,ass='${escapeFilterPath(assPath!)}'` : '';
+  filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0${subtitleFilter}[vout]`);
+  const args = [
+    '-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+    '-filter_complex', filters.join(';'), '-map', '[vout]',
+  ];
+  if (hasAudio) args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+  else args.push('-an');
+  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath);
+  await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
+  await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+}
+
+export async function renderClipVideo(params: RenderClipParams): Promise<void> {
+  const {
+    originalPath,
+    outClipPath,
+    assPath,
+    startTime,
+    endTime,
+    srcWidth,
+    srcHeight,
+    hasAudio,
+    aspectRatio,
+    cropOffsetX,
+    framingMode = 'center',
+    splitScreen,
+    subtitleEnabled,
+  } = params;
+
+  await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
+  const duration = Math.max(0.5, endTime - startTime);
+  const hasSubtitles = Boolean(subtitleEnabled && assPath && fs.existsSync(assPath));
+
+  if (framingMode === 'split_screen') {
+    if (params.adaptiveFraming) {
+      await renderAdaptiveSpeakerVideo({ ...params, adaptiveFraming: params.adaptiveFraming });
+      return;
+    }
+    const config = splitScreen ?? createDefaultSplitScreenConfig();
+    const topPerson = config.swapPositions ? config.bottom : config.top;
+    const bottomPerson = config.swapPositions ? config.top : config.bottom;
+
+    const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
+    const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
+
+    const stackChain = hasSubtitles
+      ? `[vtop][vbot]vstack=inputs=2,setsar=1,ass='${escapeFilterPath(assPath!)}'[vout]`
+      : `[vtop][vbot]vstack=inputs=2,setsar=1[vout]`;
+
+    const filterComplex = [
+      `[0:v]split=2[s_top][s_bot]`,
+      `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
+      `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
+      stackChain,
+    ].join(';');
+
+    const args = [
+      '-y',
+      '-ss',
+      String(Math.max(0, startTime)),
+      '-t',
+      String(duration),
+      '-i',
+      originalPath,
+      '-filter_complex',
+      filterComplex,
+      '-map',
+      '[vout]',
+    ];
+
+    if (hasAudio) {
+      args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+    } else {
+      args.push('-an');
+    }
+
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '22',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      outClipPath
+    );
+
+    await execFileAsync(FFMPEG_PATH, args, {
+      maxBuffer: 1024 * 1024 * 20,
+    });
+    return;
+  }
+
+  const { width: outW, height: outH } = getTargetDimensions(aspectRatio);
+  const targetRatio = outW / outH;
+  const srcRatio = srcWidth / Math.max(1, srcHeight);
+
+  let cropW: number;
+  let cropH: number;
+  let cropX: number;
+  let cropY: number;
+
+  if (srcRatio > targetRatio) {
+    cropH = srcHeight - (srcHeight % 2);
+    cropW = Math.floor(cropH * targetRatio);
+    cropW -= cropW % 2;
+    cropW = Math.min(cropW, srcWidth - (srcWidth % 2));
+    const clampedOffset = Math.max(0, Math.min(1, cropOffsetX));
+    cropX = Math.round((srcWidth - cropW) * clampedOffset);
+    cropY = Math.round((srcHeight - cropH) / 2);
+  } else {
+    cropW = srcWidth - (srcWidth % 2);
+    cropH = Math.floor(cropW / targetRatio);
+    cropH -= cropH % 2;
+    cropH = Math.min(cropH, srcHeight - (srcHeight % 2));
+    cropX = Math.round((srcWidth - cropW) / 2);
+    cropY = Math.round((srcHeight - cropH) / 2);
+  }
+
+  const filters = [
+    `crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)}`,
+    `scale=${outW}:${outH}:flags=lanczos`,
+    'setsar=1',
+  ];
+
+  if (hasSubtitles && assPath) {
+    filters.push(`ass='${escapeFilterPath(assPath)}'`);
+  }
+
+  const args = [
+    '-y',
+    '-ss',
+    String(Math.max(0, startTime)),
+    '-t',
+    String(duration),
+    '-i',
+    originalPath,
+    '-vf',
+    filters.join(','),
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '22',
+    '-pix_fmt',
+    'yuv420p',
+  ];
+
+  if (hasAudio) {
+    args.push('-c:a', 'aac', '-b:a', '128k');
+  } else {
+    args.push('-an');
+  }
+
+  args.push('-movflags', '+faststart', outClipPath);
+
+  await execFileAsync(FFMPEG_PATH, args, {
+    maxBuffer: 1024 * 1024 * 20,
+  });
+}
+
+export async function createDemoVideoFromAudio(
+  audioWavPath: string,
+  outVideoPath: string
+): Promise<void> {
+  await fs.promises.mkdir(path.dirname(outVideoPath), { recursive: true });
+  const fontPath = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf';
+  const hasFont = fs.existsSync(fontPath);
+
+  const filterParts = [
+    '[0:a]showwaves=s=1280x240:mode=cline:rate=30:colors=#6366F1|#A5B4FC[waves]',
+    'color=c=#09090B:s=1280x720:r=30[bg]',
+    '[bg][waves]overlay=x=0:y=420:shortest=1[v1]',
+  ];
+
+  if (hasFont) {
+    filterParts.push(
+      `[v1]drawtext=fontfile='${fontPath}':text='PODCAST STUDIO · EPISODIO DEMO':fontsize=36:fontcolor=#F4F4F5:x=(w-text_w)/2:y=180,drawtext=fontfile='${fontPath}':text='Produtividade e IA na Pratica':fontsize=22:fontcolor=#A1A1AA:x=(w-text_w)/2:y=235[vout]`
+    );
+  } else {
+    filterParts.push('[v1]copy[vout]');
+  }
+
+  await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-y',
+      '-i',
+      audioWavPath,
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '0:a',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-shortest',
+      '-movflags',
+      '+faststart',
+      outVideoPath,
+    ],
+    { maxBuffer: 1024 * 1024 * 20 }
+  );
+}

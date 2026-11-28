@@ -1,0 +1,261 @@
+import type {
+  AppSettings,
+  AspectRatio,
+  Clip,
+  EnrichedProject,
+  FramingMode,
+  MediaFile,
+  ProcessingJob,
+  Project,
+  SplitScreenConfig,
+  SubtitleStyle,
+  Transcript,
+  TranscriptSegment,
+} from '../types/studio';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Erro na requisição (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  projects: {
+    list: () => request<{ projects: EnrichedProject[] }>('/api/v1/projects'),
+    create: (payload: { name: string; description?: string; language?: string }) =>
+      request<{ project: Project }>('/api/v1/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    get: (id: string) =>
+      request<{
+        project: Project;
+        media: MediaFile | null;
+        transcript: Transcript | null;
+        clips: Clip[];
+        jobs: ProcessingJob[];
+      }>(`/api/v1/projects/${id}`),
+    update: (id: string, payload: Partial<Project>) =>
+      request<{ project: Project }>(`/api/v1/projects/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
+        method: 'DELETE',
+      }),
+    uploadVideo: async (
+      projectId: string,
+      file: File,
+      onProgress?: (percent: number) => void
+    ): Promise<{ media: MediaFile }> => {
+      const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks stay well under proxy body limits
+      const { uploadId } = await request<{ uploadId: string }>(
+        `/api/v1/projects/${projectId}/upload/init`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            mimeType: file.type || 'video/mp4',
+            sizeBytes: file.size,
+          }),
+        }
+      );
+
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(file.size, offset + CHUNK_SIZE);
+        const blob = file.slice(offset, end);
+
+        const res = await fetch(
+          `/api/v1/projects/${projectId}/upload/chunk?uploadId=${encodeURIComponent(uploadId)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: blob,
+          }
+        );
+
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(
+            errData.error || `Erro ao enviar bloco do vídeo (HTTP ${res.status}).`
+          );
+        }
+
+        offset = end;
+        if (onProgress) {
+          onProgress(Math.min(96, Math.round((offset / file.size) * 96)));
+        }
+      }
+
+      const result = await request<{ media: MediaFile }>(
+        `/api/v1/projects/${projectId}/upload/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uploadId }),
+        }
+      );
+
+      if (onProgress) onProgress(100);
+      return result;
+    },
+    importUrl: (projectId: string, url: string) =>
+      request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/import-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      }),
+    createDemoVideo: (projectId: string) =>
+      request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/demo-video`, {
+        method: 'POST',
+      }),
+    process: (
+      projectId: string,
+      payload: {
+        targetClips: number;
+        minDurationSec: number;
+        maxDurationSec: number;
+        aspectRatio: AspectRatio;
+        framingMode: FramingMode;
+        subtitleStyle: SubtitleStyle;
+      }
+    ) =>
+      request<{ job: ProcessingJob }>(`/api/v1/projects/${projectId}/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    updateTranscript: (projectId: string, segments: TranscriptSegment[]) =>
+      request<{ transcript: Transcript }>(`/api/v1/projects/${projectId}/transcript`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ segments }),
+      }),
+  },
+
+  jobs: {
+    cancel: (jobId: string) =>
+      request<{ job: ProcessingJob }>(`/api/v1/jobs/${jobId}/cancel`, {
+        method: 'POST',
+      }),
+    subscribe: (
+      jobId: string,
+      onUpdate: (job: ProcessingJob) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/jobs/${jobId}/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as ProcessingJob;
+          onUpdate(parsed);
+          if (['completed', 'failed', 'cancelled'].includes(parsed.status)) {
+            source.close();
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+  },
+
+  clips: {
+    get: (id: string) =>
+      request<{
+        clip: Clip;
+        media: MediaFile | null;
+        transcript: Transcript | null;
+      }>(`/api/v1/clips/${id}`),
+    update: (
+      id: string,
+      payload: {
+        title?: string;
+        startTime?: number;
+        endTime?: number;
+        aspectRatio?: AspectRatio;
+        framingMode?: FramingMode;
+        cropOffsetX?: number;
+        splitScreen?: SplitScreenConfig;
+        subtitleStyle?: Partial<SubtitleStyle>;
+      }
+    ) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    detectSplitScreen: (
+      id: string,
+      payload?: { startTime?: number; endTime?: number }
+    ) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}/detect-split-screen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    delete: (id: string) =>
+      request<{ deleted: boolean }>(`/api/v1/clips/${id}`, {
+        method: 'DELETE',
+      }),
+    render: (id: string) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}/render`, {
+        method: 'POST',
+      }),
+  },
+
+  settings: {
+    get: () => request<{ settings: AppSettings }>('/api/v1/settings'),
+    update: (payload: Partial<AppSettings>) =>
+      request<{ settings: AppSettings }>('/api/v1/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+  },
+};
+
+export function formatTimecode(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = Math.floor(safe % 60);
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function getThumbnailUrl(relativePath?: string): string | undefined {
+  if (!relativePath) return undefined;
+  const parts = relativePath.split('/');
+  if (parts.length >= 3 && parts[0] === 'thumbnails') {
+    return `/api/v1/thumbnails/${parts[1]}/${parts[2]}`;
+  }
+  return undefined;
+}

@@ -1,0 +1,218 @@
+import fs from 'fs';
+import path from 'path';
+import type { AppSettings, DatabaseState, SubtitleStyle } from './types.ts';
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
+  enabled: true,
+  presetId: 'viral-bold',
+  fontFamily: 'DejaVu Sans',
+  fontSize: 56,
+  primaryColor: '#FFFFFF',
+  highlightColor: '#FACC15',
+  outlineColor: '#000000',
+  backgroundBox: false,
+  backgroundColor: '#000000',
+  position: 'bottom',
+  wordHighlight: true,
+  uppercase: true,
+};
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  defaultLanguage: 'pt-BR',
+  defaultAspectRatio: '9:16',
+  defaultFramingMode: 'center',
+  defaultSubtitleStyle: DEFAULT_SUBTITLE_STYLE,
+  storageDriver: 'local',
+  storagePath: './storage',
+};
+
+export interface StorageDriver {
+  readonly rootDir: string;
+  ensureProjectDirs(projectId: string): void;
+  resolveSafePath(relativePath: string): string;
+  saveBuffer(relativePath: string, buffer: Buffer): Promise<string>;
+  getFilePath(relativePath: string): string;
+  fileExists(relativePath: string): boolean;
+  deleteFile(relativePath: string): void;
+  deleteProjectFiles(projectId: string): void;
+  getPublicUrl(relativePath: string): string;
+}
+
+const STORAGE_CATEGORIES = [
+  'originals',
+  'audio',
+  'transcripts',
+  'clips',
+  'subtitles',
+  'thumbnails',
+] as const;
+
+export class LocalStorageDriver implements StorageDriver {
+  public readonly rootDir: string;
+
+  constructor(baseDir: string = path.resolve(process.cwd(), 'storage')) {
+    this.rootDir = path.resolve(baseDir);
+    fs.mkdirSync(this.rootDir, { recursive: true });
+    for (const cat of STORAGE_CATEGORIES) {
+      fs.mkdirSync(path.join(this.rootDir, cat), { recursive: true });
+    }
+  }
+
+  public ensureProjectDirs(projectId: string): void {
+    const safeId = this.sanitizeId(projectId);
+    for (const cat of STORAGE_CATEGORIES) {
+      fs.mkdirSync(path.join(this.rootDir, cat, safeId), { recursive: true });
+    }
+  }
+
+  public resolveSafePath(relativePath: string): string {
+    const cleaned = relativePath.replace(/^\/+/, '');
+    const resolved = path.resolve(this.rootDir, cleaned);
+    if (!resolved.startsWith(this.rootDir + path.sep) && resolved !== this.rootDir) {
+      throw new Error('Acesso de caminho fora do diretório de armazenamento bloqueado.');
+    }
+    return resolved;
+  }
+
+  public async saveBuffer(relativePath: string, buffer: Buffer): Promise<string> {
+    const target = this.resolveSafePath(relativePath);
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.writeFile(target, buffer);
+    return relativePath;
+  }
+
+  public getFilePath(relativePath: string): string {
+    return this.resolveSafePath(relativePath);
+  }
+
+  public fileExists(relativePath: string): boolean {
+    try {
+      const target = this.resolveSafePath(relativePath);
+      return fs.existsSync(target) && fs.statSync(target).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  public deleteFile(relativePath: string): void {
+    try {
+      const target = this.resolveSafePath(relativePath);
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+      }
+    } catch {
+      // Ignore missing or invalid files on cleanup
+    }
+  }
+
+  public deleteProjectFiles(projectId: string): void {
+    const safeId = this.sanitizeId(projectId);
+    for (const cat of STORAGE_CATEGORIES) {
+      const dirPath = this.resolveSafePath(path.join(cat, safeId));
+      if (fs.existsSync(dirPath)) {
+        fs.rmSync(dirPath, { recursive: true, force: true });
+      }
+    }
+  }
+
+  public getPublicUrl(relativePath: string): string {
+    return `/storage/${relativePath.replace(/^\/+/, '')}`;
+  }
+
+  private sanitizeId(id: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+      throw new Error('Identificador de projeto inválido.');
+    }
+    return id;
+  }
+}
+
+export const storage = new LocalStorageDriver();
+
+const DB_FILE = path.join(storage.rootDir, 'db.json');
+
+function createInitialDb(): DatabaseState {
+  return {
+    projects: [],
+    mediaFiles: [],
+    transcripts: [],
+    clips: [],
+    jobs: [],
+    settings: {
+      ...DEFAULT_SETTINGS,
+      defaultSubtitleStyle: { ...DEFAULT_SUBTITLE_STYLE },
+    },
+  };
+}
+
+class JsonDatabase {
+  private state: DatabaseState;
+
+  constructor() {
+    this.state = this.load();
+  }
+
+  private load(): DatabaseState {
+    try {
+      if (fs.existsSync(DB_FILE)) {
+        const raw = fs.readFileSync(DB_FILE, 'utf-8');
+        const parsed = JSON.parse(raw) as Partial<DatabaseState>;
+        const initial = createInitialDb();
+        // Reset any interrupted jobs from a previous shutdown to failed
+        const jobs = (parsed.jobs ?? []).map((job) => {
+          if (
+            job.status !== 'completed' &&
+            job.status !== 'failed' &&
+            job.status !== 'cancelled'
+          ) {
+            return {
+              ...job,
+              status: 'failed' as const,
+              error: 'Processamento interrompido ao reiniciar o servidor.',
+              message: 'Interrompido ao reiniciar',
+            };
+          }
+          return job;
+        });
+        return {
+          projects: parsed.projects ?? initial.projects,
+          mediaFiles: parsed.mediaFiles ?? initial.mediaFiles,
+          transcripts: parsed.transcripts ?? initial.transcripts,
+          clips: (parsed.clips ?? initial.clips).map((c) =>
+            c.renderStatus === 'rendering' ? { ...c, renderStatus: 'idle' as const } : c
+          ),
+          jobs,
+          settings: {
+            ...initial.settings,
+            ...(parsed.settings ?? {}),
+            defaultSubtitleStyle: {
+              ...initial.settings.defaultSubtitleStyle,
+              ...(parsed.settings?.defaultSubtitleStyle ?? {}),
+            },
+          },
+        };
+      }
+    } catch (err) {
+      console.error('Erro ao carregar db.json, recriando estado inicial:', err);
+    }
+    const fresh = createInitialDb();
+    this.saveState(fresh);
+    return fresh;
+  }
+
+  private saveState(state: DatabaseState): void {
+    const tmpFile = `${DB_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, DB_FILE);
+  }
+
+  public get(): DatabaseState {
+    return this.state;
+  }
+
+  public commit(): void {
+    this.saveState(this.state);
+  }
+}
+
+export const db = new JsonDatabase();

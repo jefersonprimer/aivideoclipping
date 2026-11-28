@@ -1,0 +1,1099 @@
+import crypto from 'crypto';
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
+import { generateDemoPortugueseSpeechWav } from './server/ai.ts';
+import {
+  createDemoVideoFromAudio,
+  extractThumbnail,
+  probeVideo,
+} from './server/ffmpeg.ts';
+import { cancelJob, renderClipAsset, startProcessingJob, subscribeToJob } from './server/jobs.ts';
+import {
+  createDefaultSplitScreenConfig,
+  detectSplitScreenTracks,
+} from './server/splitScreen.ts';
+import { db, DEFAULT_SUBTITLE_STYLE, storage } from './server/storage.ts';
+import type {
+  AspectRatio,
+  FramingMode,
+  MediaFile,
+  ProcessOptions,
+  Project,
+  SplitPersonSettings,
+  SplitScreenConfig,
+  SubtitleStyle,
+  TranscriptSegment,
+} from './server/types.ts';
+import { downloadVideoFromUrl } from './server/urlImporter.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
+
+function streamVideoWithRange(
+  req: express.Request,
+  res: express.Response,
+  filePath: string,
+  downloadName?: string
+): void {
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
+    return;
+  }
+
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType =
+    ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
+
+  if (downloadName) {
+    const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  }
+
+  const range = req.headers.range;
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+    if (Number.isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunkSize,
+      'Content-Type': contentType,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, {
+      'Content-Length': fileSize,
+      'Accept-Ranges': 'bytes',
+      'Content-Type': contentType,
+    });
+    fs.createReadStream(filePath).pipe(res);
+  }
+}
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const projectId = String(req.params.id || '');
+      if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+        cb(new Error('ID de projeto inválido.'), '');
+        return;
+      }
+      storage.ensureProjectDirs(projectId);
+      cb(null, storage.getFilePath(path.join('originals', projectId)));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase() || '.mp4';
+      const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+      cb(null, `source-${Date.now()}${safeExt}`);
+    },
+  }),
+  limits: {
+    fileSize: 1024 * 1024 * 500, // 500 MB local limit
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const isVideoMime = file.mimetype.startsWith('video/');
+    if (ALLOWED_VIDEO_EXTENSIONS.has(ext) || isVideoMime) {
+      cb(null, true);
+    } else {
+      cb(new Error('Formato não suportado. Envie arquivos MP4, MOV, WebM ou MKV.'));
+    }
+  },
+});
+
+async function bootstrap() {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  // Health check
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      storageDriver: 'local',
+      aiWorkerConfigured: Boolean(process.env.AI_WORKER_URL),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Projects CRUD
+  app.get('/api/v1/projects', (_req, res) => {
+    const state = db.get();
+    const enriched = state.projects.map((p) => {
+      const media = state.mediaFiles.find((m) => m.id === p.mediaId);
+      const clipsCount = state.clips.filter((c) => c.projectId === p.id).length;
+      const latestJob = state.jobs.find((j) => j.projectId === p.id);
+      return {
+        ...p,
+        media: media ?? null,
+        clipsCount,
+        latestJob: latestJob ?? null,
+      };
+    });
+    res.json({ projects: enriched });
+  });
+
+  app.post('/api/v1/projects', (req, res) => {
+    const { name, description, language } = req.body as {
+      name?: string;
+      description?: string;
+      language?: string;
+    };
+
+    const trimmedName = (name ?? '').trim();
+    if (!trimmedName) {
+      res.status(400).json({ error: 'O nome do projeto é obrigatório.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const project: Project = {
+      id: `proj-${crypto.randomUUID().slice(0, 8)}`,
+      name: trimmedName.slice(0, 120),
+      description: (description ?? '').trim().slice(0, 500),
+      language: (language ?? db.get().settings.defaultLanguage ?? 'pt-BR').trim(),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    storage.ensureProjectDirs(project.id);
+    db.get().projects.unshift(project);
+    db.commit();
+    res.status(201).json({ project });
+  });
+
+  app.get('/api/v1/projects/:id', (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === project.mediaId) ?? null;
+    const transcript =
+      state.transcripts.find((t) => t.projectId === project.id) ?? null;
+    const clips = state.clips.filter((c) => c.projectId === project.id);
+    const jobs = state.jobs.filter((j) => j.projectId === project.id);
+
+    res.json({ project, media, transcript, clips, jobs });
+  });
+
+  app.patch('/api/v1/projects/:id', (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    const { name, description, language } = req.body as Partial<Project>;
+    if (typeof name === 'string' && name.trim()) {
+      project.name = name.trim().slice(0, 120);
+    }
+    if (typeof description === 'string') {
+      project.description = description.trim().slice(0, 500);
+    }
+    if (typeof language === 'string' && language.trim()) {
+      project.language = language.trim();
+    }
+    project.updatedAt = new Date().toISOString();
+    db.commit();
+    res.json({ project });
+  });
+
+  app.delete('/api/v1/projects/:id', (req, res) => {
+    const state = db.get();
+    const idx = state.projects.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    const [removed] = state.projects.splice(idx, 1);
+    state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== removed.id);
+    state.transcripts = state.transcripts.filter((t) => t.projectId !== removed.id);
+    state.clips = state.clips.filter((c) => c.projectId !== removed.id);
+    state.jobs = state.jobs.filter((j) => j.projectId !== removed.id);
+    db.commit();
+
+    storage.deleteProjectFiles(removed.id);
+    res.json({ deleted: true });
+  });
+
+  // Upload video file to local storage + run FFprobe + thumbnail
+  app.post('/api/v1/projects/:id/upload', (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    upload.single('video')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr.message || 'Erro no upload do vídeo.' });
+        return;
+      }
+
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo de vídeo enviado.' });
+        return;
+      }
+
+      try {
+        const mediaFile = await registerUploadedVideoFile(
+          project,
+          req.file.path,
+          req.file.originalname,
+          req.file.mimetype,
+          req.file.size
+        );
+        res.status(201).json({ media: mediaFile });
+      } catch (err) {
+        fs.unlink(req.file.path, () => undefined);
+        const msg =
+          err instanceof Error ? err.message : 'Falha ao analisar arquivo de vídeo.';
+        res.status(400).json({ error: msg });
+      }
+    });
+  });
+
+  // Chunked upload endpoints (4 MB chunks bypass 32 MB proxy request limits)
+  const chunkSessions = new Map<
+    string,
+    {
+      projectId: string;
+      absPath: string;
+      originalFilename: string;
+      mimeType: string;
+      expectedSize: number;
+      writtenBytes: number;
+    }
+  >();
+
+  async function registerUploadedVideoFile(
+    project: Project,
+    absPath: string,
+    originalFilename: string,
+    mimeType: string,
+    sizeBytes: number
+  ): Promise<MediaFile> {
+    const probe = await probeVideo(absPath);
+    const mediaId = `media-${crypto.randomUUID().slice(0, 8)}`;
+    const relativePath = path.join(
+      'originals',
+      project.id,
+      path.basename(absPath)
+    );
+    const thumbRelPath = path.join(
+      'thumbnails',
+      project.id,
+      `${mediaId}.jpg`
+    );
+    const thumbAbsPath = storage.getFilePath(thumbRelPath);
+
+    await extractThumbnail(
+      absPath,
+      thumbAbsPath,
+      Math.min(2, probe.durationSec * 0.1)
+    ).catch(() => undefined);
+
+    const state = db.get();
+    if (project.mediaId) {
+      state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== project.id);
+      state.transcripts = state.transcripts.filter((t) => t.projectId !== project.id);
+      state.clips = state.clips.filter((c) => c.projectId !== project.id);
+    }
+
+    const mediaFile: MediaFile = {
+      id: mediaId,
+      projectId: project.id,
+      originalFilename,
+      mimeType: mimeType || 'video/mp4',
+      relativePath,
+      thumbnailRelativePath: fs.existsSync(thumbAbsPath) ? thumbRelPath : undefined,
+      sizeBytes,
+      durationSec: probe.durationSec,
+      width: probe.width,
+      height: probe.height,
+      fps: probe.fps,
+      videoCodec: probe.videoCodec,
+      audioCodec: probe.audioCodec,
+      hasAudio: probe.hasAudio,
+      createdAt: new Date().toISOString(),
+    };
+
+    state.mediaFiles.push(mediaFile);
+    project.mediaId = mediaFile.id;
+    project.updatedAt = new Date().toISOString();
+    db.commit();
+    return mediaFile;
+  }
+
+  app.post('/api/v1/projects/:id/upload/init', (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const { filename, mimeType, sizeBytes } = req.body as {
+      filename?: string;
+      mimeType?: string;
+      sizeBytes?: number;
+    };
+
+    const originalFilename = (filename || 'video.mp4').trim();
+    const ext = path.extname(originalFilename).toLowerCase();
+    const isVideoMime = (mimeType || '').startsWith('video/');
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) && !isVideoMime) {
+      res.status(400).json({
+        error: 'Formato não suportado. Envie arquivos MP4, MOV, WebM ou MKV.',
+      });
+      return;
+    }
+
+    const size = Number(sizeBytes) || 0;
+    if (size <= 0 || size > 1024 * 1024 * 500) {
+      res.status(400).json({
+        error: 'Tamanho de arquivo inválido (limite máximo de 500 MB).',
+      });
+      return;
+    }
+
+    storage.ensureProjectDirs(project.id);
+    const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+    const uploadId = `up-${crypto.randomUUID().slice(0, 12)}`;
+    const absPath = storage.getFilePath(
+      path.join('originals', project.id, `source-${Date.now()}${safeExt}`)
+    );
+
+    fs.writeFileSync(absPath, Buffer.alloc(0));
+
+    chunkSessions.set(uploadId, {
+      projectId: project.id,
+      absPath,
+      originalFilename,
+      mimeType: mimeType || 'video/mp4',
+      expectedSize: size,
+      writtenBytes: 0,
+    });
+
+    res.status(201).json({ uploadId });
+  });
+
+  app.post(
+    '/api/v1/projects/:id/upload/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    async (req, res) => {
+      const uploadId = String(req.query.uploadId || '');
+      const session = chunkSessions.get(uploadId);
+      if (!session || session.projectId !== req.params.id) {
+        res.status(404).json({ error: 'Sessão de upload não encontrada.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Bloco binário inválido.' });
+        return;
+      }
+
+      if (session.writtenBytes + req.body.length > 1024 * 1024 * 500) {
+        chunkSessions.delete(uploadId);
+        fs.unlink(session.absPath, () => undefined);
+        res.status(413).json({ error: 'Arquivo excede o limite máximo de 500 MB.' });
+        return;
+      }
+
+      try {
+        await fs.promises.appendFile(session.absPath, req.body);
+        session.writtenBytes += req.body.length;
+        res.json({ receivedBytes: req.body.length });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao gravar bloco.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post('/api/v1/projects/:id/upload/complete', async (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const { uploadId } = req.body as { uploadId?: string };
+    const session = uploadId ? chunkSessions.get(uploadId) : undefined;
+    if (!session || session.projectId !== project.id) {
+      res.status(404).json({ error: 'Sessão de upload não encontrada.' });
+      return;
+    }
+    chunkSessions.delete(uploadId!);
+
+    try {
+      const stat = fs.statSync(session.absPath);
+      const mediaFile = await registerUploadedVideoFile(
+        project,
+        session.absPath,
+        session.originalFilename,
+        session.mimeType,
+        stat.size
+      );
+      res.status(201).json({ media: mediaFile });
+    } catch (err) {
+      fs.unlink(session.absPath, () => undefined);
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao analisar arquivo de vídeo.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Import video from a public URL (direct video file or yt-dlp if installed locally)
+  app.post('/api/v1/projects/:id/import-url', async (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const { url } = req.body as { url?: string };
+    if (!url || !url.trim()) {
+      res.status(400).json({ error: 'Informe a URL do vídeo.' });
+      return;
+    }
+
+    let downloadedPath: string | undefined;
+    try {
+      storage.ensureProjectDirs(project.id);
+      const destDir = storage.getFilePath(path.join('originals', project.id));
+      const downloaded = await downloadVideoFromUrl(url, destDir);
+      downloadedPath = downloaded.absPath;
+
+      const mediaFile = await registerUploadedVideoFile(
+        project,
+        downloaded.absPath,
+        downloaded.originalFilename,
+        downloaded.mimeType,
+        downloaded.sizeBytes
+      );
+
+      res.status(201).json({ media: mediaFile });
+    } catch (err) {
+      if (downloadedPath) {
+        fs.unlink(downloadedPath, () => undefined);
+      }
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao importar vídeo pelo link.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Generate a spoken Portuguese demo using the optional local Piper provider + FFmpeg
+  app.post('/api/v1/projects/:id/demo-video', async (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    try {
+      storage.ensureProjectDirs(project.id);
+      const wavBuffer = await generateDemoPortugueseSpeechWav();
+      const wavRelPath = path.join('audio', project.id, 'demo-tts.wav');
+      await storage.saveBuffer(wavRelPath, wavBuffer);
+
+      const videoRelPath = path.join('originals', project.id, `demo-${Date.now()}.mp4`);
+      const videoAbsPath = storage.getFilePath(videoRelPath);
+      await createDemoVideoFromAudio(storage.getFilePath(wavRelPath), videoAbsPath);
+
+      const probe = await probeVideo(videoAbsPath);
+      const stat = fs.statSync(videoAbsPath);
+      const mediaId = `media-${crypto.randomUUID().slice(0, 8)}`;
+      const thumbRelPath = path.join('thumbnails', project.id, `${mediaId}.jpg`);
+      const thumbAbsPath = storage.getFilePath(thumbRelPath);
+      await extractThumbnail(videoAbsPath, thumbAbsPath, 1).catch(() => undefined);
+
+      const state = db.get();
+      state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== project.id);
+      state.transcripts = state.transcripts.filter((t) => t.projectId !== project.id);
+      state.clips = state.clips.filter((c) => c.projectId !== project.id);
+
+      const mediaFile: MediaFile = {
+        id: mediaId,
+        projectId: project.id,
+        originalFilename: 'podcast-ia-demonstracao.mp4',
+        mimeType: 'video/mp4',
+        relativePath: videoRelPath,
+        thumbnailRelativePath: fs.existsSync(thumbAbsPath) ? thumbRelPath : undefined,
+        sizeBytes: stat.size,
+        durationSec: probe.durationSec,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        videoCodec: probe.videoCodec,
+        audioCodec: probe.audioCodec,
+        hasAudio: probe.hasAudio,
+        createdAt: new Date().toISOString(),
+      };
+
+      state.mediaFiles.push(mediaFile);
+      project.mediaId = mediaFile.id;
+      project.updatedAt = new Date().toISOString();
+      db.commit();
+
+      res.status(201).json({ media: mediaFile });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao criar vídeo de demonstração.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Media streaming & deletion
+  app.get('/api/v1/media/:id', (req, res) => {
+    const media = db.get().mediaFiles.find((m) => m.id === req.params.id);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    res.json({ media });
+  });
+
+  app.get('/api/v1/media/:id/stream', (req, res) => {
+    const media = db.get().mediaFiles.find((m) => m.id === req.params.id);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    const filePath = storage.getFilePath(media.relativePath);
+    streamVideoWithRange(req, res, filePath);
+  });
+
+  app.delete('/api/v1/media/:id', (req, res) => {
+    const state = db.get();
+    const idx = state.mediaFiles.findIndex((m) => m.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    const [media] = state.mediaFiles.splice(idx, 1);
+    storage.deleteFile(media.relativePath);
+    if (media.audioRelativePath) storage.deleteFile(media.audioRelativePath);
+    if (media.thumbnailRelativePath) storage.deleteFile(media.thumbnailRelativePath);
+
+    const project = state.projects.find((p) => p.id === media.projectId);
+    if (project && project.mediaId === media.id) {
+      project.mediaId = undefined;
+    }
+    db.commit();
+    res.json({ deleted: true });
+  });
+
+  // Thumbnails endpoint with strict confinement
+  app.get('/api/v1/thumbnails/:projectId/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const relPath = path.join('thumbnails', projectId, filename);
+    if (!storage.fileExists(relPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.sendFile(storage.getFilePath(relPath));
+  });
+
+  // Start processing pipeline
+  app.post('/api/v1/projects/:id/process', (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const media = state.mediaFiles.find((m) => m.id === project.mediaId);
+    if (!media) {
+      res.status(400).json({ error: 'Envie um vídeo antes de iniciar a análise.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<ProcessOptions>;
+    const settings = state.settings;
+
+    const requestedFraming = body.framingMode ?? settings.defaultFramingMode;
+    const framingMode: FramingMode = ['center', 'manual', 'split_screen'].includes(
+      requestedFraming
+    )
+      ? (requestedFraming as FramingMode)
+      : 'center';
+
+    const requestedAspect = body.aspectRatio ?? settings.defaultAspectRatio;
+    const aspectRatio: AspectRatio =
+      framingMode === 'split_screen'
+        ? '9:16'
+        : ['9:16', '16:9', '1:1'].includes(requestedAspect)
+          ? (requestedAspect as AspectRatio)
+          : '9:16';
+
+    const options: ProcessOptions = {
+      targetClips: Math.max(1, Math.min(10, Number(body.targetClips) || 3)),
+      minDurationSec: Math.max(5, Math.min(60, Number(body.minDurationSec) || 15)),
+      maxDurationSec: Math.max(15, Math.min(180, Number(body.maxDurationSec) || 60)),
+      aspectRatio,
+      framingMode,
+      subtitleStyle: {
+        ...DEFAULT_SUBTITLE_STYLE,
+        ...settings.defaultSubtitleStyle,
+        ...(body.subtitleStyle ?? {}),
+      },
+    };
+
+    const job = startProcessingJob(project, media, options);
+    res.status(202).json({ job });
+  });
+
+  // Jobs status, SSE stream, and cancel
+  app.get('/api/v1/jobs/:id', (req, res) => {
+    const job = db.get().jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Tarefa não encontrada.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.post('/api/v1/jobs/:id/cancel', (req, res) => {
+    const job = cancelJob(req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Tarefa não encontrada.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.get('/api/v1/jobs/:id/events', (req, res) => {
+    const job = db.get().jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Tarefa não encontrada.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: typeof job) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    sendEvent(job);
+
+    if (['completed', 'failed', 'cancelled'].includes(job.status)) {
+      res.end();
+      return;
+    }
+
+    const unsubscribe = subscribeToJob(job.id, (updated) => {
+      sendEvent(updated);
+      if (['completed', 'failed', 'cancelled'].includes(updated.status)) {
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  // Transcript get & manual edit
+  app.get('/api/v1/projects/:id/transcript', (req, res) => {
+    const transcript = db
+      .get()
+      .transcripts.find((t) => t.projectId === req.params.id);
+    if (!transcript) {
+      res.status(404).json({ error: 'Transcrição não encontrada.' });
+      return;
+    }
+    res.json({ transcript });
+  });
+
+  app.patch('/api/v1/projects/:id/transcript', async (req, res) => {
+    const transcript = db
+      .get()
+      .transcripts.find((t) => t.projectId === req.params.id);
+    if (!transcript) {
+      res.status(404).json({ error: 'Transcrição não encontrada.' });
+      return;
+    }
+
+    const { segments } = req.body as { segments?: TranscriptSegment[] };
+    if (!Array.isArray(segments)) {
+      res.status(400).json({ error: 'Segmentos inválidos.' });
+      return;
+    }
+
+    transcript.segments = segments.map((seg) => {
+      const cleanText = String(seg.text ?? '').trim();
+      const start = Number(seg.start) || 0;
+      const end = Math.max(start + 0.1, Number(seg.end) || start + 1);
+      const wordsArray = cleanText.split(/\s+/).filter(Boolean);
+      const step = (end - start) / Math.max(1, wordsArray.length);
+      return {
+        id: String(seg.id),
+        start,
+        end,
+        text: cleanText,
+        words:
+          seg.words && seg.words.length === wordsArray.length
+            ? seg.words.map((w, idx) => ({
+                word: wordsArray[idx],
+                start: Number(w.start) || start + idx * step,
+                end: Number(w.end) || start + (idx + 1) * step,
+              }))
+            : wordsArray.map((word, idx) => ({
+                word,
+                start: Number((start + idx * step).toFixed(2)),
+                end: Number((start + (idx + 1) * step).toFixed(2)),
+              })),
+      };
+    });
+    transcript.updatedAt = new Date().toISOString();
+
+    await storage.saveBuffer(
+      path.join('transcripts', req.params.id, 'transcript.json'),
+      Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8')
+    );
+    db.commit();
+    res.json({ transcript });
+  });
+
+  // Clips endpoints
+  app.get('/api/v1/projects/:id/clips', (req, res) => {
+    const clips = db.get().clips.filter((c) => c.projectId === req.params.id);
+    res.json({ clips });
+  });
+
+  app.get('/api/v1/clips/:id', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId) ?? null;
+    const transcript =
+      state.transcripts.find((t) => t.projectId === clip.projectId) ?? null;
+    res.json({ clip, media, transcript });
+  });
+
+  app.patch('/api/v1/clips/:id', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    const maxDur = media?.durationSec ?? 36000;
+
+    const body = req.body as {
+      title?: string;
+      startTime?: number;
+      endTime?: number;
+      aspectRatio?: AspectRatio;
+      framingMode?: FramingMode;
+      cropOffsetX?: number;
+      splitScreen?: Partial<SplitScreenConfig>;
+      subtitleStyle?: Partial<SubtitleStyle>;
+    };
+
+    const prevStart = clip.startTime;
+    const prevEnd = clip.endTime;
+
+    if (typeof body.title === 'string' && body.title.trim()) {
+      clip.title = body.title.trim().slice(0, 120);
+    }
+    if (typeof body.startTime === 'number' && Number.isFinite(body.startTime)) {
+      clip.startTime = Math.max(0, Math.min(maxDur - 1, Number(body.startTime.toFixed(2))));
+    }
+    if (typeof body.endTime === 'number' && Number.isFinite(body.endTime)) {
+      clip.endTime = Math.max(
+        clip.startTime + 1,
+        Math.min(maxDur, Number(body.endTime.toFixed(2)))
+      );
+    }
+    if (body.aspectRatio && ['9:16', '16:9', '1:1'].includes(body.aspectRatio)) {
+      clip.aspectRatio = body.aspectRatio;
+    }
+    if (body.framingMode && ['center', 'manual', 'split_screen'].includes(body.framingMode)) {
+      clip.framingMode = body.framingMode;
+      if (body.framingMode === 'center') {
+        clip.cropOffsetX = 0.5;
+      } else if (body.framingMode === 'split_screen') {
+        clip.aspectRatio = '9:16';
+        if (!clip.splitScreen) {
+          clip.splitScreen = createDefaultSplitScreenConfig();
+        }
+      }
+    }
+    if (typeof body.cropOffsetX === 'number' && Number.isFinite(body.cropOffsetX)) {
+      clip.cropOffsetX = Math.max(0, Math.min(1, body.cropOffsetX));
+    }
+    if (body.splitScreen && typeof body.splitScreen === 'object') {
+      const base = clip.splitScreen ?? createDefaultSplitScreenConfig();
+      const sanitizePerson = (
+        incoming: Partial<SplitPersonSettings> | undefined,
+        fallback: SplitPersonSettings
+      ): SplitPersonSettings => {
+        const offsetX =
+          typeof incoming?.offsetX === 'number' && Number.isFinite(incoming.offsetX)
+            ? Math.max(-0.4, Math.min(0.4, incoming.offsetX))
+            : fallback.offsetX;
+        const offsetY =
+          typeof incoming?.offsetY === 'number' && Number.isFinite(incoming.offsetY)
+            ? Math.max(-0.4, Math.min(0.4, incoming.offsetY))
+            : fallback.offsetY;
+        const zoom =
+          typeof incoming?.zoom === 'number' && Number.isFinite(incoming.zoom)
+            ? Math.max(0.8, Math.min(2.2, incoming.zoom))
+            : fallback.zoom;
+        const keyframes =
+          Array.isArray(incoming?.keyframes) && incoming.keyframes.length > 0
+            ? incoming.keyframes.map((k) => ({
+                t: Math.max(0, Number(k.t) || 0),
+                x: Math.max(0, Math.min(1, Number(k.x) || 0.5)),
+                y: Math.max(0, Math.min(1, Number(k.y) || 0.45)),
+                faceHeight: Math.max(0.05, Math.min(0.9, Number(k.faceHeight) || 0.24)),
+              }))
+            : fallback.keyframes;
+        return { offsetX, offsetY, zoom, keyframes };
+      };
+
+      const rangeChanged = clip.startTime !== prevStart || clip.endTime !== prevEnd;
+      clip.splitScreen = {
+        top: sanitizePerson(body.splitScreen.top, base.top),
+        bottom: sanitizePerson(body.splitScreen.bottom, base.bottom),
+        swapPositions:
+          typeof body.splitScreen.swapPositions === 'boolean'
+            ? body.splitScreen.swapPositions
+            : base.swapPositions,
+        autoDetected: rangeChanged
+          ? false
+          : typeof body.splitScreen.autoDetected === 'boolean'
+            ? body.splitScreen.autoDetected
+            : base.autoDetected,
+        detectedAt: base.detectedAt,
+      };
+    } else if (
+      clip.splitScreen &&
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd)
+    ) {
+      clip.splitScreen.autoDetected = false;
+    }
+
+    if (clip.framingMode === 'split_screen') {
+      clip.aspectRatio = '9:16';
+    }
+
+    if (body.subtitleStyle) {
+      clip.subtitleStyle = {
+        ...clip.subtitleStyle,
+        ...body.subtitleStyle,
+      };
+    }
+
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+    res.json({ clip });
+  });
+
+  app.post('/api/v1/clips/:id/detect-split-screen', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Vídeo original associado não encontrado.' });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as {
+        startTime?: number;
+        endTime?: number;
+      };
+      if (typeof body.startTime === 'number' && Number.isFinite(body.startTime)) {
+        clip.startTime = Math.max(0, Math.min(media.durationSec - 1, Number(body.startTime.toFixed(2))));
+      }
+      if (typeof body.endTime === 'number' && Number.isFinite(body.endTime)) {
+        clip.endTime = Math.max(
+          clip.startTime + 1,
+          Math.min(media.durationSec, Number(body.endTime.toFixed(2)))
+        );
+      }
+
+      const originalPath = storage.getFilePath(media.relativePath);
+      const detected = await detectSplitScreenTracks(
+        originalPath,
+        clip.startTime,
+        clip.endTime,
+        clip.splitScreen
+      );
+
+      clip.splitScreen = detected;
+      clip.framingMode = 'split_screen';
+      clip.aspectRatio = '9:16';
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Falha ao detectar rostos para Tela Dividida.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/v1/clips/:id', (req, res) => {
+    const state = db.get();
+    const idx = state.clips.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const [removed] = state.clips.splice(idx, 1);
+    if (removed.relativeVideoPath) storage.deleteFile(removed.relativeVideoPath);
+    if (removed.relativeSubtitlePath) storage.deleteFile(removed.relativeSubtitlePath);
+    if (removed.relativeThumbnailPath) storage.deleteFile(removed.relativeThumbnailPath);
+    db.commit();
+    res.json({ deleted: true });
+  });
+
+  app.post('/api/v1/clips/:id/render', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Vídeo original associado não encontrado.' });
+      return;
+    }
+    const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+
+    try {
+      const updated = await renderClipAsset(clip, media, transcript);
+      res.json({ clip: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao renderizar corte.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/stream', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip || !clip.relativeVideoPath) {
+      res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
+      return;
+    }
+    streamVideoWithRange(req, res, storage.getFilePath(clip.relativeVideoPath));
+  });
+
+  app.get('/api/v1/clips/:id/download', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip || !clip.relativeVideoPath) {
+      res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
+      return;
+    }
+    const slug = clip.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || clip.id;
+    streamVideoWithRange(
+      req,
+      res,
+      storage.getFilePath(clip.relativeVideoPath),
+      `${slug}.mp4`
+    );
+  });
+
+  // Settings
+  app.get('/api/v1/settings', (_req, res) => {
+    res.json({ settings: db.get().settings });
+  });
+
+  app.patch('/api/v1/settings', (req, res) => {
+    const state = db.get();
+    const body = req.body as Partial<typeof state.settings>;
+    if (typeof body.defaultLanguage === 'string' && body.defaultLanguage.trim()) {
+      state.settings.defaultLanguage = body.defaultLanguage.trim();
+    }
+    if (body.defaultAspectRatio && ['9:16', '16:9', '1:1'].includes(body.defaultAspectRatio)) {
+      state.settings.defaultAspectRatio = body.defaultAspectRatio;
+    }
+    if (
+      body.defaultFramingMode &&
+      ['center', 'manual', 'split_screen'].includes(body.defaultFramingMode)
+    ) {
+      state.settings.defaultFramingMode = body.defaultFramingMode;
+    }
+    if (body.defaultSubtitleStyle) {
+      state.settings.defaultSubtitleStyle = {
+        ...state.settings.defaultSubtitleStyle,
+        ...body.defaultSubtitleStyle,
+      };
+    }
+    db.commit();
+    res.json({ settings: state.settings });
+  });
+
+  // Frontend serving: Vite dev middleware in development, static dist/ in production
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (process.env.NODE_ENV === 'production' && fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AI Video Clipper ativo em http://0.0.0.0:${PORT}`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('Erro fatal ao iniciar o servidor:', err);
+  process.exit(1);
+});

@@ -1,0 +1,7 @@
+{
+  "files.watcherExclude": {
+    "**/.venv/**": true,
+    "**/.venv311/**": true,
+    "**/storage/**": true
+  }
+}
