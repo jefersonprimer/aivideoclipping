@@ -128,6 +128,17 @@ function isSocialPlatformHost(hostname: string): boolean {
   return SOCIAL_HOST_PATTERNS.some((re) => re.test(hostname));
 }
 
+function safeVideoTitle(title: string): string {
+  const cleaned = title
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+    .slice(0, 180);
+  return cleaned || 'video';
+}
+
 async function hasYtDlp(): Promise<boolean> {
   try {
     await execFileAsync('which', ['yt-dlp']);
@@ -161,10 +172,12 @@ export async function downloadVideoFromUrl(
     }
 
     const outTemplate = path.join(destDir, `source-${Date.now()}.mp4`);
-    await execFileAsync(
+    const { stdout } = await execFileAsync(
       'yt-dlp',
       [
         '--no-playlist',
+        '--print',
+        'before_dl:%(title)s',
         // yt-dlp enables Deno by default; explicitly use Node when available.
         // This project already requires Node 22+ for the application itself.
         '--js-runtimes',
@@ -188,7 +201,7 @@ export async function downloadVideoFromUrl(
     const stat = fs.statSync(outTemplate);
     return {
       absPath: outTemplate,
-      originalFilename: `${currentUrl.hostname}-video.mp4`,
+      originalFilename: `${safeVideoTitle(stdout.trim().split(/\r?\n/)[0] || '')}.mp4`,
       mimeType: 'video/mp4',
       sizeBytes: stat.size,
     };
