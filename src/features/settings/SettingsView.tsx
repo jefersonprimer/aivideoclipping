@@ -113,6 +113,7 @@ export function SettingsView({ settings, onUpdated }: SettingsViewProps) {
               <option value="center">Centralizado</option>
               <option value="manual">Posição Manual</option>
               <option value="split_screen">Foco inteligente por fala (1+ pessoas)</option>
+              <option value="smart_layout">Smart Layout (webcam + conteúdo)</option>
             </select>
           </div>
 

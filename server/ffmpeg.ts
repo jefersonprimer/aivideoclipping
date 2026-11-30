@@ -11,6 +11,7 @@ import type {
   AspectRatio,
   FramingMode,
   SplitScreenConfig,
+  SmartLayoutConfig,
   SubtitleStyle,
   TranscriptSegment,
 } from './types.ts';
@@ -111,15 +112,19 @@ export async function extractThumbnail(
 
 export async function extractAudio(
   videoPath: string,
-  outAudioPath: string
+  outAudioPath: string,
+  startTime: number = 0,
+  durationSec?: number,
 ): Promise<void> {
   await fs.promises.mkdir(path.dirname(outAudioPath), { recursive: true });
   await execFileAsync(
     FFMPEG_PATH,
     [
       '-y',
+      ...(startTime > 0 ? ['-ss', String(startTime)] : []),
       '-i',
       videoPath,
+      ...(durationSec !== undefined ? ['-t', String(durationSec)] : []),
       '-vn',
       '-ac',
       '1',
@@ -309,6 +314,7 @@ export interface RenderClipParams {
   cropOffsetX: number; // 0..1
   framingMode?: FramingMode;
   splitScreen?: SplitScreenConfig;
+  smartLayout?: SmartLayoutConfig;
   adaptiveFraming?: AdaptiveFramingPlan;
   subtitleEnabled: boolean;
 }
@@ -403,6 +409,62 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
   const duration = Math.max(0.5, endTime - startTime);
   const hasSubtitles = Boolean(subtitleEnabled && assPath && fs.existsSync(assPath));
+
+  if (framingMode === 'smart_layout') {
+    const config = params.smartLayout;
+    if (!config?.intervals.length) throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
+    const scenes = config.intervals.map((item) => ({
+      start: Math.max(0, item.start), end: Math.min(duration, item.end), mode: item.mode,
+    })).filter((item) => item.end - item.start >= 0.08).sort((a, b) => a.start - b.start);
+    if (!scenes.length) throw new Error('A timeline do Smart Layout está vazia.');
+    const cam = config.camera;
+    const camX = Math.max(0, Math.min(srcWidth - 2, Math.round(cam.x * srcWidth / 2) * 2));
+    const camY = Math.max(0, Math.min(srcHeight - 2, Math.round(cam.y * srcHeight / 2) * 2));
+    const regionW = Math.max(2, Math.min(srcWidth - camX, Math.round(cam.width * srcWidth / 2) * 2));
+    const regionH = Math.max(2, Math.min(srcHeight - camY, Math.round(cam.height * srcHeight / 2) * 2));
+    const cameraCrop = (targetAspect: number) => {
+      let width = regionW; let height = regionH;
+      if (width / height > targetAspect) width = Math.max(2, Math.floor((height * targetAspect) / 2) * 2);
+      else height = Math.max(2, Math.floor((width / targetAspect) / 2) * 2);
+      return { width, height, x: camX + Math.floor((regionW - width) / 4) * 2, y: camY + Math.floor((regionH - height) / 4) * 2 };
+    };
+    const branches = scenes.reduce((sum, scene) => sum + (scene.mode === 'stacked' ? 2 : 1), 0);
+    const labels = Array.from({ length: branches }, (_, i) => `[sl${i}]`).join('');
+    const filters: string[] = [branches === 1 ? `[0:v]null${labels}` : `[0:v]split=${branches}${labels}`];
+    const sceneLabels: string[] = [];
+    let branch = 0;
+    scenes.forEach((scene, index) => {
+      const camInput = `[sl${branch++}]`;
+      const camLabel = `[slcam${index}]`;
+      const trim = `trim=start=${scene.start.toFixed(3)}:end=${scene.end.toFixed(3)},setpts=PTS-STARTPTS`;
+      if (scene.mode === 'camera_full') {
+        const crop = cameraCrop(1080 / 1920);
+        filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:1920:flags=lanczos,${trim},setsar=1${camLabel}`);
+        sceneLabels.push(camLabel);
+      } else {
+        const crop = cameraCrop(1080 / 720);
+        filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:720:flags=lanczos,${trim},setsar=1${camLabel}`);
+        const contentLabel = `[slcontent${index}]`;
+        // A broad 9:10 crop keeps more gameplay/context visible in the lower panel.
+        const contentW = Math.max(2, Math.min(srcWidth - (srcWidth % 2), Math.floor(Math.min(srcWidth, srcHeight * 0.9) / 2) * 2));
+        const contentH = Math.max(2, Math.min(srcHeight - (srcHeight % 2), Math.floor(contentW / 0.9 / 2) * 2));
+        const contentX = Math.max(0, Math.floor((srcWidth - contentW) / 4) * 2);
+        const contentY = Math.max(0, Math.floor((srcHeight - contentH) / 4) * 2);
+        filters.push(`[sl${branch++}]crop=${contentW}:${contentH}:${contentX}:${contentY},scale=1080:1200:flags=lanczos,${trim},setsar=1${contentLabel}`);
+        const stacked = `[slscene${index}]`;
+        filters.push(`${camLabel}${contentLabel}vstack=inputs=2${stacked}`);
+        sceneLabels.push(stacked);
+      }
+    });
+    const subtitleFilter = hasSubtitles ? `,ass='${escapeFilterPath(assPath!)}'` : '';
+    filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0${subtitleFilter}[vout]`);
+    const args = ['-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+      '-filter_complex', filters.join(';'), '-map', '[vout]'];
+    if (hasAudio) args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest'); else args.push('-an');
+    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath);
+    await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+    return;
+  }
 
   if (framingMode === 'split_screen') {
     if (params.adaptiveFraming) {

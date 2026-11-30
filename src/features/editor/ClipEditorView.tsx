@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowUpDown,
   Check,
+  Crosshair,
   Download,
   Loader2,
   Pause,
@@ -23,6 +24,7 @@ import {
   type MediaFile,
   type SplitPersonSettings,
   type SplitScreenConfig,
+  type SmartLayoutConfig,
   type SplitTrackKeyframe,
   type SubtitlePosition,
   type SubtitleStyle,
@@ -144,6 +146,25 @@ function computeSplitLiveStyle(
   };
 }
 
+function computeSmartRegionStyle(
+  region: { x: number; y: number; width: number; height: number },
+  srcWidth: number,
+  srcHeight: number,
+  targetAspect: number,
+): React.CSSProperties {
+  let cropW = region.width; let cropH = region.height;
+  const regionAspect = (cropW * srcWidth) / Math.max(1, cropH * srcHeight);
+  if (regionAspect > targetAspect) cropW = cropH * srcHeight * targetAspect / srcWidth;
+  else cropH = cropW * srcWidth / (srcHeight * targetAspect);
+  const x = region.x + (region.width - cropW) / 2;
+  const y = region.y + (region.height - cropH) / 2;
+  return {
+    position: 'absolute', top: 0, left: 0, maxWidth: 'none', maxHeight: 'none',
+    width: `${100 / Math.max(0.01, cropW)}%`, height: `${100 / Math.max(0.01, cropH)}%`,
+    transform: `translate(${-x / Math.max(0.01, cropW) * 100}%, ${-y / Math.max(0.01, cropH) * 100}%)`,
+  };
+}
+
 interface ClipEditorViewProps {
   clipId: string;
   onBack: (projectId?: string) => void;
@@ -170,6 +191,10 @@ export function ClipEditorView({
   const [splitScreen, setSplitScreen] = useState<SplitScreenConfig>(
     createDefaultSplitScreen
   );
+  const [smartLayout, setSmartLayout] = useState<SmartLayoutConfig>({
+    camera: { x: 0.68, y: 0.58, width: 0.29, height: 0.39 },
+    intervals: [{ start: 0, end: 10, mode: 'stacked' }], autoDetected: false,
+  });
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
     SUBTITLE_PRESETS[0].style
   );
@@ -185,11 +210,13 @@ export function ClipEditorView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [detectingSplit, setDetectingSplit] = useState(false);
+  const [selectingCamera, setSelectingCamera] = useState(false);
 
   // Player & Timeline state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const bottomVideoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const cameraSelectionStart = useRef<{ x: number; y: number } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(
@@ -213,6 +240,10 @@ export function ClipEditorView({
       setFramingMode(data.clip.framingMode);
       setCropOffsetX(data.clip.cropOffsetX);
       setSplitScreen(data.clip.splitScreen ?? createDefaultSplitScreen());
+      setSmartLayout(data.clip.smartLayout ?? {
+        camera: { x: 0.68, y: 0.58, width: 0.29, height: 0.39 },
+        intervals: [{ start: 0, end: data.clip.endTime - data.clip.startTime, mode: 'stacked' }], autoDetected: false,
+      });
       setSubtitleStyle(data.clip.subtitleStyle);
       setCurrentTime(data.clip.startTime);
     } catch (err) {
@@ -226,6 +257,10 @@ export function ClipEditorView({
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (framingMode !== 'smart_layout') setSelectingCamera(false);
+  }, [framingMode]);
+
   // Keep live video inside [startTime, endTime] and sync split-screen bottom video
   useEffect(() => {
     const video = videoRef.current;
@@ -234,7 +269,7 @@ export function ClipEditorView({
     if (video.currentTime < startTime || video.currentTime > endTime) {
       video.currentTime = startTime;
     }
-    if (bot && framingMode === 'split_screen') {
+    if (bot && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
       if (Math.abs(bot.currentTime - video.currentTime) > 0.08) {
         bot.currentTime = video.currentTime;
       }
@@ -244,7 +279,7 @@ export function ClipEditorView({
         bot.pause();
       }
     }
-  }, [startTime, endTime, previewMode, framingMode]);
+  }, [startTime, endTime, previewMode, framingMode, currentTime]);
 
   const handleTimeUpdate = () => {
     const video = videoRef.current;
@@ -257,7 +292,7 @@ export function ClipEditorView({
         }
       } else if (
         bottomVideoRef.current &&
-        framingMode === 'split_screen' &&
+        (framingMode === 'split_screen' || framingMode === 'smart_layout') &&
         Math.abs(bottomVideoRef.current.currentTime - video.currentTime) > 0.1
       ) {
         bottomVideoRef.current.currentTime = video.currentTime;
@@ -276,7 +311,7 @@ export function ClipEditorView({
       if (previewMode === 'live' && (video.currentTime < startTime || video.currentTime >= endTime)) {
         video.currentTime = startTime;
       }
-      if (bot && previewMode === 'live' && framingMode === 'split_screen') {
+      if (bot && previewMode === 'live' && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
         bot.currentTime = video.currentTime;
         void bot.play().catch(() => undefined);
       }
@@ -356,6 +391,58 @@ export function ClipEditorView({
     }
   };
 
+  const handleSuggestSmartLayout = async () => {
+    if (!clip) return;
+    setDetectingSplit(true);
+    setError(null);
+    try {
+      const { clip: updated } = await api.clips.suggestSmartLayout(clip.id, smartLayout.camera);
+      setClip(updated);
+      setSmartLayout(updated.smartLayout ?? smartLayout);
+      setFramingMode('smart_layout');
+      setAspectRatio('9:16');
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao sugerir layouts.');
+    } finally { setDetectingSplit(false); }
+  };
+
+  const pointerPosition = (event: React.PointerEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height)),
+    };
+  };
+
+  const handleCameraPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!selectingCamera) return;
+    const point = pointerPosition(event);
+    cameraSelectionStart.current = point;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setSmartLayout((prev) => ({ ...prev, autoDetected: false, camera: { ...prev.camera, x: point.x, y: point.y, width: 0.02, height: 0.02 } }));
+  };
+
+  const handleCameraPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const origin = cameraSelectionStart.current;
+    if (!selectingCamera || !origin) return;
+    const point = pointerPosition(event);
+    setSmartLayout((prev) => ({
+      ...prev,
+      autoDetected: false,
+      camera: {
+        x: Math.min(origin.x, point.x), y: Math.min(origin.y, point.y),
+        width: Math.max(0.02, Math.abs(point.x - origin.x)),
+        height: Math.max(0.02, Math.abs(point.y - origin.y)),
+      },
+    }));
+  };
+
+  const handleCameraPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    cameraSelectionStart.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  };
+
   const handleSave = async (): Promise<Clip | null> => {
     if (!clip) return null;
     setSaving(true);
@@ -368,10 +455,11 @@ export function ClipEditorView({
         title,
         startTime,
         endTime,
-        aspectRatio: framingMode === 'split_screen' ? '9:16' : aspectRatio,
+        aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
         framingMode,
         cropOffsetX,
         splitScreen,
+        smartLayout,
         subtitleStyle,
       });
       setClip(updated);
@@ -585,14 +673,54 @@ export function ClipEditorView({
           <div className="flex flex-1 items-center justify-center min-h-[340px]">
             <div
               className={`relative overflow-hidden rounded-xl border border-zinc-800 bg-black shadow-2xl ${
-                aspectRatio === '9:16'
+                selectingCamera && framingMode === 'smart_layout'
+                  ? 'w-full max-w-2xl max-h-[54vh]'
+                  : aspectRatio === '9:16'
                   ? 'aspect-[9/16] h-[54vh] max-h-[540px]'
                   : aspectRatio === '1:1'
                     ? 'aspect-square h-[52vh] max-h-[480px]'
                     : 'aspect-video w-full max-w-2xl'
               }`}
+              style={selectingCamera && framingMode === 'smart_layout' ? { aspectRatio: `${media.width}/${media.height}` } : undefined}
             >
-              {previewMode === 'rendered' && clip.renderStatus === 'ready' ? (
+              {selectingCamera && framingMode === 'smart_layout' ? (
+                <>
+                  <video
+                    ref={videoRef}
+                    src={`/api/v1/media/${media.id}/stream`}
+                    onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                    onTimeUpdate={handleTimeUpdate}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-fill"
+                  />
+                  <div
+                    className="absolute inset-0 cursor-crosshair touch-none"
+                    onPointerDown={handleCameraPointerDown}
+                    onPointerMove={handleCameraPointerMove}
+                    onPointerUp={handleCameraPointerUp}
+                    onPointerCancel={handleCameraPointerUp}
+                  >
+                    <div
+                      className="absolute rounded-md border-2 border-fuchsia-300 bg-fuchsia-500/20 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
+                      style={{
+                        left: `${smartLayout.camera.x * 100}%`, top: `${smartLayout.camera.y * 100}%`,
+                        width: `${smartLayout.camera.width * 100}%`, height: `${smartLayout.camera.height * 100}%`,
+                      }}
+                    >
+                      <span className="absolute -top-6 left-0 rounded bg-fuchsia-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">WEBCAM</span>
+                    </div>
+                    <div className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-[11px] text-white">
+                      <span>Arraste para contornar a webcam</span>
+                      <button type="button" className="pointer-events-auto rounded-full bg-white/15 px-2 py-1 hover:bg-white/25" onPointerDown={(event) => event.stopPropagation()} onClick={() => {
+                        const video = videoRef.current;
+                        if (video?.paused) void video.play().catch(() => undefined);
+                        else video?.pause();
+                      }}>{isPlaying ? 'Pausar' : 'Continuar'}</button>
+                    </div>
+                  </div>
+                </>
+              ) : previewMode === 'rendered' && clip.renderStatus === 'ready' ? (
                 <video
                   ref={videoRef}
                   src={`/api/v1/clips/${clip.id}/stream?t=${clip.renderedAt || ''}`}
@@ -603,6 +731,27 @@ export function ClipEditorView({
                   loop
                   className="h-full w-full object-contain cursor-pointer"
                 />
+              ) : framingMode === 'smart_layout' ? (
+                (() => {
+                  const relative = Math.max(0, currentTime - startTime);
+                  const interval = smartLayout.intervals.find((item) => relative >= item.start && relative < item.end);
+                  const full = interval?.mode === 'camera_full';
+                  const contentRegion = { x: 0, y: 0, width: 1, height: 1 };
+                  return <div className="flex h-full w-full flex-col cursor-pointer" onClick={togglePlay}>
+                    <div className={`relative w-full overflow-hidden bg-black ${full ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
+                      <video ref={videoRef} src={`/api/v1/media/${media.id}/stream`}
+                        onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                        onPlay={() => { setIsPlaying(true); if (!full && bottomVideoRef.current && videoRef.current) { bottomVideoRef.current.currentTime = videoRef.current.currentTime; void bottomVideoRef.current.play().catch(() => undefined); } }}
+                        onPause={() => { setIsPlaying(false); bottomVideoRef.current?.pause(); }} onTimeUpdate={handleTimeUpdate}
+                        style={computeSmartRegionStyle(smartLayout.camera, media.width, media.height, full ? 1080 / 1920 : 1080 / 720)} />
+                    </div>
+                    {!full && <div className="relative h-[62.5%] w-full overflow-hidden bg-black">
+                      <video ref={bottomVideoRef} muted src={`/api/v1/media/${media.id}/stream`}
+                        onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                        style={computeSmartRegionStyle(contentRegion, media.width, media.height, 1080 / 1200)} />
+                    </div>}
+                  </div>;
+                })()
               ) : framingMode === 'split_screen' ? (
                 <>
                   <div
@@ -994,6 +1143,7 @@ export function ClipEditorView({
                             setFramingMode('center');
                             setCropOffsetX(0.5);
                           }
+                          if (framingMode === 'smart_layout' && ratio !== '9:16') setFramingMode('center');
                         }}
                         className={`rounded-lg border py-2 font-mono text-xs font-medium transition-colors ${
                           aspectRatio === ratio
@@ -1011,7 +1161,7 @@ export function ClipEditorView({
                   <label className="block text-xs font-medium text-zinc-400 mb-1.5">
                     Enquadramento
                   </label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -1053,6 +1203,15 @@ export function ClipEditorView({
                       }`}
                     >
                       Foco por falante
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setFramingMode('smart_layout'); setAspectRatio('9:16'); }}
+                      className={`rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        framingMode === 'smart_layout' ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300' : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Smart Layout
                     </button>
                   </div>
 
@@ -1236,6 +1395,76 @@ export function ClipEditorView({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {framingMode === 'smart_layout' && (
+                    <div className="mt-3 space-y-3 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                      <div>
+                        <p className="text-xs font-medium text-zinc-200">Câmera e análise automática</p>
+                        <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">Marque a webcam uma vez; a análise ignora essa área ao medir a atividade do conteúdo e usa esse recorte nos layouts.</p>
+                      </div>
+                      <button type="button" onClick={() => {
+                        if (!selectingCamera) {
+                          setPreviewMode('live');
+                          videoRef.current?.pause();
+                          setIsPlaying(false);
+                        }
+                        setSelectingCamera((active) => !active);
+                      }}
+                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${selectingCamera ? 'border-fuchsia-400 bg-fuchsia-500/15 text-fuchsia-200' : 'border-zinc-700 text-zinc-200 hover:bg-zinc-900'}`}>
+                        <Crosshair className="h-3.5 w-3.5" />
+                        {selectingCamera ? 'Concluir seleção da webcam' : 'Desenhar área da webcam no vídeo'}
+                      </button>
+                      {selectingCamera && (
+                        <p className="text-[11px] leading-relaxed text-fuchsia-200/80">Arraste do canto superior esquerdo ao canto inferior direito da webcam. Você também pode arrastar na direção inversa.</p>
+                      )}
+                      <button type="button" onClick={() => {
+                        setSmartLayout((prev) => ({
+                          ...prev,
+                          autoDetected: false,
+                          intervals: [{ start: 0, end: Math.max(0.2, endTime - startTime), mode: 'stacked' }],
+                        }));
+                        setPreviewMode('live');
+                        setSelectingCamera(false);
+                      }}
+                        className="inline-flex w-full items-center justify-center rounded-lg border border-emerald-700/60 bg-emerald-950/30 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/40">
+                        Webcam em cima + conteúdo embaixo no corte inteiro
+                      </button>
+                      {([
+                        ['x', 'Posição X'], ['y', 'Posição Y'], ['width', 'Largura'], ['height', 'Altura'],
+                      ] as const).map(([key, label]) => (
+                        <label key={key} className="block text-[11px] text-zinc-400">
+                          <span className="mb-1 flex justify-between"><span>{label}</span><span>{Math.round(smartLayout.camera[key] * 100)}%</span></span>
+                          <input type="range" min={0.02} max={0.98} step={0.01} value={smartLayout.camera[key]}
+                            onChange={(event) => setSmartLayout((prev) => ({ ...prev, autoDetected: false, camera: { ...prev.camera, [key]: Number(event.target.value) } }))}
+                            className="w-full accent-indigo-500" />
+                        </label>
+                      ))}
+                      <button type="button" disabled={detectingSplit} onClick={() => void handleSuggestSmartLayout()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600/20 border border-indigo-500/40 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-50">
+                        {detectingSplit ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                        {detectingSplit ? 'Analisando vídeo...' : smartLayout.autoDetected ? 'Analisar novamente' : 'Sugerir layouts'}
+                      </button>
+                      <div className="space-y-1.5 border-t border-zinc-800 pt-2">
+                        <p className="text-[11px] font-medium text-zinc-400">Timeline · tempos relativos ao corte</p>
+                        {smartLayout.intervals.map((interval, index) => (
+                          <div key={`${interval.start}-${index}`} className="flex items-center gap-1.5 text-[10px]">
+                            <span className="w-20 font-mono text-zinc-500">{formatTimecode(interval.start)}–{formatTimecode(interval.end)}</span>
+                            <select value={interval.mode} onChange={(event) => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: event.target.value as 'stacked' | 'camera_full' } : item) }))}
+                              className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-zinc-300">
+                              <option value="stacked">Webcam + conteúdo</option><option value="camera_full">Criador em tela cheia</option>
+                            </select>
+                            <button type="button" title="Usar webcam + conteúdo neste trecho" onClick={() => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: 'stacked' } : item) }))} className="px-1 text-zinc-500 hover:text-zinc-200">↺</button>
+                          </div>
+                        ))}
+                        <button type="button" onClick={() => {
+                          const at = Math.max(0, Math.min(endTime - startTime - 0.2, currentTime - startTime));
+                          const intervals = smartLayout.intervals.flatMap((item) => item.end <= at ? [item] : item.start < at ? [{ ...item, end: at }] : []);
+                          intervals.push({ start: at, end: Math.max(at + 0.2, endTime - startTime), mode: 'camera_full' as const });
+                          setSmartLayout((prev) => ({ ...prev, intervals, autoDetected: false }));
+                        }} className="text-[11px] text-indigo-300 hover:text-indigo-200">+ Tela cheia do ponto atual até o fim</button>
+                      </div>
                     </div>
                   )}
                 </div>

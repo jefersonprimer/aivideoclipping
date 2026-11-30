@@ -8,6 +8,7 @@ import type {
   ProcessingJob,
   Project,
   SplitScreenConfig,
+  SmartLayoutConfig,
   SubtitleStyle,
   Transcript,
   TranscriptSegment,
@@ -125,6 +126,8 @@ export const api = {
         targetClips: number;
         minDurationSec: number;
         maxDurationSec: number;
+        sourceStartTime: number;
+        sourceEndTime: number;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
         subtitleStyle: SubtitleStyle;
@@ -190,6 +193,7 @@ export const api = {
         framingMode?: FramingMode;
         cropOffsetX?: number;
         splitScreen?: SplitScreenConfig;
+        smartLayout?: SmartLayoutConfig;
         subtitleStyle?: Partial<SubtitleStyle>;
       }
     ) =>
@@ -206,6 +210,12 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
+      }),
+    suggestSmartLayout: (id: string, camera: SmartLayoutConfig['camera']) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}/suggest-smart-layout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ camera }),
       }),
     delete: (id: string) =>
       request<{ deleted: boolean }>(`/api/v1/clips/${id}`, {

@@ -24,10 +24,12 @@ import type {
   Project,
   SplitPersonSettings,
   SplitScreenConfig,
+  SmartLayoutConfig,
   SubtitleStyle,
   TranscriptSegment,
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
+import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayout.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -632,7 +634,7 @@ async function bootstrap() {
     const settings = state.settings;
 
     const requestedFraming = body.framingMode ?? settings.defaultFramingMode;
-    const framingMode: FramingMode = ['center', 'manual', 'split_screen'].includes(
+    const framingMode: FramingMode = ['center', 'manual', 'split_screen', 'smart_layout'].includes(
       requestedFraming
     )
       ? (requestedFraming as FramingMode)
@@ -640,11 +642,21 @@ async function bootstrap() {
 
     const requestedAspect = body.aspectRatio ?? settings.defaultAspectRatio;
     const aspectRatio: AspectRatio =
-      framingMode === 'split_screen'
+      framingMode === 'split_screen' || framingMode === 'smart_layout'
         ? '9:16'
         : ['9:16', '16:9', '1:1'].includes(requestedAspect)
           ? (requestedAspect as AspectRatio)
           : '9:16';
+
+    const sourceStartTime = Math.max(0, Math.min(media.durationSec, Number(body.sourceStartTime) || 0));
+    const sourceEndTime = Math.max(sourceStartTime, Math.min(
+      media.durationSec,
+      Number.isFinite(Number(body.sourceEndTime)) ? Number(body.sourceEndTime) : media.durationSec,
+    ));
+    if (sourceEndTime - sourceStartTime < 2) {
+      res.status(400).json({ error: 'Selecione um trecho de pelo menos 2 segundos.' });
+      return;
+    }
 
     const options: ProcessOptions = {
       targetClips: Math.max(1, Math.min(10, Number(body.targetClips) || 3)),
@@ -652,6 +664,8 @@ async function bootstrap() {
       maxDurationSec: Math.max(15, Math.min(180, Number(body.maxDurationSec) || 60)),
       aspectRatio,
       framingMode,
+      sourceStartTime,
+      sourceEndTime,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
         ...settings.defaultSubtitleStyle,
@@ -823,6 +837,7 @@ async function bootstrap() {
       framingMode?: FramingMode;
       cropOffsetX?: number;
       splitScreen?: Partial<SplitScreenConfig>;
+      smartLayout?: SmartLayoutConfig;
       subtitleStyle?: Partial<SubtitleStyle>;
     };
 
@@ -844,7 +859,7 @@ async function bootstrap() {
     if (body.aspectRatio && ['9:16', '16:9', '1:1'].includes(body.aspectRatio)) {
       clip.aspectRatio = body.aspectRatio;
     }
-    if (body.framingMode && ['center', 'manual', 'split_screen'].includes(body.framingMode)) {
+    if (body.framingMode && ['center', 'manual', 'split_screen', 'smart_layout'].includes(body.framingMode)) {
       clip.framingMode = body.framingMode;
       if (body.framingMode === 'center') {
         clip.cropOffsetX = 0.5;
@@ -853,6 +868,9 @@ async function bootstrap() {
         if (!clip.splitScreen) {
           clip.splitScreen = createDefaultSplitScreenConfig();
         }
+      } else if (body.framingMode === 'smart_layout') {
+        clip.aspectRatio = '9:16';
+        if (!clip.smartLayout) clip.smartLayout = createDefaultSmartLayout(clip.endTime - clip.startTime);
       }
     }
     if (typeof body.cropOffsetX === 'number' && Number.isFinite(body.cropOffsetX)) {
@@ -910,7 +928,28 @@ async function bootstrap() {
       clip.splitScreen.autoDetected = false;
     }
 
-    if (clip.framingMode === 'split_screen') {
+    if (body.smartLayout && typeof body.smartLayout === 'object') {
+      const incoming = body.smartLayout;
+      const clamp = (value: number, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+      const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
+      const camera = incoming.camera ?? base.camera;
+      const x = clamp(Number(camera.x), base.camera.x);
+      const y = clamp(Number(camera.y), base.camera.y);
+      const width = Math.max(0.05, Math.min(1 - x, clamp(Number(camera.width), base.camera.width)));
+      const height = Math.max(0.05, Math.min(1 - y, clamp(Number(camera.height), base.camera.height)));
+      const intervals = Array.isArray(incoming.intervals) ? incoming.intervals.slice(0, 500).map((item) => ({
+        start: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.start) || 0)),
+        end: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.end) || 0)),
+        mode: item.mode === 'camera_full' ? 'camera_full' as const : 'stacked' as const,
+        confidence: Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, Number(item.confidence))) : undefined,
+      })).filter((item) => item.end > item.start) : base.intervals;
+      clip.smartLayout = { camera: { x, y, width, height }, intervals,
+        autoDetected: Boolean(incoming.autoDetected) && clip.startTime === prevStart && clip.endTime === prevEnd };
+    } else if (clip.smartLayout && (clip.startTime !== prevStart || clip.endTime !== prevEnd)) {
+      clip.smartLayout.autoDetected = false;
+    }
+
+    if (clip.framingMode === 'split_screen' || clip.framingMode === 'smart_layout') {
       clip.aspectRatio = '9:16';
     }
 
@@ -974,6 +1013,32 @@ async function bootstrap() {
           ? err.message
           : 'Falha ao detectar rostos para Tela Dividida.';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/suggest-smart-layout', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((item) => item.id === req.params.id);
+    if (!clip) { res.status(404).json({ error: 'Corte não encontrado.' }); return; }
+    const media = state.mediaFiles.find((item) => item.id === clip.mediaId);
+    if (!media) { res.status(404).json({ error: 'Vídeo original associado não encontrado.' }); return; }
+    try {
+      const body = (req.body ?? {}) as { camera?: SmartLayoutConfig['camera'] };
+      const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
+      const camera = body.camera ?? base.camera;
+      const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
+      clip.smartLayout = await suggestSmartLayout(
+        storage.getFilePath(media.relativePath), clip.startTime, clip.endTime,
+        transcript?.segments ?? [], camera,
+      );
+      clip.framingMode = 'smart_layout';
+      clip.aspectRatio = '9:16';
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Falha ao sugerir os layouts.';
+      res.status(500).json({ error: message });
     }
   });
 

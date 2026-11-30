@@ -10,7 +10,20 @@ export type JobStatus =
   | 'cancelled';
 
 export type AspectRatio = '9:16' | '16:9' | '1:1';
-export type FramingMode = 'center' | 'manual' | 'split_screen';
+export type FramingMode = 'center' | 'manual' | 'split_screen' | 'smart_layout';
+
+export interface SmartLayoutInterval {
+  start: number;
+  end: number;
+  mode: 'stacked' | 'camera_full';
+  confidence?: number;
+}
+
+export interface SmartLayoutConfig {
+  camera: { x: number; y: number; width: number; height: number };
+  intervals: SmartLayoutInterval[];
+  autoDetected: boolean;
+}
 export type SubtitlePosition = 'top' | 'middle' | 'bottom';
 export type SubtitlePresetId =
   | 'viral-bold'
@@ -77,6 +90,7 @@ export interface Transcript {
   mediaId: string;
   language: string;
   segments: TranscriptSegment[];
+  coverage?: Array<{ start: number; end: number }>;
   createdAt: string;
   updatedAt: string;
 }
@@ -113,6 +127,7 @@ export interface Clip {
   framingMode: FramingMode;
   cropOffsetX: number;
   splitScreen?: SplitScreenConfig;
+  smartLayout?: SmartLayoutConfig;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;
   relativeSubtitlePath?: string;

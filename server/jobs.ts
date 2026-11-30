@@ -14,6 +14,7 @@ import {
 import { detectSplitScreenTracks } from './splitScreen.ts';
 import { analyzeAdaptiveFraming, type AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import { localSpeakerProvider } from './providers.ts';
+import { createDefaultSmartLayout, suggestSmartLayout } from './smartLayout.ts';
 import { db, storage } from './storage.ts';
 import type {
   Clip,
@@ -195,6 +196,9 @@ async function runPipeline(
     db.commit();
 
     checkCancelled(job.id);
+    const sourceStartTime = Math.max(0, Math.min(media.durationSec, options.sourceStartTime ?? 0));
+    const sourceEndTime = Math.max(sourceStartTime + 2, Math.min(media.durationSec, options.sourceEndTime ?? media.durationSec));
+    const sourceDuration = Math.max(2, sourceEndTime - sourceStartTime);
 
     let transcript: Transcript | undefined;
     let candidates: Array<{
@@ -212,7 +216,7 @@ async function runPipeline(
         message: 'Vídeo sem faixa de áudio. Selecionando trechos visuais...',
       });
 
-      const total = Math.max(4, media.durationSec);
+      const total = sourceDuration;
       const count = Math.max(
         1,
         Math.min(options.targetClips, Math.floor(total / Math.max(5, options.minDurationSec)))
@@ -225,8 +229,8 @@ async function runPipeline(
 
       for (let i = 0; i < count; i++) {
         const windowStart = i * step;
-        const start = Number(Math.max(0, windowStart + Math.max(0, (step - targetLen) / 2)).toFixed(2));
-        const end = Number(Math.min(total, start + Math.min(targetLen, step)).toFixed(2));
+        const start = Number((sourceStartTime + Math.max(0, windowStart + Math.max(0, (step - targetLen) / 2))).toFixed(2));
+        const end = Number(Math.min(sourceEndTime, start + Math.min(targetLen, step)).toFixed(2));
         if (end - start >= 2) {
           candidates.push({
             start,
@@ -240,8 +244,8 @@ async function runPipeline(
 
       if (candidates.length === 0) {
         candidates.push({
-          start: 0,
-          end: Number(Math.min(total, options.maxDurationSec).toFixed(2)),
+          start: sourceStartTime,
+          end: Number(Math.min(sourceEndTime, sourceStartTime + options.maxDurationSec).toFixed(2)),
           title: 'Corte Visual Principal',
           reason: 'Arquivo sem faixa de áudio; trecho inicial selecionado automaticamente.',
           score: 70,
@@ -253,62 +257,74 @@ async function runPipeline(
         (t) => t.projectId === project.id && t.mediaId === media.id
       );
 
-      if (!transcript) {
+      const rangeAlreadyTranscribed = Boolean(transcript && (
+        !transcript.coverage || transcript.coverage.some((range) => range.start <= sourceStartTime && range.end >= sourceEndTime)
+      ));
+
+      if (!rangeAlreadyTranscribed) {
         updateJob(job, {
           status: 'transcribing',
           progress: 22,
-          message: 'Extraindo faixa de áudio para transcrição...',
+          message: `Extraindo áudio do trecho ${sourceStartTime.toFixed(0)}s–${sourceEndTime.toFixed(0)}s...`,
         });
+        const rangeAudioPath = storage.getFilePath(path.join('audio', project.id, `.range-${crypto.randomUUID()}.mp3`));
+        try {
+          await withStageMetrics(job.id, 'extrair áudio selecionado / ffmpeg', () =>
+            extractAudio(originalPath, rangeAudioPath, sourceStartTime, sourceDuration)
+          );
+          checkCancelled(job.id);
+          updateJob(job, {
+            status: 'transcribing', progress: 38,
+            message: `Transcrevendo o trecho selecionado (${Math.round(sourceDuration)}s)...`,
+          });
+          const localSegments = await withStageMetrics(job.id, 'transcrever trecho / faster-whisper', () =>
+            transcribeAudioWithTimestamps(rangeAudioPath, project.language || 'pt-BR', sourceDuration)
+          );
+          const segments = localSegments.map((segment) => ({
+            ...segment,
+            id: `seg-${crypto.randomUUID().slice(0, 8)}`,
+            start: segment.start + sourceStartTime,
+            end: segment.end + sourceStartTime,
+            words: segment.words.map((word) => ({ ...word, start: word.start + sourceStartTime, end: word.end + sourceStartTime })),
+          }));
 
-        const audioRelPath = path.join('audio', project.id, `${media.id}.mp3`);
-        const audioAbsPath = storage.getFilePath(audioRelPath);
-        await withStageMetrics(job.id, 'extrair áudio / ffmpeg', () => extractAudio(originalPath, audioAbsPath));
-        media.audioRelativePath = audioRelPath;
-        db.commit();
-
-        checkCancelled(job.id);
-
-        updateJob(job, {
-          status: 'transcribing',
-          progress: 38,
-          message: 'Transcrevendo falas e timestamps com IA...',
-        });
-
-        const segments = await withStageMetrics(job.id, 'transcrever áudio / faster-whisper', () =>
-          transcribeAudioWithTimestamps(audioAbsPath, project.language || 'pt-BR', media.durationSec)
-        );
-
-        if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true') {
-          try {
-            const speakers = await withStageMetrics(job.id, 'diarização / pyannote', () => localSpeakerProvider.diarize(audioAbsPath));
-            applySpeakerLabels(segments, speakers);
-          } catch (error) {
-            console.warn('Diarização local ignorada:', error instanceof Error ? error.message : error);
+          if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true') {
+            try {
+              const localTurns = await withStageMetrics(job.id, 'diarização trecho / pyannote', () => localSpeakerProvider.diarize(rangeAudioPath));
+              applySpeakerLabels(segments, localTurns.map((turn) => ({ ...turn, start: turn.start + sourceStartTime, end: turn.end + sourceStartTime })));
+            } catch (error) {
+              console.warn('Diarização local ignorada:', error instanceof Error ? error.message : error);
+            }
           }
+
+          const keptSegments = (transcript?.segments ?? []).filter((segment) => segment.end <= sourceStartTime || segment.start >= sourceEndTime);
+          const coverage = [...(transcript?.coverage ?? []), { start: sourceStartTime, end: sourceEndTime }]
+            .sort((a, b) => a.start - b.start)
+            .reduce<Array<{ start: number; end: number }>>((merged, range) => {
+              const last = merged[merged.length - 1];
+              if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+              else merged.push({ ...range });
+              return merged;
+            }, []);
+          const now = new Date().toISOString();
+          transcript = {
+            id: transcript?.id ?? `tr-${crypto.randomUUID().slice(0, 8)}`,
+            projectId: project.id, mediaId: media.id,
+            language: project.language || 'pt-BR',
+            segments: [...keptSegments, ...segments].sort((a, b) => a.start - b.start),
+            coverage,
+            createdAt: transcript?.createdAt ?? now,
+            updatedAt: now,
+          };
+          const existingIndex = state.transcripts.findIndex((item) => item.projectId === project.id && item.mediaId === media.id);
+          if (existingIndex >= 0) state.transcripts[existingIndex] = transcript;
+          else state.transcripts.push(transcript);
+          const transcriptRelPath = path.join('transcripts', project.id, 'transcript.json');
+          await storage.saveBuffer(transcriptRelPath, Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8'));
+          db.commit();
+        } finally {
+          await fs.promises.unlink(rangeAudioPath).catch(() => undefined);
         }
-
-        transcript = {
-          id: `tr-${crypto.randomUUID().slice(0, 8)}`,
-          projectId: project.id,
-          mediaId: media.id,
-          language: project.language || 'pt-BR',
-          segments,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-
-        const transcriptRelPath = path.join(
-          'transcripts',
-          project.id,
-          'transcript.json'
-        );
-        await storage.saveBuffer(
-          transcriptRelPath,
-          Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8')
-        );
-
-        state.transcripts.push(transcript);
-        db.commit();
       } else {
         updateJob(job, {
           status: 'transcribing',
@@ -325,9 +341,27 @@ async function runPipeline(
         message: 'Identificando os melhores momentos com gancho e conclusão...',
       });
 
-      candidates = await withStageMetrics(job.id, 'selecionar momentos', () => analyzeTranscriptForClips(
-        transcript.segments,
-        media.durationSec,
+      const selectedSegments = transcript.segments
+        .filter((segment) => segment.end > sourceStartTime && segment.start < sourceEndTime)
+        .map((segment) => {
+          const start = Math.max(sourceStartTime, segment.start);
+          const end = Math.min(sourceEndTime, segment.end);
+          return {
+            ...segment,
+            start: start - sourceStartTime,
+            end: end - sourceStartTime,
+            words: segment.words
+              .filter((word) => word.end > sourceStartTime && word.start < sourceEndTime)
+              .map((word) => ({
+                ...word,
+                start: Math.max(sourceStartTime, word.start) - sourceStartTime,
+                end: Math.min(sourceEndTime, word.end) - sourceStartTime,
+              })),
+          };
+        });
+      const selectedCandidates = await withStageMetrics(job.id, 'selecionar momentos no trecho', () => analyzeTranscriptForClips(
+        selectedSegments,
+        sourceDuration,
         {
           targetClips: options.targetClips,
           minDurationSec: options.minDurationSec,
@@ -335,6 +369,11 @@ async function runPipeline(
           language: project.language || 'pt-BR',
         }
       ));
+      candidates = selectedCandidates.map((item) => ({
+        ...item,
+        start: Number((item.start + sourceStartTime).toFixed(2)),
+        end: Number((item.end + sourceStartTime).toFixed(2)),
+      })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
     }
 
     checkCancelled(job.id);
@@ -367,7 +406,7 @@ async function runPipeline(
         startTime: cand.start,
         endTime: cand.end,
         aspectRatio:
-          options.framingMode === 'split_screen' ? '9:16' : options.aspectRatio,
+          options.framingMode === 'split_screen' || options.framingMode === 'smart_layout' ? '9:16' : options.aspectRatio,
         framingMode: options.framingMode,
         cropOffsetX: 0.5,
         subtitleStyle: { ...options.subtitleStyle },
@@ -444,23 +483,34 @@ export async function renderClipAsset(
     let adaptiveFraming: AdaptiveFramingPlan | undefined;
     let speakerTurns: Array<{ start: number; end: number; speaker: string }> | undefined;
 
-    if (
-      process.env.SPEAKER_DIARIZATION_ENABLED === 'true' &&
-      transcript
-    ) {
+    const clipTranscript = transcript?.segments.filter((segment) => segment.end > clip.startTime && segment.start < clip.endTime) ?? [];
+    if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true' && transcript &&
+        !clipTranscript.some((segment) => segment.speaker || segment.speakers?.length)) {
+      const rangeAudioPath = storage.getFilePath(path.join('audio', clip.projectId, `.diarize-${crypto.randomUUID()}.mp3`));
       try {
-        const audioRelPath = media.audioRelativePath || path.join('audio', media.projectId, `${media.id}.mp3`);
-        const audioAbsPath = storage.getFilePath(audioRelPath);
-        if (!fs.existsSync(audioAbsPath)) await extractAudio(originalPath, audioAbsPath);
-        speakerTurns = await localSpeakerProvider.diarize(audioAbsPath);
-        if (!transcript.segments.some((segment) => segment.speaker || segment.speakers?.length)) {
-          applySpeakerLabels(transcript.segments, speakerTurns);
-        }
+        await extractAudio(originalPath, rangeAudioPath, clip.startTime, clip.endTime - clip.startTime);
+        const localTurns = await localSpeakerProvider.diarize(rangeAudioPath);
+        speakerTurns = localTurns.map((turn) => ({ ...turn, start: turn.start + clip.startTime, end: turn.end + clip.startTime }));
+        applySpeakerLabels(transcript.segments, speakerTurns);
         transcript.updatedAt = new Date().toISOString();
-        media.audioRelativePath = audioRelPath;
         db.commit();
       } catch (error) {
         console.warn('Diarização do transcript existente ignorada:', error instanceof Error ? error.message : error);
+      } finally {
+        await fs.promises.unlink(rangeAudioPath).catch(() => undefined);
+      }
+    }
+
+    if (clip.framingMode === 'smart_layout' && !clip.smartLayout) {
+      try {
+        const defaults = createDefaultSmartLayout(clip.endTime - clip.startTime);
+        clip.smartLayout = await suggestSmartLayout(
+          originalPath, clip.startTime, clip.endTime, transcript?.segments ?? [], defaults.camera,
+        );
+        db.commit();
+      } catch (error) {
+        console.warn('Sugestão automática do Smart Layout ignorada:', error instanceof Error ? error.message : error);
+        clip.smartLayout = createDefaultSmartLayout(clip.endTime - clip.startTime);
       }
     }
 
@@ -519,6 +569,7 @@ export async function renderClipAsset(
       cropOffsetX: clip.cropOffsetX,
       framingMode: clip.framingMode,
       splitScreen: clip.splitScreen,
+      smartLayout: clip.smartLayout,
       adaptiveFraming,
       subtitleEnabled: clip.subtitleStyle.enabled,
     });

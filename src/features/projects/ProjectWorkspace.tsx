@@ -83,8 +83,10 @@ export function ProjectWorkspace({
   const [targetClips, setTargetClips] = useState(3);
   const [minDurationSec, setMinDurationSec] = useState(15);
   const [maxDurationSec, setMaxDurationSec] = useState(60);
+  const [sourceStartTime, setSourceStartTime] = useState(0);
+  const [sourceEndTime, setSourceEndTime] = useState(0);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>(
-    settings.defaultFramingMode === 'split_screen'
+    settings.defaultFramingMode === 'split_screen' || settings.defaultFramingMode === 'smart_layout'
       ? '9:16'
       : settings.defaultAspectRatio
   );
@@ -127,6 +129,12 @@ export function ProjectWorkspace({
   useEffect(() => {
     void loadProject();
   }, [loadProject]);
+
+  useEffect(() => {
+    if (!media) return;
+    setSourceStartTime(0);
+    setSourceEndTime(media.durationSec);
+  }, [media?.id, media?.durationSec]);
 
   // Subscribe to SSE if active job is running
   useEffect(() => {
@@ -229,7 +237,9 @@ export function ProjectWorkspace({
         targetClips,
         minDurationSec,
         maxDurationSec,
-        aspectRatio: framingMode === 'split_screen' ? '9:16' : aspectRatio,
+        sourceStartTime,
+        sourceEndTime,
+        aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
         framingMode,
         subtitleStyle: preset.style,
       });
@@ -604,6 +614,38 @@ export function ProjectWorkspace({
                     </div>
                   </div>
 
+                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-zinc-300">Trecho do vídeo para analisar</label>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-zinc-500">
+                          {formatTimecode(sourceStartTime)} – {formatTimecode(sourceEndTime)}
+                        </span>
+                        <button type="button" onClick={() => { setSourceStartTime(0); setSourceEndTime(media?.durationSec ?? 0); }}
+                          className="text-[10px] text-indigo-300 hover:text-indigo-200">Vídeo inteiro</button>
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <span className="w-12 shrink-0">Início</span>
+                      <input type="range" min={0} max={Math.max(1, media?.durationSec ?? 1)} step={1}
+                        value={sourceStartTime} onChange={(event) => setSourceStartTime(Math.min(Number(event.target.value), Math.max(0, sourceEndTime - 2)))}
+                        className="min-w-0 flex-1 accent-indigo-500" />
+                      <input type="number" min={0} max={Math.max(0, sourceEndTime - 2)} step={1} value={Math.round(sourceStartTime)}
+                        onChange={(event) => setSourceStartTime(Math.max(0, Math.min(Number(event.target.value) || 0, sourceEndTime - 2)))}
+                        className="w-16 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-right text-zinc-200" />
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <span className="w-12 shrink-0">Fim</span>
+                      <input type="range" min={Math.min(sourceStartTime + 2, media?.durationSec ?? 2)} max={Math.max(2, media?.durationSec ?? 2)} step={1}
+                        value={sourceEndTime} onChange={(event) => setSourceEndTime(Math.max(sourceStartTime + 2, Number(event.target.value)))}
+                        className="min-w-0 flex-1 accent-indigo-500" />
+                      <input type="number" min={sourceStartTime + 2} max={media?.durationSec ?? 2} step={1} value={Math.round(sourceEndTime)}
+                        onChange={(event) => setSourceEndTime(Math.min(media?.durationSec ?? sourceEndTime, Math.max(sourceStartTime + 2, Number(event.target.value) || 0)))}
+                        className="w-16 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-right text-zinc-200" />
+                    </label>
+                    <p className="text-[10px] text-zinc-500">A transcrição e a busca de cortes ficam limitadas a esse intervalo. Informe os tempos em segundos.</p>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-zinc-400 mb-1.5">
@@ -646,7 +688,7 @@ export function ProjectWorkspace({
                       onChange={(e) => {
                         const mode = e.target.value as FramingMode;
                         setFramingMode(mode);
-                        if (mode === 'split_screen') {
+                        if (mode === 'split_screen' || mode === 'smart_layout') {
                           setAspectRatio('9:16');
                         }
                       }}
@@ -657,10 +699,16 @@ export function ProjectWorkspace({
                       <option value="split_screen">
                         Foco inteligente por fala (1 ou mais pessoas · 9:16)
                       </option>
+                      <option value="smart_layout">Smart Layout · webcam + conteúdo (9:16)</option>
                     </select>
                     {framingMode === 'split_screen' && (
                       <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
                         O render final alterna entre foco e tela empilhada. Para identificar as vozes, habilite a diarização Pyannote no worker.
+                      </p>
+                    )}
+                    {framingMode === 'smart_layout' && (
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+                        Detecta trechos com fala e pouca atividade visual para ampliar a webcam. Ajuste a região e revise os cortes no editor.
                       </p>
                     )}
                   </div>
@@ -689,7 +737,8 @@ export function ProjectWorkspace({
                   <button
                     type="button"
                     onClick={handleStartProcessing}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0"
+                    disabled={sourceEndTime - sourceStartTime < 2}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Scissors className="h-4 w-4" />
                     {clips.length > 0
