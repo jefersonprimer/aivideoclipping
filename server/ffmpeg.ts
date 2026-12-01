@@ -9,6 +9,8 @@ import {
 import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import type {
   AspectRatio,
+  AutoHookConfig,
+  EnhancementOptions,
   FramingMode,
   SplitScreenConfig,
   SmartLayoutConfig,
@@ -110,6 +112,59 @@ export async function extractThumbnail(
   ]);
 }
 
+export async function extractFilmstrip(
+  videoPath: string,
+  outDir: string,
+  filePrefix: string,
+  durationSec: number,
+  frameCount: number = 8
+): Promise<string[]> {
+  await fs.promises.mkdir(outDir, { recursive: true });
+  const safeCount = Math.max(2, Math.min(12, Math.round(frameCount)));
+  const safeDuration = Math.max(1, durationSec);
+
+  const filenames: string[] = [];
+  for (let i = 0; i < safeCount; i++) {
+    filenames.push(`${filePrefix}-strip-${i}.jpg`);
+  }
+
+  const allExist = filenames.every((name) =>
+    fs.existsSync(path.join(outDir, name))
+  );
+  if (allExist) {
+    return filenames;
+  }
+
+  await Promise.all(
+    filenames.map(async (name, index) => {
+      const outPath = path.join(outDir, name);
+      if (fs.existsSync(outPath)) return;
+      const ratio = (index + 0.5) / safeCount;
+      const ts = Math.max(0, Math.min(safeDuration - 0.1, safeDuration * ratio));
+      await execFileAsync(
+        FFMPEG_PATH,
+        [
+          '-y',
+          '-ss',
+          ts.toFixed(2),
+          '-i',
+          videoPath,
+          '-vframes',
+          '1',
+          '-vf',
+          'scale=180:-2',
+          '-q:v',
+          '5',
+          outPath,
+        ],
+        { maxBuffer: 1024 * 1024 * 4 }
+      ).catch(() => undefined);
+    })
+  );
+
+  return filenames.filter((name) => fs.existsSync(path.join(outDir, name)));
+}
+
 export async function extractAudio(
   videoPath: string,
   outAudioPath: string,
@@ -138,6 +193,33 @@ export async function extractAudio(
     ],
     { maxBuffer: 1024 * 1024 * 10 }
   );
+}
+
+export async function analyzeAudioEnergyPerSecond(audioPath: string): Promise<number[]> {
+  const { stdout } = await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-v',
+      'error',
+      '-i',
+      audioPath,
+      '-af',
+      'asetnsamples=16000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-',
+      '-f',
+      'null',
+      '-',
+    ],
+    { maxBuffer: 1024 * 1024 * 10 }
+  );
+
+  const levels: number[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = line.match(/lavfi\.astats\.Overall\.RMS_level=([^\s]+)/);
+    if (!match) continue;
+    const val = Number(match[1]);
+    levels.push(Number.isFinite(val) ? Math.max(-90, Math.min(0, val)) : -90);
+  }
+  return levels;
 }
 
 function hexToAssColor(hex: string, alphaHex: string = '00'): string {
@@ -176,12 +258,28 @@ export function getTargetDimensions(aspectRatio: AspectRatio): { width: number; 
   }
 }
 
+function pickContextualEmoji(text: string): string {
+  const lower = text.toLowerCase();
+  if (/(dinheiro|lucro|venda|preço|caro|barato|invest)/.test(lower)) return '💰';
+  if (/(erro|problema|cuidado|nunca|pior|perigo)/.test(lower)) return '⚠️';
+  if (/(ideia|dica|segredo|aprenda|dica|como)/.test(lower)) return '💡';
+  if (/(sucesso|resultado|crescer|melhor|topo|vitória)/.test(lower)) return '🚀';
+  if (/(incrível|viral|surpreend|insano|melhor)/.test(lower)) return '🔥';
+  if (/(tempo|hora|minuto|rápido|agora)/.test(lower)) return '⏱️';
+  if (/\?/.test(lower)) return '🤔';
+  if (/!/.test(lower)) return '⚡';
+  return '';
+}
+
 export function generateAssContent(
   segments: TranscriptSegment[],
   style: SubtitleStyle,
   aspectRatio: AspectRatio,
   clipStart: number,
-  clipEnd: number
+  clipEnd: number,
+  autoHook?: AutoHookConfig,
+  hookTitle?: string,
+  aiEmojis?: boolean
 ): string {
   const { width, height } = getTargetDimensions(aspectRatio);
   const primaryAss = hexToAssColor(style.primaryColor, '00');
@@ -207,6 +305,41 @@ export function generateAssContent(
   const scaledFontSize =
     aspectRatio === '9:16' ? style.fontSize : Math.round(style.fontSize * 0.85);
 
+  const hookStyleId = autoHook?.styleId ?? 'classic';
+  const hookPlacement = autoHook?.placement ?? 'headline';
+  const hookAlignment = hookPlacement === 'center' ? 5 : 8;
+  const hookMarginV =
+    hookAlignment === 5 ? 0 : aspectRatio === '9:16' ? 170 : 72;
+  const hookFontSize =
+    aspectRatio === '9:16'
+      ? hookStyleId === 'editorial'
+        ? 58
+        : 52
+      : 44;
+
+  const hookPrimary =
+    hookStyleId === 'classic'
+      ? hexToAssColor('#111111', '00')
+      : hexToAssColor('#FFFFFF', '00');
+  const hookBack =
+    hookStyleId === 'sunset'
+      ? hexToAssColor('#EC4899', '00')
+      : hookStyleId === 'classic'
+        ? hexToAssColor('#FFFFFF', '00')
+        : '&H80000000';
+  const hookOutline =
+    hookStyleId === 'sunset'
+      ? hexToAssColor('#EC4899', '00')
+      : hookStyleId === 'classic'
+        ? hexToAssColor('#FFFFFF', '00')
+        : hexToAssColor('#000000', '00');
+  const hookBorderStyle =
+    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 3 : 1;
+  const hookOutlineWidth =
+    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 14 : 4;
+  const hookShadow =
+    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 0 : 2;
+
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${width}
@@ -217,6 +350,7 @@ WrapStyle: 2
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
+Style: Hook,${style.fontFamily || 'DejaVu Sans'},${hookFontSize},${hookPrimary},${hookPrimary},${hookOutline},${hookBack},-1,0,0,0,100,100,0,0,${hookBorderStyle},${hookOutlineWidth},${hookShadow},${hookAlignment},72,72,${hookMarginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -225,7 +359,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   const lines: string[] = [];
   const clipDuration = Math.max(0.1, clipEnd - clipStart);
 
-  for (const seg of segments) {
+  if (autoHook?.enabled && hookTitle?.trim()) {
+    const hookEnd = Math.min(clipDuration, 3.6);
+    const rawHook = hookTitle.trim().slice(0, 64);
+    const formattedHook =
+      hookStyleId === 'sunset' || hookStyleId === 'classic'
+        ? rawHook.toUpperCase()
+        : rawHook;
+    lines.push(
+      `Dialogue: 1,${formatAssTime(0)},${formatAssTime(hookEnd)},Hook,,0,0,0,,${escapeAssText(formattedHook)}`
+    );
+  }
+
+  for (const seg of (style.enabled ? segments : [])) {
     if (seg.end <= clipStart || seg.start >= clipEnd) continue;
 
     const words =
@@ -254,6 +400,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const chunkEnd = Math.min(clipDuration, chunk[chunk.length - 1].end - clipStart);
       if (chunkEnd <= chunkStart) continue;
 
+      const chunkEmoji = aiEmojis
+        ? pickContextualEmoji(chunk.map((w) => w.word).join(' '))
+        : '';
+      const emojiSuffix = chunkEmoji ? ` ${chunkEmoji}` : '';
+
       if (style.wordHighlight) {
         for (let wIdx = 0; wIdx < chunk.length; wIdx++) {
           const active = chunk[wIdx];
@@ -275,7 +426,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           });
 
           lines.push(
-            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${formattedWords.join(' ')}`
+            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${formattedWords.join(' ')}${emojiSuffix}`
           );
         }
       } else {
@@ -283,7 +434,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           .map((w) => escapeAssText(style.uppercase ? w.word.toUpperCase() : w.word))
           .join(' ');
         lines.push(
-          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${text}`
+          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${text}${emojiSuffix}`
         );
       }
     }
@@ -317,6 +468,167 @@ export interface RenderClipParams {
   smartLayout?: SmartLayoutConfig;
   adaptiveFraming?: AdaptiveFramingPlan;
   subtitleEnabled: boolean;
+  enhancements?: EnhancementOptions;
+  dubAudioPath?: string;
+}
+
+function getAudioFilterList(enhancements?: EnhancementOptions): string[] {
+  const filters: string[] = [];
+  if (enhancements?.speechCleanup) {
+    filters.push(
+      enhancements.speechCleanupMode === 'noise_only'
+        ? 'highpass=f=80,afftdn=nf=-18'
+        : 'highpass=f=85,afftdn=nf=-25,acompressor=threshold=-20dB:ratio=3:attack=5:release=50'
+    );
+  }
+  if (enhancements?.enhanceAudio) {
+    filters.push('equalizer=f=200:t=q:w=1.2:g=2,equalizer=f=3200:t=q:w=1.4:g=3');
+    if (!enhancements?.speechCleanup || enhancements.speechCleanupMode === 'noise_only') {
+      filters.push('acompressor=threshold=-18dB:ratio=2.5:attack=10:release=80');
+    }
+  }
+  if (enhancements?.speechCleanup || enhancements?.enhanceAudio) {
+    filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+  }
+  return filters;
+}
+
+function buildAudioGraphAndArgs(
+  hasAudio: boolean,
+  enhancements?: EnhancementOptions,
+  dubAudioPath?: string
+): { extraInputArgs: string[]; extraFilterGraph: string[]; audioOutputArgs: string[] } {
+  const hasDub = Boolean(dubAudioPath && fs.existsSync(dubAudioPath));
+  if (!hasAudio && !hasDub) {
+    return { extraInputArgs: [], extraFilterGraph: [], audioOutputArgs: ['-an'] };
+  }
+  const extraInputArgs = hasDub ? ['-i', dubAudioPath!] : [];
+  const audioFilters = getAudioFilterList(enhancements);
+
+  if (hasDub) {
+    const extraFilterGraph: string[] = [];
+    let mixLabel = '[dub_voice]';
+    extraFilterGraph.push(`[1:a]aresample=44100,aformat=channel_layouts=stereo[dub_voice]`);
+    if (hasAudio) {
+      const origChain = audioFilters.length
+        ? `[0:a]${audioFilters.join(',')},volume=0.15[orig_bg]`
+        : `[0:a]volume=0.15[orig_bg]`;
+      extraFilterGraph.push(origChain);
+      extraFilterGraph.push(
+        `[orig_bg][dub_voice]amix=inputs=2:duration=first:normalize=0[adub]`
+      );
+      mixLabel = '[adub]';
+    }
+    if (enhancements?.autoSfx) {
+      extraFilterGraph.push(
+        `aevalsrc='0.10*sin(2*PI*520*t)*exp(-4.5*t)+0.06*sin(2*PI*780*t)*exp(-6*t)':d=0.6:s=44100[sfx_raw]`,
+        `[sfx_raw]afade=t=in:st=0:d=0.04,afade=t=out:st=0.25:d=0.35[sfx]`,
+        `${mixLabel}[sfx]amix=inputs=2:duration=first:normalize=0[aout]`
+      );
+    } else {
+      extraFilterGraph.push(`${mixLabel}anull[aout]`);
+    }
+    return {
+      extraInputArgs,
+      extraFilterGraph,
+      audioOutputArgs: ['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-shortest'],
+    };
+  }
+
+  if (enhancements?.autoSfx) {
+    const baseChain = audioFilters.length
+      ? `[0:a]${audioFilters.join(',')}[abase]`
+      : `[0:a]anull[abase]`;
+    const extraFilterGraph = [
+      baseChain,
+      `aevalsrc='0.10*sin(2*PI*520*t)*exp(-4.5*t)+0.06*sin(2*PI*780*t)*exp(-6*t)':d=0.6:s=44100[sfx_raw]`,
+      `[sfx_raw]afade=t=in:st=0:d=0.04,afade=t=out:st=0.25:d=0.35[sfx]`,
+      `[abase][sfx]amix=inputs=2:duration=first:normalize=0[aout]`,
+    ];
+    return {
+      extraInputArgs: [],
+      extraFilterGraph,
+      audioOutputArgs: ['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-shortest'],
+    };
+  }
+
+  const audioOutputArgs: string[] = ['-map', '0:a'];
+  if (audioFilters.length) {
+    audioOutputArgs.push('-af', audioFilters.join(','));
+  }
+  audioOutputArgs.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+  return { extraInputArgs: [], extraFilterGraph: [], audioOutputArgs };
+}
+
+function buildPostVideoEffectsChain(
+  inLabel: string,
+  outLabel: string,
+  outW: number,
+  outH: number,
+  duration: number,
+  assPath: string | undefined,
+  hasSubtitles: boolean,
+  enhancements?: EnhancementOptions
+): string[] {
+  const chain: string[] = [];
+  const current = inLabel;
+
+  const baseModifiers: string[] = [];
+  if (enhancements?.autoZoom) {
+    baseModifiers.push(
+      `scale=w='trunc(iw*(1+0.08*sin(min(1,t/6)*PI/2))/2)*2':h='trunc(ih*(1+0.08*sin(min(1,t/6)*PI/2))/2)*2':eval=frame:flags=bilinear`,
+      `crop=${outW}:${outH}:(iw-${outW})/2:(ih-${outH})/2`
+    );
+  }
+  if (enhancements?.autoColorCorrection) {
+    baseModifiers.push(
+      'eq=contrast=1.06:brightness=0.02:saturation=1.10,colorlevels=rimin=0.03:gimin=0.03:bimin=0.03:rimax=0.97:gimax=0.97:bimax=0.97'
+    );
+  } else if (enhancements?.motionGraphics) {
+    baseModifiers.push('eq=contrast=1.04:saturation=1.06');
+  }
+
+  const transitionFilters: string[] = [];
+  if (enhancements?.motionGraphics || enhancements?.autoTransitions) {
+    transitionFilters.push('fade=t=in:st=0:d=0.35');
+  }
+  if (enhancements?.autoTransitions && duration >= 1.5) {
+    const outStart = Math.max(0.4, duration - 0.35);
+    transitionFilters.push(`fade=t=out:st=${outStart.toFixed(2)}:d=0.35`);
+  }
+
+  if (enhancements?.autoBroll && duration >= 6) {
+    const bStart = Math.min(duration - 2.2, Math.max(2.5, duration * 0.38));
+    const bEnd = Math.min(duration - 0.5, bStart + 2.4);
+    const prep = baseModifiers.length ? `${current}${baseModifiers.join(',')}[vprep]` : `${current}null[vprep]`;
+    chain.push(prep);
+    chain.push(`[vprep]split=2[vb_main][vb_cut]`);
+    const cutZoom =
+      enhancements.autoBrollMode === 'ambient_frame'
+        ? `crop=w=floor(iw*0.86/2)*2:h=floor(ih*0.86/2)*2:x=floor(iw*0.07):y=floor(ih*0.07),scale=${outW}:${outH}:flags=lanczos,eq=contrast=1.08:saturation=1.15`
+        : `crop=w=floor(iw*0.78/2)*2:h=floor(ih*0.78/2)*2:x=floor(iw*0.11):y=floor(ih*0.11),scale=${outW}:${outH}:flags=lanczos`;
+    chain.push(`[vb_cut]${cutZoom}[vb_zoomed]`);
+    const tailParts = [...transitionFilters];
+    if (hasSubtitles && assPath) {
+      tailParts.push(`ass='${escapeFilterPath(assPath)}'`);
+    }
+    const tailStr = tailParts.length ? `,${tailParts.join(',')}` : '';
+    chain.push(
+      `[vb_main][vb_zoomed]overlay=enable='between(t,${bStart.toFixed(2)},${bEnd.toFixed(2)})'${tailStr}${outLabel}`
+    );
+    return chain;
+  }
+
+  const tailFilters = [...baseModifiers, ...transitionFilters];
+  if (hasSubtitles && assPath) {
+    tailFilters.push(`ass='${escapeFilterPath(assPath)}'`);
+  }
+  if (tailFilters.length) {
+    chain.push(`${current}${tailFilters.join(',')}${outLabel}`);
+  } else {
+    chain.push(`${current}null${outLabel}`);
+  }
+  return chain;
 }
 
 async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveFraming: AdaptiveFramingPlan }): Promise<void> {
@@ -376,15 +688,28 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     sceneLabels.push(sceneLabel);
   }
 
-  const subtitleFilter = hasSubtitles ? `,ass='${escapeFilterPath(assPath!)}'` : '';
-  filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0${subtitleFilter}[vout]`);
+  filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[vadapt]`);
+  filters.push(
+    ...buildPostVideoEffectsChain(
+      '[vadapt]',
+      '[vout]',
+      1080,
+      1920,
+      duration,
+      assPath,
+      hasSubtitles,
+      params.enhancements
+    )
+  );
+  const audioPlan = buildAudioGraphAndArgs(hasAudio, params.enhancements, params.dubAudioPath);
+  filters.push(...audioPlan.extraFilterGraph);
   const args = [
     '-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+    ...audioPlan.extraInputArgs,
     '-filter_complex', filters.join(';'), '-map', '[vout]',
+    ...audioPlan.audioOutputArgs,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
   ];
-  if (hasAudio) args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
-  else args.push('-an');
-  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath);
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
   await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
 }
@@ -404,6 +729,8 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     framingMode = 'center',
     splitScreen,
     subtitleEnabled,
+    enhancements,
+    dubAudioPath,
   } = params;
 
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
@@ -456,12 +783,19 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         sceneLabels.push(stacked);
       }
     });
-    const subtitleFilter = hasSubtitles ? `,ass='${escapeFilterPath(assPath!)}'` : '';
-    filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0${subtitleFilter}[vout]`);
-    const args = ['-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
-      '-filter_complex', filters.join(';'), '-map', '[vout]'];
-    if (hasAudio) args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest'); else args.push('-an');
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath);
+    filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[slconcat]`);
+    filters.push(
+      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements)
+    );
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
+    filters.push(...audioPlan.extraFilterGraph);
+    const args = [
+      '-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+      ...audioPlan.extraInputArgs,
+      '-filter_complex', filters.join(';'), '-map', '[vout]',
+      ...audioPlan.audioOutputArgs,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
+    ];
     await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
     return;
   }
@@ -478,15 +812,14 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
     const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
 
-    const stackChain = hasSubtitles
-      ? `[vtop][vbot]vstack=inputs=2,setsar=1,ass='${escapeFilterPath(assPath!)}'[vout]`
-      : `[vtop][vbot]vstack=inputs=2,setsar=1[vout]`;
-
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
     const filterComplex = [
       `[0:v]split=2[s_top][s_bot]`,
       `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
       `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
-      stackChain,
+      `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
+      ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements),
+      ...audioPlan.extraFilterGraph,
     ].join(';');
 
     const args = [
@@ -497,19 +830,12 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       String(duration),
       '-i',
       originalPath,
+      ...audioPlan.extraInputArgs,
       '-filter_complex',
       filterComplex,
       '-map',
       '[vout]',
-    ];
-
-    if (hasAudio) {
-      args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
-    } else {
-      args.push('-an');
-    }
-
-    args.push(
+      ...audioPlan.audioOutputArgs,
       '-c:v',
       'libx264',
       '-preset',
@@ -520,8 +846,8 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       'yuv420p',
       '-movflags',
       '+faststart',
-      outClipPath
-    );
+      outClipPath,
+    ];
 
     await execFileAsync(FFMPEG_PATH, args, {
       maxBuffer: 1024 * 1024 * 20,
@@ -555,15 +881,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     cropY = Math.round((srcHeight - cropH) / 2);
   }
 
-  const filters = [
-    `crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)}`,
-    `scale=${outW}:${outH}:flags=lanczos`,
-    'setsar=1',
-  ];
-
-  if (hasSubtitles && assPath) {
-    filters.push(`ass='${escapeFilterPath(assPath)}'`);
-  }
+  const baseFilter = `[0:v]crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
+  const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, duration, assPath, hasSubtitles, enhancements);
+  const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
 
   const args = [
     '-y',
@@ -573,8 +893,12 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     String(duration),
     '-i',
     originalPath,
-    '-vf',
-    filters.join(','),
+    ...audioPlan.extraInputArgs,
+    '-filter_complex',
+    [baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
+    '-map',
+    '[vout]',
+    ...audioPlan.audioOutputArgs,
     '-c:v',
     'libx264',
     '-preset',
@@ -583,15 +907,10 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     '22',
     '-pix_fmt',
     'yuv420p',
+    '-movflags',
+    '+faststart',
+    outClipPath,
   ];
-
-  if (hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '128k');
-  } else {
-    args.push('-an');
-  }
-
-  args.push('-movflags', '+faststart', outClipPath);
 
   await execFileAsync(FFMPEG_PATH, args, {
     maxBuffer: 1024 * 1024 * 20,

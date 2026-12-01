@@ -1,7 +1,9 @@
 import type {
   AppSettings,
   AspectRatio,
+  AutoHookConfig,
   Clip,
+  EnhancementOptions,
   EnrichedProject,
   FramingMode,
   MediaFile,
@@ -128,6 +130,9 @@ export const api = {
         maxDurationSec: number;
         sourceStartTime: number;
         sourceEndTime: number;
+        momentsPrompt?: string;
+        autoHook?: AutoHookConfig;
+        enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
         subtitleStyle: SubtitleStyle;
@@ -225,6 +230,11 @@ export const api = {
       request<{ clip: Clip }>(`/api/v1/clips/${id}/render`, {
         method: 'POST',
       }),
+  },
+
+  media: {
+    getFilmstrip: (id: string) =>
+      request<{ frames: string[] }>(`/api/v1/media/${id}/filmstrip`),
   },
 
   settings: {

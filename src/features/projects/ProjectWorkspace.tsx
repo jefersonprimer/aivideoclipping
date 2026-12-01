@@ -2,20 +2,44 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
+  AudioLines,
+  Captions,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
+  Film,
+  Globe,
+  Info,
+  Languages,
+  LayoutGrid,
   Loader2,
+  Maximize2,
+  Palette,
   Play,
   RefreshCw,
   Save,
   Scissors,
   Search,
   Sliders,
+  Smartphone,
+  Smile,
+  Sparkles,
   Trash2,
+  Volume2,
+  Wand2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
+import { LayoutModal } from './LayoutModal';
+import {
+  BUILTIN_RECIPES,
+  RecipeModal,
+  type RecipeConfig,
+  type RecipeTemplate,
+} from './RecipeModal';
 import {
   api,
   formatBytes,
@@ -26,15 +50,39 @@ import {
   SUBTITLE_PRESETS,
   type AppSettings,
   type AspectRatio,
+  type AutoBrollMode,
+  type AutoHookPlacement,
+  type AutoHookStyleId,
   type Clip,
   type FramingMode,
   type MediaFile,
   type ProcessingJob,
   type Project,
+  type SpeechCleanupMode,
+  type SubtitlePosition,
   type SubtitlePresetId,
   type Transcript,
   type TranscriptSegment,
 } from '../../types/studio';
+
+const AUTO_HOOK_CARDS: Array<{
+  id: AutoHookStyleId;
+  name: string;
+}> = [
+  { id: 'editorial', name: 'Editorial' },
+  { id: 'statement', name: 'Statement' },
+  { id: 'sunset', name: 'Sunset' },
+  { id: 'classic', name: 'Classic' },
+];
+
+const TRANSLATION_LANGUAGES = [
+  { value: 'en-US', label: 'Inglês' },
+  { value: 'es-ES', label: 'Espanhol' },
+  { value: 'pt-BR', label: 'Português (Brasil)' },
+  { value: 'fr-FR', label: 'Francês' },
+  { value: 'de-DE', label: 'Alemão' },
+  { value: 'it-IT', label: 'Italiano' },
+];
 
 interface ProjectWorkspaceProps {
   projectId: string;
@@ -55,6 +103,51 @@ const JOB_PHASE_LABELS: Record<string, string> = {
   failed: 'Falhou',
   cancelled: 'Cancelado',
 };
+
+const FRAMING_LABELS: Record<FramingMode, string> = {
+  center: 'Centralizado',
+  manual: 'Posição Manual',
+  split_screen: 'Foco inteligente por fala',
+  smart_layout: 'Smart Layout (webcam + tela)',
+};
+
+type DurationPresetId = 'auto' | 'short' | 'medium' | 'long' | 'custom';
+
+function SwitchToggle({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+        checked
+          ? 'border-white bg-white'
+          : 'border-zinc-700 bg-zinc-800'
+      }`}
+    >
+      <span
+        className={`inline-block h-4 w-4 transform rounded-full transition-transform ${
+          checked
+            ? 'translate-x-5.5 bg-zinc-950'
+            : 'translate-x-1 bg-zinc-400'
+        }`}
+      />
+    </button>
+  );
+}
 
 export function ProjectWorkspace({
   projectId,
@@ -79,7 +172,25 @@ export function ProjectWorkspace({
   const [creatingDemo, setCreatingDemo] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Processing options
+  // Recipe / Processing options
+  const [recipeModalOpen, setRecipeModalOpen] = useState(false);
+  const [layoutModalOpen, setLayoutModalOpen] = useState(false);
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string>('clip-long');
+  const [selectedRecipeName, setSelectedRecipeName] = useState<string>(
+    BUILTIN_RECIPES[0].name
+  );
+  const [customRecipes, setCustomRecipes] = useState<RecipeTemplate[]>(() => {
+    try {
+      const raw = localStorage.getItem('aivideoclipper.customRecipes.v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as RecipeTemplate[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [recipeOpen, setRecipeOpen] = useState(true);
+  const [durationPreset, setDurationPreset] = useState<DurationPresetId>('auto');
   const [targetClips, setTargetClips] = useState(3);
   const [minDurationSec, setMinDurationSec] = useState(15);
   const [maxDurationSec, setMaxDurationSec] = useState(60);
@@ -96,6 +207,44 @@ export function ProjectWorkspace({
   const [presetId, setPresetId] = useState<SubtitlePresetId>(
     settings.defaultSubtitleStyle.presetId
   );
+  const [captionsEnabled, setCaptionsEnabled] = useState<boolean>(
+    settings.defaultSubtitleStyle.enabled
+  );
+  const [captionPosition, setCaptionPosition] = useState<SubtitlePosition>(
+    settings.defaultSubtitleStyle.position
+  );
+  const [wordHighlight, setWordHighlight] = useState<boolean>(
+    settings.defaultSubtitleStyle.wordHighlight
+  );
+  const [uppercaseCaptions, setUppercaseCaptions] = useState<boolean>(
+    settings.defaultSubtitleStyle.uppercase
+  );
+  const [momentsPrompt, setMomentsPrompt] = useState('');
+  const [showPromptTip, setShowPromptTip] = useState(false);
+  const [autoHookEnabled, setAutoHookEnabled] = useState(false);
+  const [autoHookStyleId, setAutoHookStyleId] =
+    useState<AutoHookStyleId>('classic');
+  const [autoHookPlacement, setAutoHookPlacement] =
+    useState<AutoHookPlacement>('headline');
+  const [motionGraphics, setMotionGraphics] = useState(false);
+  const [aiEmojis, setAiEmojis] = useState(false);
+  const [autoBroll, setAutoBroll] = useState(false);
+  const [autoBrollMode, setAutoBrollMode] =
+    useState<AutoBrollMode>('dynamic_cutaway');
+  const [speechCleanup, setSpeechCleanup] = useState(false);
+  const [speechCleanupMode, setSpeechCleanupMode] =
+    useState<SpeechCleanupMode>('pauses_and_noise');
+  const [enhanceAudio, setEnhanceAudio] = useState(false);
+  const [autoSfx, setAutoSfx] = useState(false);
+  const [autoZoom, setAutoZoom] = useState(false);
+  const [autoTransitions, setAutoTransitions] = useState(false);
+  const [autoColorCorrection, setAutoColorCorrection] = useState(false);
+  const [voiceDubbing, setVoiceDubbing] = useState(false);
+  const [voiceDubbingLanguage, setVoiceDubbingLanguage] = useState('');
+  const [captionTranslation, setCaptionTranslation] = useState(false);
+  const [captionTranslationLanguage, setCaptionTranslationLanguage] =
+    useState('en-US');
+  const [updatingLanguage, setUpdatingLanguage] = useState(false);
 
   // Workspace sub-tab
   const [activeTab, setActiveTab] = useState<'clips' | 'transcript'>('clips');
@@ -104,9 +253,14 @@ export function ProjectWorkspace({
   const [savingTranscript, setSavingTranscript] = useState(false);
   const [transcriptSaved, setTranscriptSaved] = useState(false);
 
-  // Preview clip modal
+  // Preview clip modal & original video player state
   const [previewClip, setPreviewClip] = useState<Clip | null>(null);
+  const [isOriginalPlaying, setIsOriginalPlaying] = useState(false);
+  const [originalModalOpen, setOriginalModalOpen] = useState(false);
+  const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
+  const [activeTrimHandle, setActiveTrimHandle] = useState<'start' | 'end' | 'window' | null>(null);
   const originalVideoRef = useRef<HTMLVideoElement | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
 
   const loadProject = useCallback(async () => {
     setLoading(true);
@@ -131,9 +285,27 @@ export function ProjectWorkspace({
   }, [loadProject]);
 
   useEffect(() => {
-    if (!media) return;
+    if (!media) {
+      setFilmstripFrames([]);
+      return;
+    }
     setSourceStartTime(0);
     setSourceEndTime(media.durationSec);
+
+    let cancelled = false;
+    setFilmstripFrames([]);
+    void api.media
+      .getFilmstrip(media.id)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.frames)) {
+          setFilmstripFrames(res.frames);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
   }, [media?.id, media?.durationSec]);
 
   // Subscribe to SSE if active job is running
@@ -162,6 +334,106 @@ export function ProjectWorkspace({
 
     return unsubscribe;
   }, [activeJob?.id, activeJob?.status, loadProject, onProjectsChanged]);
+
+  const handleLanguageChange = async (language: string) => {
+    if (!project) return;
+    setUpdatingLanguage(true);
+    try {
+      const { project: updated } = await api.projects.update(project.id, { language });
+      setProject(updated);
+      onProjectsChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar idioma.');
+    } finally {
+      setUpdatingLanguage(false);
+    }
+  };
+
+  const handleDurationPresetChange = (next: DurationPresetId) => {
+    setDurationPreset(next);
+    if (next === 'auto') {
+      setMinDurationSec(15);
+      setMaxDurationSec(60);
+    } else if (next === 'short') {
+      setMinDurationSec(5);
+      setMaxDurationSec(25);
+    } else if (next === 'medium') {
+      setMinDurationSec(20);
+      setMaxDurationSec(60);
+    } else if (next === 'long') {
+      setMinDurationSec(45);
+      setMaxDurationSec(120);
+    }
+  };
+
+  const handleSelectSubtitlePreset = (id: SubtitlePresetId) => {
+    setPresetId(id);
+    const preset = SUBTITLE_PRESETS.find((p) => p.id === id);
+    if (preset) {
+      setCaptionPosition(preset.style.position);
+      setWordHighlight(preset.style.wordHighlight);
+      setUppercaseCaptions(preset.style.uppercase);
+    }
+  };
+
+  const applyRecipeTemplate = (recipe: RecipeTemplate) => {
+    setSelectedRecipeId(recipe.id);
+    setSelectedRecipeName(recipe.name);
+    const cfg = recipe.config;
+    setTargetClips(cfg.targetClips);
+    setMinDurationSec(cfg.minDurationSec);
+    setMaxDurationSec(cfg.maxDurationSec);
+    setDurationPreset('custom');
+    setFramingMode(cfg.framingMode);
+    setAspectRatio(
+      cfg.framingMode === 'split_screen' || cfg.framingMode === 'smart_layout'
+        ? '9:16'
+        : cfg.aspectRatio
+    );
+    setCaptionsEnabled(cfg.captionsEnabled);
+    setPresetId(cfg.presetId);
+    setCaptionPosition(cfg.captionPosition);
+    setWordHighlight(cfg.wordHighlight);
+    setUppercaseCaptions(cfg.uppercaseCaptions);
+  };
+
+  const saveCustomRecipe = (name: string, config: RecipeConfig) => {
+    const newRecipe: RecipeTemplate = {
+      id: `custom-${Date.now()}`,
+      name,
+      description: `${config.aspectRatio} · ${FRAMING_LABELS[config.framingMode]} · ${config.minDurationSec}–${config.maxDurationSec}s`,
+      tag: 'Personalizada',
+      builtin: false,
+      config,
+    };
+    setCustomRecipes((prev) => {
+      const next = [newRecipe, ...prev];
+      try {
+        localStorage.setItem('aivideoclipper.customRecipes.v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+    setSelectedRecipeId(newRecipe.id);
+    setSelectedRecipeName(newRecipe.name);
+  };
+
+  const deleteCustomRecipe = (id: string) => {
+    setCustomRecipes((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      try {
+        localStorage.setItem('aivideoclipper.customRecipes.v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+    if (selectedRecipeId === id) {
+      setSelectedRecipeId(BUILTIN_RECIPES[0].id);
+      setSelectedRecipeName(BUILTIN_RECIPES[0].name);
+    }
+  };
 
   const handleFileUpload = async (file: File) => {
     setUploading(true);
@@ -239,9 +511,41 @@ export function ProjectWorkspace({
         maxDurationSec,
         sourceStartTime,
         sourceEndTime,
-        aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
+        momentsPrompt: momentsPrompt.trim() || undefined,
+        autoHook: {
+          enabled: autoHookEnabled,
+          styleId: autoHookStyleId,
+          placement: autoHookPlacement,
+        },
+        enhancements: {
+          motionGraphics,
+          aiEmojis: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
+          autoBroll,
+          autoBrollMode,
+          speechCleanup: speechCleanup && Boolean(media?.hasAudio),
+          speechCleanupMode,
+          enhanceAudio: enhanceAudio && Boolean(media?.hasAudio),
+          autoSfx: autoSfx && Boolean(media?.hasAudio),
+          autoZoom,
+          autoTransitions,
+          autoColorCorrection,
+          voiceDubbing: voiceDubbing && Boolean(voiceDubbingLanguage) && Boolean(media?.hasAudio),
+          voiceDubbingLanguage,
+          captionTranslation: captionTranslation && captionsEnabled && Boolean(media?.hasAudio),
+          captionTranslationLanguage,
+        },
+        aspectRatio:
+          framingMode === 'split_screen' || framingMode === 'smart_layout'
+            ? '9:16'
+            : aspectRatio,
         framingMode,
-        subtitleStyle: preset.style,
+        subtitleStyle: {
+          ...preset.style,
+          enabled: captionsEnabled && Boolean(media?.hasAudio),
+          position: captionPosition,
+          wordHighlight,
+          uppercase: uppercaseCaptions,
+        },
       });
       setActiveJob(job);
       onProjectsChanged();
@@ -300,6 +604,84 @@ export function ProjectWorkspace({
     }
   };
 
+  const toggleOriginalPlayback = () => {
+    const video = originalVideoRef.current;
+    if (!video) return;
+    if (video.paused || video.ended) {
+      if (video.currentTime === 0 && sourceStartTime > 0) {
+        video.currentTime = sourceStartTime;
+      }
+      void video.play().catch(() => undefined);
+    } else {
+      video.pause();
+    }
+  };
+
+  const startTrimDrag = (
+    handle: 'start' | 'end' | 'window',
+    event: React.PointerEvent<HTMLElement>
+  ) => {
+    if (isJobRunning || !media || !filmstripRef.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const stripEl = filmstripRef.current;
+    const totalDuration = Math.max(2, media.durationSec);
+    const minSpan = Math.min(2, totalDuration);
+    const startClientX = event.clientX;
+    const initialStart = sourceStartTime;
+    const initialEnd = sourceEndTime;
+    const span = initialEnd - initialStart;
+    const stepPrecision = totalDuration < 30 ? 10 : 1;
+    const roundTime = (val: number) => Math.round(val * stepPrecision) / stepPrecision;
+
+    setActiveTrimHandle(handle);
+
+    const onPointerMove = (moveEvt: PointerEvent) => {
+      const rect = stripEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (moveEvt.clientX - rect.left) / rect.width));
+      const pointerSec = ratio * totalDuration;
+
+      if (handle === 'start') {
+        const nextStart = roundTime(
+          Math.max(0, Math.min(pointerSec, initialEnd - minSpan))
+        );
+        setSourceStartTime(nextStart);
+        if (originalVideoRef.current && originalVideoRef.current.paused) {
+          originalVideoRef.current.currentTime = nextStart;
+        }
+      } else if (handle === 'end') {
+        const nextEnd = roundTime(
+          Math.min(totalDuration, Math.max(pointerSec, initialStart + minSpan))
+        );
+        setSourceEndTime(nextEnd);
+        if (originalVideoRef.current && originalVideoRef.current.paused) {
+          originalVideoRef.current.currentTime = nextEnd;
+        }
+      } else {
+        const deltaRatio = (moveEvt.clientX - startClientX) / rect.width;
+        const deltaSec = deltaRatio * totalDuration;
+        const clampedStart = roundTime(
+          Math.max(0, Math.min(totalDuration - span, initialStart + deltaSec))
+        );
+        setSourceStartTime(clampedStart);
+        setSourceEndTime(roundTime(clampedStart + span));
+      }
+    };
+
+    const onPointerUp = () => {
+      setActiveTrimHandle(null);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+  };
+
   const filteredSegments = useMemo(() => {
     const q = transcriptSearch.trim().toLowerCase();
     if (!q) return editableSegments;
@@ -310,11 +692,31 @@ export function ProjectWorkspace({
     activeJob !== null &&
     !['completed', 'failed', 'cancelled'].includes(activeJob.status);
 
+  const selectedPreset =
+    SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
+
+  const effectiveAspectRatio: AspectRatio =
+    framingMode === 'split_screen' || framingMode === 'smart_layout'
+      ? '9:16'
+      : aspectRatio;
+
+  const mediaDuration = Math.max(2, media?.durationSec ?? 2);
+  const startPct = Math.max(0, Math.min(100, (sourceStartTime / mediaDuration) * 100));
+  const endPct = Math.max(startPct, Math.min(100, (sourceEndTime / mediaDuration) * 100));
+  const thumbUrl = getThumbnailUrl(media?.thumbnailRelativePath);
+  const resolutionLabel = media
+    ? media.height >= 2160
+      ? '4K'
+      : media.height >= 1440
+        ? '2K'
+        : `${media.height}p`
+    : '';
+
   if (loading) {
     return (
       <div className="mx-auto max-w-6xl px-6 py-10 space-y-6">
         <div className="h-8 w-56 rounded-lg bg-zinc-900 animate-pulse" />
-        <div className="h-72 rounded-xl border border-zinc-800 bg-[#111114] animate-pulse" />
+        <div className="h-72 rounded-2xl border border-zinc-800 bg-[#141416] animate-pulse" />
       </div>
     );
   }
@@ -337,25 +739,22 @@ export function ProjectWorkspace({
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8 space-y-8">
+    <div className="mx-auto max-w-6xl px-6 py-7 space-y-8">
       {/* Top project header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-start gap-3 min-w-0">
+        <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onBack}
-            className="mt-0.5 rounded-lg border border-zinc-800 p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors shrink-0"
+            className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors shrink-0"
             aria-label="Voltar para dashboard"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div className="min-w-0">
-            <h1 className="truncate text-2xl font-semibold tracking-tight text-zinc-100">
+            <h1 className="truncate text-lg sm:text-xl font-semibold tracking-tight text-zinc-100">
               {project.name}
             </h1>
-            <p className="mt-1 text-sm text-zinc-400">
-              {project.description || `Idioma configurado: ${project.language}`}
-            </p>
           </div>
         </div>
 
@@ -376,7 +775,7 @@ export function ProjectWorkspace({
               type="button"
               disabled={uploading || isJobRunning}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-900 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-[#141416] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Substituir vídeo
@@ -416,338 +815,1412 @@ export function ProjectWorkspace({
           onCreateDemo={() => void handleCreateDemoVideo()}
         />
       ) : (
-        /* Stage 2: Video Preview + Pipeline Controls / SSE Progress */
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-stretch">
-          {/* Left: Original Video Player & FFprobe metadata */}
-          <div className="lg:col-span-7 flex flex-col rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden">
-            <div className="relative aspect-video bg-black flex items-center justify-center">
-              <video
-                ref={originalVideoRef}
-                src={`/api/v1/media/${media.id}/stream`}
-                controls
-                className="h-full w-full object-contain"
-              />
+        /* Stage 2: Two-column Recipe & Range configuration + Sticky Summary */
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+          {/* Left Column: Source & Range Card + Recipe Settings Card */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* Card 1: Video Preview & Range Selector */}
+            <div className="rounded-2xl border border-zinc-800/80 bg-[#141416] p-5">
+              <div className="grid grid-cols-1 gap-6 md:grid-cols-12 items-start">
+                {/* Left: Video Player + Language & Metadata */}
+                <div className="md:col-span-5 space-y-3">
+                  <div className="group relative aspect-video overflow-hidden rounded-xl border border-zinc-800 bg-black">
+                    <video
+                      ref={originalVideoRef}
+                      src={`/api/v1/media/${media.id}/stream`}
+                      poster={thumbUrl}
+                      preload="metadata"
+                      playsInline
+                      controls={isOriginalPlaying}
+                      onPlay={() => setIsOriginalPlaying(true)}
+                      onPause={() => setIsOriginalPlaying(false)}
+                      onEnded={() => setIsOriginalPlaying(false)}
+                      className="h-full w-full object-contain"
+                    />
+                    {!isOriginalPlaying ? (
+                      <button
+                        type="button"
+                        onClick={toggleOriginalPlayback}
+                        aria-label="Reproduzir prévia do vídeo"
+                        className="absolute inset-0 flex items-center justify-center bg-black/25 transition-colors hover:bg-black/15 cursor-pointer focus:outline-none"
+                      >
+                        <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/25 bg-black/70 text-white backdrop-blur-sm transition-transform group-hover:scale-105">
+                          <Play className="h-5 w-5 ml-0.5" />
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={toggleOriginalPlayback}
+                        aria-label="Pausar prévia do vídeo"
+                        className="absolute inset-x-0 top-0 bottom-11 cursor-pointer bg-transparent focus:outline-none"
+                      />
+                    )}
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-100">
+                      {resolutionLabel}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        originalVideoRef.current?.pause();
+                        setOriginalModalOpen(true);
+                      }}
+                      aria-label="Ampliar prévia do vídeo"
+                      title="Ampliar vídeo"
+                      className="absolute top-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-md bg-black/75 text-zinc-200 opacity-90 transition-opacity hover:bg-black hover:text-white cursor-pointer"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center gap-2 text-zinc-400">
+                      <span className="shrink-0">Idioma da fala:</span>
+                      <select
+                        value={project.language}
+                        disabled={updatingLanguage || isJobRunning}
+                        onChange={(e) => void handleLanguageChange(e.target.value)}
+                        className="bg-transparent font-medium text-zinc-200 focus:outline-none cursor-pointer disabled:opacity-60"
+                      >
+                        <option value="pt-BR" className="bg-[#141416]">Português (Brasil)</option>
+                        <option value="en-US" className="bg-[#141416]">Inglês</option>
+                        <option value="es-ES" className="bg-[#141416]">Espanhol</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-zinc-500 font-mono tabular-nums">
+                      <span>{media.width}×{media.height}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{media.fps} fps</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatBytes(media.sizeBytes)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right: Adjust Range Filmstrip & Timecodes */}
+                <div className="md:col-span-7 flex flex-col justify-between space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium text-zinc-200">
+                      Ajustar trecho
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSourceStartTime(0);
+                        setSourceEndTime(media.durationSec);
+                      }}
+                      className="text-xs font-medium text-amber-400 hover:text-amber-300 transition-colors"
+                    >
+                      Vídeo inteiro
+                    </button>
+                  </div>
+
+                  {/* Visual Draggable Filmstrip Range Selector */}
+                  <div className="space-y-3">
+                    <div
+                      ref={filmstripRef}
+                      className="relative h-14 w-full overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 select-none touch-none"
+                    >
+                      {filmstripFrames.length > 0 ? (
+                        <div className="flex h-full w-full">
+                          {filmstripFrames.map((frameUrl, idx) => (
+                            <img
+                              key={frameUrl}
+                              src={frameUrl}
+                              alt={`Frame ${idx + 1}`}
+                              draggable={false}
+                              className="h-full min-w-0 flex-1 object-cover pointer-events-none"
+                            />
+                          ))}
+                        </div>
+                      ) : thumbUrl ? (
+                        <div
+                          className="absolute inset-0 bg-repeat-x bg-center opacity-75 pointer-events-none"
+                          style={{
+                            backgroundImage: `url(${thumbUrl})`,
+                            backgroundSize: 'auto 100%',
+                          }}
+                        />
+                      ) : (
+                        <div className="absolute inset-0 bg-gradient-to-r from-zinc-900 via-zinc-800/60 to-zinc-900 pointer-events-none" />
+                      )}
+
+                      {/* Left trimmed-out region */}
+                      <div
+                        className="absolute inset-y-0 left-0 bg-black/75 pointer-events-none"
+                        style={{ width: `${startPct}%` }}
+                      />
+                      {/* Right trimmed-out region */}
+                      <div
+                        className="absolute inset-y-0 right-0 bg-black/75 pointer-events-none"
+                        style={{ width: `${Math.max(0, 100 - endPct)}%` }}
+                      />
+
+                      {/* Active range window with draggable edges */}
+                      <div
+                        className={`absolute inset-y-0 border-y-2 border-white ${
+                          activeTrimHandle ? 'ring-1 ring-white/40' : ''
+                        }`}
+                        style={{
+                          left: `${startPct}%`,
+                          width: `${Math.max(3, endPct - startPct)}%`,
+                        }}
+                      >
+                        {/* Middle window drag handle when range is shorter than full video */}
+                        <div
+                          onPointerDown={(e) => startTrimDrag('window', e)}
+                          className={`absolute inset-y-0 left-3.5 right-3.5 ${
+                            endPct - startPct < 99.5 && !isJobRunning
+                              ? 'cursor-grab active:cursor-grabbing'
+                              : ''
+                          }`}
+                          title="Arraste para mover o trecho selecionado"
+                        />
+
+                        {/* Left edge trim handle (Ponta / Início) */}
+                        <button
+                          type="button"
+                          role="slider"
+                          aria-label="Ajustar início do trecho"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.max(0, sourceEndTime - 2)}
+                          aria-valuenow={sourceStartTime}
+                          disabled={isJobRunning}
+                          onPointerDown={(e) => startTrimDrag('start', e)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowLeft') {
+                              e.preventDefault();
+                              setSourceStartTime((prev) => Math.max(0, prev - 1));
+                            } else if (e.key === 'ArrowRight') {
+                              e.preventDefault();
+                              setSourceStartTime((prev) =>
+                                Math.min(Math.max(0, sourceEndTime - 2), prev + 1)
+                              );
+                            }
+                          }}
+                          title="Arraste para cortar o início"
+                          className="group/handle absolute inset-y-0 left-0 flex w-4 items-center justify-center bg-white text-zinc-900 cursor-ew-resize focus:outline-none disabled:opacity-50"
+                        >
+                          <span className="h-5 w-0.5 rounded-full bg-zinc-900 transition-transform group-hover/handle:scale-y-110" />
+                        </button>
+
+                        {/* Right edge trim handle (Traseira / Fim) */}
+                        <button
+                          type="button"
+                          role="slider"
+                          aria-label="Ajustar fim do trecho"
+                          aria-valuemin={Math.min(sourceStartTime + 2, mediaDuration)}
+                          aria-valuemax={mediaDuration}
+                          aria-valuenow={sourceEndTime}
+                          disabled={isJobRunning}
+                          onPointerDown={(e) => startTrimDrag('end', e)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowLeft') {
+                              e.preventDefault();
+                              setSourceEndTime((prev) =>
+                                Math.max(sourceStartTime + 2, prev - 1)
+                              );
+                            } else if (e.key === 'ArrowRight') {
+                              e.preventDefault();
+                              setSourceEndTime((prev) =>
+                                Math.min(media.durationSec, prev + 1)
+                              );
+                            }
+                          }}
+                          title="Arraste para cortar o final"
+                          className="group/handle absolute inset-y-0 right-0 flex w-4 items-center justify-center bg-white text-zinc-900 cursor-ew-resize focus:outline-none disabled:opacity-50"
+                        >
+                          <span className="h-5 w-0.5 rounded-full bg-zinc-900 transition-transform group-hover/handle:scale-y-110" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 3-Column Timecode Display */}
+                    <div className="grid grid-cols-3 items-center gap-3 pt-1">
+                      <div className="rounded-lg border border-zinc-800 bg-[#1C1C1F] px-3 py-2 text-center font-mono text-xs text-zinc-200 tabular-nums">
+                        {formatTimecode(sourceStartTime)}
+                      </div>
+                      <div className="text-center font-mono text-xs text-zinc-400 tabular-nums">
+                        {formatTimecode(Math.max(0, sourceEndTime - sourceStartTime))}
+                      </div>
+                      <div className="rounded-lg border border-zinc-800 bg-[#1C1C1F] px-3 py-2 text-center font-mono text-xs text-zinc-200 tabular-nums">
+                        {formatTimecode(sourceEndTime)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Layout & Ratio Footer Row */}
+                  <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-zinc-400">
+                    <div className="inline-flex items-center gap-2">
+                      <span>Layout</span>
+                      <button
+                        type="button"
+                        disabled={isJobRunning}
+                        onClick={() => setLayoutModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#1C1C1F] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-700 hover:bg-[#232328] transition-colors disabled:opacity-60 cursor-pointer"
+                      >
+                        <Smartphone className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                        <span className="whitespace-nowrap">
+                          {effectiveAspectRatio}, {FRAMING_LABELS[framingMode]}
+                        </span>
+                        <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                      </button>
+                    </div>
+                    {transcript && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('transcript')}
+                        className="text-xs font-medium text-zinc-300 hover:text-white transition-colors"
+                      >
+                        Editar transcrição ({editableSegments.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {!media.hasAudio && (
+                    <p className="text-xs text-amber-400">
+                      Este arquivo não possui faixa de áudio. As legendas ficam desativadas e serão gerados cortes visuais.
+                    </p>
+                  )}
+                </div>
+              </div>
             </div>
 
-            <div className="p-4 border-t border-zinc-800/80 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-zinc-100">
-                  {media.originalFilename}
-                </p>
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400 font-mono tabular-nums">
-                  <span>{formatTimecode(media.durationSec)}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {media.width}×{media.height}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{media.fps} fps</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {media.videoCodec}/{media.audioCodec}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{formatBytes(media.sizeBytes)}</span>
+            {/* Card 2: Recipe & Settings Card */}
+            <div className="rounded-2xl border border-zinc-800/80 bg-[#141416] p-6 space-y-6">
+              {/* Top Dual Recipe + Framing Selector Cards */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={isJobRunning}
+                  onClick={() => setRecipeModalOpen(true)}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#1C1C1F] px-4 py-3 text-left transition-colors hover:border-zinc-700 hover:bg-[#222226] disabled:opacity-60 cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+                      <LayoutGrid className="h-4 w-4" />
+                    </div>
+                    <span className="text-sm font-medium text-zinc-100 whitespace-nowrap">
+                      Receita
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0 text-xs font-medium text-zinc-300">
+                    <span className="truncate">{selectedRecipeName}</span>
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  </div>
+                </button>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#1C1C1F] px-4 py-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white">
+                      <Sliders className="h-4 w-4" />
+                    </div>
+                    <span className="text-sm font-medium text-zinc-100 whitespace-nowrap">
+                      Enquadramento
+                    </span>
+                  </div>
+                  <select
+                    value={framingMode}
+                    disabled={isJobRunning}
+                    onChange={(e) => {
+                      const mode = e.target.value as FramingMode;
+                      setFramingMode(mode);
+                      if (mode === 'split_screen' || mode === 'smart_layout') {
+                        setAspectRatio('9:16');
+                      }
+                    }}
+                    className="min-w-0 bg-transparent text-right text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer"
+                  >
+                    <option value="center" className="bg-[#1C1C1F]">Centralizado</option>
+                    <option value="manual" className="bg-[#1C1C1F]">Posição Manual</option>
+                    <option value="split_screen" className="bg-[#1C1C1F]">Foco por fala (9:16)</option>
+                    <option value="smart_layout" className="bg-[#1C1C1F]">Smart Layout (9:16)</option>
+                  </select>
                 </div>
-                {!media.hasAudio && (
-                  <p className="mt-2.5 text-xs text-amber-400">
-                    Este arquivo não possui faixa de áudio (áudio: none). Sem áudio, a transcrição e legendas automáticas ficam desativadas e serão gerados cortes visuais — ou clique em “Substituir vídeo” para enviar um MP4 com áudio.
-                  </p>
-                )}
               </div>
+
+              <p className="text-xs text-zinc-400">
+                Sua receita escolhe um modelo pronto de edição. Você pode personalizar cortes, enquadramento e legendas abaixo.
+              </p>
+
+              {/* Collapsible Recipe Settings Header */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setRecipeOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 hover:text-white transition-colors"
+                >
+                  <span>Configurações da receita</span>
+                  {recipeOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {recipeOpen && (
+                <div className="space-y-6">
+                  {/* Clipping Section */}
+                  <div className="space-y-3.5">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 border border-zinc-800 text-zinc-200">
+                        <Scissors className="h-4 w-4" />
+                      </div>
+                      <span className="text-sm font-medium text-zinc-100">
+                        Cortes automáticos
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-6 gap-y-3 pl-11 text-xs">
+                      <label className="inline-flex items-center gap-2 text-zinc-400">
+                        <span>Duração:</span>
+                        <select
+                          value={durationPreset}
+                          disabled={isJobRunning}
+                          onChange={(e) =>
+                            handleDurationPresetChange(e.target.value as DurationPresetId)
+                          }
+                          className="rounded-md bg-transparent font-medium text-zinc-200 focus:outline-none cursor-pointer"
+                        >
+                          <option value="auto" className="bg-[#141416]">Padrão (15–60s)</option>
+                          <option value="short" className="bg-[#141416]">Rápidos (5–25s)</option>
+                          <option value="medium" className="bg-[#141416]">Médios (20–60s)</option>
+                          <option value="long" className="bg-[#141416]">Longos (45–120s)</option>
+                          <option value="custom" className="bg-[#141416]">Personalizado</option>
+                        </select>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-zinc-400">
+                        <span>Quantidade:</span>
+                        <select
+                          value={targetClips}
+                          disabled={isJobRunning}
+                          onChange={(e) => setTargetClips(Number(e.target.value))}
+                          className="rounded-md bg-transparent font-medium text-zinc-200 focus:outline-none cursor-pointer"
+                        >
+                          {[1, 2, 3, 5, 8].map((n) => (
+                            <option key={n} value={n} className="bg-[#141416]">
+                              Até {n} {n === 1 ? 'corte' : 'cortes'}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-zinc-400">
+                        <span>Mín. (s):</span>
+                        <input
+                          type="number"
+                          min={5}
+                          max={60}
+                          disabled={isJobRunning}
+                          value={minDurationSec}
+                          onChange={(e) => {
+                            setDurationPreset('custom');
+                            setMinDurationSec(Math.max(5, Math.min(60, Number(e.target.value) || 5)));
+                          }}
+                          className="w-16 rounded-md border border-zinc-800 bg-[#09090B] px-2 py-1 font-mono text-xs text-zinc-100 tabular-nums focus:border-zinc-600 focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-zinc-400">
+                        <span>Máx. (s):</span>
+                        <input
+                          type="number"
+                          min={15}
+                          max={180}
+                          disabled={isJobRunning}
+                          value={maxDurationSec}
+                          onChange={(e) => {
+                            setDurationPreset('custom');
+                            setMaxDurationSec(Math.max(15, Math.min(180, Number(e.target.value) || 15)));
+                          }}
+                          className="w-16 rounded-md border border-zinc-800 bg-[#09090B] px-2 py-1 font-mono text-xs text-zinc-100 tabular-nums focus:border-zinc-600 focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="space-y-2 pl-0 sm:pl-11 pt-1">
+                      <div className="flex items-center justify-between gap-3 text-xs">
+                        <label
+                          htmlFor="moments-prompt-input"
+                          className="font-medium text-zinc-300"
+                        >
+                          Momentos para incluir (opcional)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setShowPromptTip((prev) => !prev)}
+                          className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors"
+                        >
+                          <span>Como descrever</span>
+                          <Info className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {showPromptTip && (
+                        <p className="rounded-lg border border-zinc-800 bg-[#0D0D10] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
+                          Informe palavras-chave, temas ou reações para priorizar na escolha dos cortes (ex.: &ldquo;quando falam sobre inteligência artificial&rdquo;, &ldquo;revelação final&rdquo;, &ldquo;dica prática&rdquo;).
+                        </p>
+                      )}
+
+                      <input
+                        id="moments-prompt-input"
+                        type="text"
+                        maxLength={300}
+                        disabled={isJobRunning}
+                        value={momentsPrompt}
+                        onChange={(e) => setMomentsPrompt(e.target.value)}
+                        placeholder="Exemplo: encontre os momentos em que alguém explicou o ponto principal ou reagiu"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#1C1C1F] px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-60"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Captions Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <p className="text-xs font-medium text-zinc-400">Essenciais</p>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 border border-zinc-800 text-zinc-200">
+                          <Captions className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Legendas automáticas
+                        </span>
+                      </div>
+                      <SwitchToggle
+                        checked={captionsEnabled && Boolean(media.hasAudio)}
+                        onChange={(next) => setCaptionsEnabled(next)}
+                        label="Ativar legendas automáticas"
+                      />
+                    </div>
+
+                    {captionsEnabled && media.hasAudio && (
+                      <div className="space-y-4 pl-0 sm:pl-11">
+                        {/* Visual Subtitle Preset Cards */}
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                          {SUBTITLE_PRESETS.map((preset) => {
+                            const selected = preset.id === presetId;
+                            const samplePrimary = preset.style.uppercase
+                              ? 'PARA'
+                              : 'Para';
+                            const sampleHighlight = preset.style.uppercase
+                              ? 'COMEÇAR'
+                              : 'começar';
+
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => handleSelectSubtitlePreset(preset.id)}
+                                className="group text-left space-y-1.5 focus:outline-none"
+                              >
+                                <div
+                                  className={`relative flex h-24 items-center justify-center rounded-xl p-3 transition-colors ${
+                                    selected
+                                      ? 'border-2 border-white bg-[#242429]'
+                                      : 'border border-zinc-800 bg-[#1C1C1F] group-hover:border-zinc-700'
+                                  }`}
+                                >
+                                  {selected && (
+                                    <span className="absolute top-2 left-2 rounded bg-zinc-900/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
+                                      Selecionado
+                                    </span>
+                                  )}
+                                  <span
+                                    className="text-center text-sm font-bold leading-tight tracking-tight"
+                                    style={{
+                                      color: preset.style.primaryColor,
+                                      backgroundColor: preset.style.backgroundBox
+                                        ? preset.style.backgroundColor
+                                        : 'transparent',
+                                      padding: preset.style.backgroundBox
+                                        ? '3px 7px'
+                                        : '0',
+                                      borderRadius: preset.style.backgroundBox
+                                        ? '4px'
+                                        : '0',
+                                    }}
+                                  >
+                                    {samplePrimary}{' '}
+                                    <span
+                                      style={{
+                                        color: preset.style.wordHighlight
+                                          ? preset.style.highlightColor
+                                          : preset.style.primaryColor,
+                                      }}
+                                    >
+                                      {sampleHighlight}
+                                    </span>
+                                  </span>
+                                </div>
+                                <p className="text-center text-[11px] font-medium text-zinc-400 group-hover:text-zinc-200 truncate">
+                                  {preset.name}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Wired Caption Fine-Tuning Row */}
+                        <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs text-zinc-400">
+                          <label className="inline-flex items-center gap-2">
+                            <span>Posição:</span>
+                            <select
+                              value={captionPosition}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setCaptionPosition(e.target.value as SubtitlePosition)
+                              }
+                              className="rounded-md border border-zinc-800 bg-[#09090B] px-2.5 py-1 text-xs text-zinc-200 focus:outline-none"
+                            >
+                              <option value="bottom">Inferior</option>
+                              <option value="middle">Centro</option>
+                              <option value="top">Superior</option>
+                            </select>
+                          </label>
+
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={wordHighlight}
+                              disabled={isJobRunning}
+                              onChange={(e) => setWordHighlight(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-white"
+                            />
+                            <span className="text-zinc-300">Destaque palavra por palavra</span>
+                          </label>
+
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={uppercaseCaptions}
+                              disabled={isJobRunning}
+                              onChange={(e) => setUppercaseCaptions(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-white"
+                            />
+                            <span className="text-zinc-300">Caixa alta</span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Auto Hook Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoHookEnabled
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            className="h-4 w-4"
+                            aria-hidden="true"
+                          >
+                            <circle cx="15" cy="6" r="2.2" />
+                            <path d="M15 8.2V15a5 5 0 0 1-10 0v-2.2" />
+                            <path d="M5 12.8 3.2 14.6" />
+                          </svg>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium text-zinc-100">
+                            Auto hook
+                          </span>
+                          <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                            Beta
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={autoHookPlacement}
+                          disabled={isJobRunning}
+                          aria-label="Posição do Auto hook"
+                          onChange={(e) =>
+                            setAutoHookPlacement(
+                              e.target.value as AutoHookPlacement
+                            )
+                          }
+                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                        >
+                          <option value="headline" className="bg-[#141416]">
+                            Headline
+                          </option>
+                          <option value="center" className="bg-[#141416]">
+                            Centralizado
+                          </option>
+                        </select>
+
+                        <SwitchToggle
+                          checked={autoHookEnabled}
+                          onChange={(next) => setAutoHookEnabled(next)}
+                          label="Ativar Auto hook"
+                        />
+                      </div>
+                    </div>
+
+                    {autoHookEnabled && (
+                      <div className="grid grid-cols-2 gap-3 pl-0 sm:grid-cols-4 sm:pl-11">
+                        {AUTO_HOOK_CARDS.map((card) => {
+                          const selected = autoHookStyleId === card.id;
+                          return (
+                            <button
+                              key={card.id}
+                              type="button"
+                              disabled={isJobRunning}
+                              onClick={() => setAutoHookStyleId(card.id)}
+                              className="group text-center space-y-2 focus:outline-none cursor-pointer"
+                            >
+                              <div
+                                className={`relative flex h-32 w-full flex-col overflow-hidden rounded-xl p-2.5 text-left transition-all ${
+                                  selected
+                                    ? 'border-2 border-white ring-1 ring-white/25'
+                                    : 'border border-zinc-800 group-hover:border-zinc-700'
+                                } ${
+                                  card.id === 'editorial'
+                                    ? 'justify-end bg-gradient-to-b from-stone-600/40 via-stone-800/70 to-stone-950'
+                                    : card.id === 'statement'
+                                      ? 'justify-end bg-gradient-to-br from-blue-900/50 via-zinc-900 to-black'
+                                      : 'items-center justify-start bg-gradient-to-b from-sky-700/35 via-zinc-800/70 to-amber-950/60'
+                                }`}
+                              >
+                                {card.id === 'editorial' && (
+                                  <div className="space-y-0.5">
+                                    <span className="block text-[9px] font-medium text-zinc-300">
+                                      O poder
+                                    </span>
+                                    <span className="block font-serif text-sm italic font-bold leading-none text-lime-200">
+                                      silencioso
+                                    </span>
+                                    <span className="block text-[9px] text-zinc-300">
+                                      da atenção
+                                    </span>
+                                  </div>
+                                )}
+
+                                {card.id === 'statement' && (
+                                  <div className="space-y-0.5">
+                                    <span className="block text-[9px] text-zinc-300">
+                                      Pare de esperar.
+                                    </span>
+                                    <span className="block text-xs font-bold leading-tight text-white">
+                                      Comece agora.
+                                    </span>
+                                  </div>
+                                )}
+
+                                {card.id === 'sunset' && (
+                                  <div className="mt-1 rounded-md bg-pink-500 px-2 py-1 text-center text-[9px] font-extrabold leading-tight tracking-tight text-white shadow">
+                                    GANCHO AUTOMÁTICO
+                                  </div>
+                                )}
+
+                                {card.id === 'classic' && (
+                                  <div className="mt-1 rounded-md bg-white px-2 py-1 text-center text-[9px] font-extrabold leading-tight tracking-tight text-zinc-950 shadow">
+                                    GANCHO AUTOMÁTICO
+                                  </div>
+                                )}
+                              </div>
+                              <p
+                                className={`text-xs ${
+                                  selected
+                                    ? 'font-medium text-zinc-100'
+                                    : 'text-zinc-400 group-hover:text-zinc-200'
+                                }`}
+                              >
+                                {card.name}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Motion graphics, AI Emojis & Auto B-roll */}
+                  <div className="space-y-4 pt-1">
+                    {/* Motion graphics */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            motionGraphics
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Sparkles className="h-4 w-4" />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium text-zinc-100">
+                            Motion graphics
+                          </span>
+                          <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                            Beta
+                          </span>
+                        </div>
+                      </div>
+
+                      <SwitchToggle
+                        checked={motionGraphics}
+                        disabled={isJobRunning}
+                        onChange={(next) => setMotionGraphics(next)}
+                        label="Ativar Motion graphics"
+                      />
+                    </div>
+
+                    {/* AI Emojis */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            aiEmojis && captionsEnabled && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Smile className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          AI Emojis
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={aiEmojis && captionsEnabled && Boolean(media.hasAudio)}
+                        disabled={isJobRunning || !media.hasAudio}
+                        onChange={(next) => {
+                          setAiEmojis(next);
+                          if (next && !captionsEnabled && media.hasAudio) {
+                            setCaptionsEnabled(true);
+                          }
+                        }}
+                        label="Ativar AI Emojis"
+                      />
+                    </div>
+
+                    {/* Auto B-roll */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoBroll
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Film className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Auto B-roll
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={autoBrollMode}
+                          disabled={isJobRunning}
+                          aria-label="Estilo de Auto B-roll"
+                          onChange={(e) =>
+                            setAutoBrollMode(e.target.value as AutoBrollMode)
+                          }
+                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                        >
+                          <option value="dynamic_cutaway" className="bg-[#141416]">
+                            Cutaway dinâmico
+                          </option>
+                          <option value="ambient_frame" className="bg-[#141416]">
+                            Enquadramento ambiente
+                          </option>
+                        </select>
+
+                        <SwitchToggle
+                          checked={autoBroll}
+                          disabled={isJobRunning}
+                          onChange={(next) => setAutoBroll(next)}
+                          label="Ativar Auto B-roll"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Sound sharp / Speech cleanup Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <p className="text-xs font-medium text-zinc-400">Som limpo</p>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            speechCleanup && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <AudioLines className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Limpeza de fala
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={speechCleanupMode}
+                          disabled={isJobRunning || !media.hasAudio}
+                          aria-label="Modo de limpeza de fala"
+                          onChange={(e) =>
+                            setSpeechCleanupMode(
+                              e.target.value as SpeechCleanupMode
+                            )
+                          }
+                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                        >
+                          <option value="pauses_and_noise" className="bg-[#141416]">
+                            Reduzir ruído e nivelar
+                          </option>
+                          <option value="noise_only" className="bg-[#141416]">
+                            Redução leve de ruído
+                          </option>
+                        </select>
+
+                        <SwitchToggle
+                          checked={speechCleanup && Boolean(media.hasAudio)}
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => setSpeechCleanup(next)}
+                          label="Ativar limpeza de fala"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Enhance audio */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            enhanceAudio && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Volume2 className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Melhorar áudio
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={enhanceAudio && Boolean(media.hasAudio)}
+                        disabled={isJobRunning || !media.hasAudio}
+                        onChange={(next) => setEnhanceAudio(next)}
+                        label="Ativar melhoria de áudio"
+                      />
+                    </div>
+
+                    {/* Auto SFX */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoSfx && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Wand2 className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Auto SFX
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={autoSfx && Boolean(media.hasAudio)}
+                        disabled={isJobRunning || !media.hasAudio}
+                        onChange={(next) => setAutoSfx(next)}
+                        label="Ativar Auto SFX"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Look good Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <p className="text-xs font-medium text-zinc-400">Aparência</p>
+
+                    {/* Auto Zoom */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoZoom
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <ZoomIn className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Auto Zoom
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={autoZoom}
+                        disabled={isJobRunning}
+                        onChange={(next) => setAutoZoom(next)}
+                        label="Ativar Auto Zoom"
+                      />
+                    </div>
+
+                    {/* Auto transitions */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoTransitions
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            className="h-4 w-4"
+                            aria-hidden="true"
+                          >
+                            <path d="M5 7v10l7-5-7-5Z" />
+                            <path d="M19 7v10l-7-5 7-5Z" />
+                          </svg>
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Auto transições
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={autoTransitions}
+                        disabled={isJobRunning}
+                        onChange={(next) => setAutoTransitions(next)}
+                        label="Ativar Auto transições"
+                      />
+                    </div>
+
+                    {/* Auto Color Correction */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            autoColorCorrection
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Palette className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Correção de cor automática
+                        </span>
+                      </div>
+
+                      <SwitchToggle
+                        checked={autoColorCorrection}
+                        disabled={isJobRunning}
+                        onChange={(next) => setAutoColorCorrection(next)}
+                        label="Ativar correção de cor automática"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Translate Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <p className="text-xs font-medium text-zinc-400">Traduzir</p>
+
+                    {/* Voice dubbing */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            voiceDubbing && voiceDubbingLanguage && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Globe className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Dublagem de voz
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={voiceDubbingLanguage}
+                          disabled={isJobRunning || !media.hasAudio}
+                          aria-label="Idioma da dublagem de voz"
+                          onChange={(e) => {
+                            const lang = e.target.value;
+                            setVoiceDubbingLanguage(lang);
+                            if (lang && media.hasAudio) {
+                              setVoiceDubbing(true);
+                            } else if (!lang) {
+                              setVoiceDubbing(false);
+                            }
+                          }}
+                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                        >
+                          <option value="" className="bg-[#141416]">
+                            Escolher idioma
+                          </option>
+                          {TRANSLATION_LANGUAGES.map((lang) => (
+                            <option
+                              key={lang.value}
+                              value={lang.value}
+                              className="bg-[#141416]"
+                            >
+                              {lang.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        <SwitchToggle
+                          checked={
+                            voiceDubbing &&
+                            Boolean(voiceDubbingLanguage) &&
+                            Boolean(media.hasAudio)
+                          }
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => {
+                            if (next && !voiceDubbingLanguage) {
+                              setVoiceDubbingLanguage(
+                                project.language === 'en-US' ? 'pt-BR' : 'en-US'
+                              );
+                            }
+                            setVoiceDubbing(next);
+                          }}
+                          label="Ativar dublagem de voz"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Caption translation */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            captionTranslation && captionsEnabled && media.hasAudio
+                              ? 'border-white bg-white text-zinc-950'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Languages className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-medium text-zinc-100">
+                          Tradução de legendas
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={captionTranslationLanguage}
+                          disabled={isJobRunning || !media.hasAudio}
+                          aria-label="Idioma da tradução de legendas"
+                          onChange={(e) => {
+                            setCaptionTranslationLanguage(e.target.value);
+                            if (media.hasAudio) {
+                              setCaptionTranslation(true);
+                              if (!captionsEnabled) setCaptionsEnabled(true);
+                            }
+                          }}
+                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                        >
+                          {TRANSLATION_LANGUAGES.map((lang) => (
+                            <option
+                              key={lang.value}
+                              value={lang.value}
+                              className="bg-[#141416]"
+                            >
+                              {lang.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        <SwitchToggle
+                          checked={
+                            captionTranslation &&
+                            captionsEnabled &&
+                            Boolean(media.hasAudio)
+                          }
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => {
+                            setCaptionTranslation(next);
+                            if (next && !captionsEnabled && media.hasAudio) {
+                              setCaptionsEnabled(true);
+                            }
+                          }}
+                          label="Ativar tradução de legendas"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Framing Guidance Note */}
+                  {(framingMode === 'split_screen' || framingMode === 'smart_layout') && (
+                    <div className="border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
+                      {framingMode === 'split_screen'
+                        ? 'Foco inteligente por fala: alterna automaticamente entre foco individual e tela empilhada em 9:16.'
+                        : 'Smart Layout: detecta trechos com fala e pouca movimentação visual para destacar a webcam em 9:16.'}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Right: Pipeline Configuration OR Live SSE Progress */}
-          <div className="lg:col-span-5 flex flex-col justify-between rounded-xl border border-zinc-800 bg-[#111114] p-5">
-            {isJobRunning || activeJob?.status === 'failed' ? (
-              <div className="flex flex-1 flex-col justify-between space-y-5">
-                <div>
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-semibold text-zinc-100">
-                      Processamento com IA
-                    </h2>
-                    <span className="font-mono text-sm font-medium text-indigo-400 tabular-nums">
-                      {activeJob.progress}%
-                    </span>
-                  </div>
+          {/* Right Column: Sticky Summary OR Live Processing Progress */}
+          <div className="lg:col-span-4 lg:sticky lg:top-6">
+            <div className="rounded-2xl border border-zinc-800/80 bg-[#141416] p-6 space-y-5">
+              {isJobRunning || activeJob?.status === 'failed' ? (
+                <div className="space-y-5">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-semibold text-zinc-100">
+                        Processamento com IA
+                      </h2>
+                      <span className="font-mono text-sm font-medium text-white tabular-nums">
+                        {activeJob.progress}%
+                      </span>
+                    </div>
 
-                  <p className="mt-2 text-sm text-zinc-300">
-                    {activeJob.message}
-                  </p>
+                    <p className="mt-2 text-sm text-zinc-300">
+                      {activeJob.message}
+                    </p>
 
-                  <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
-                    <div
-                      className={`h-full transition-all duration-300 ${
-                        activeJob.status === 'failed'
-                          ? 'bg-red-500'
-                          : 'bg-indigo-500'
-                      }`}
-                      style={{ width: `${activeJob.progress}%` }}
-                    />
-                  </div>
+                    <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          activeJob.status === 'failed'
+                            ? 'bg-red-500'
+                            : 'bg-white'
+                        }`}
+                        style={{ width: `${activeJob.progress}%` }}
+                      />
+                    </div>
 
-                  <div className="mt-6 space-y-2.5">
-                    {(
-                      [
-                        'validating',
-                        'transcribing',
-                        'analyzing',
-                        'generating',
-                        'rendering',
-                      ] as const
-                    ).map((step, idx) => {
-                      const order = [
-                        'pending',
-                        'validating',
-                        'transcribing',
-                        'analyzing',
-                        'generating',
-                        'rendering',
-                        'completed',
-                      ];
-                      const currentIdx = order.indexOf(activeJob.status);
-                      const stepIdx = idx + 1;
-                      const isDone = currentIdx > stepIdx;
-                      const isCurrent = currentIdx === stepIdx;
+                    <div className="mt-6 space-y-2.5">
+                      {(
+                        [
+                          'validating',
+                          'transcribing',
+                          'analyzing',
+                          'generating',
+                          'rendering',
+                        ] as const
+                      ).map((step, idx) => {
+                        const order = [
+                          'pending',
+                          'validating',
+                          'transcribing',
+                          'analyzing',
+                          'generating',
+                          'rendering',
+                          'completed',
+                        ];
+                        const currentIdx = order.indexOf(activeJob.status);
+                        const stepIdx = idx + 1;
+                        const isDone = currentIdx > stepIdx;
+                        const isCurrent = currentIdx === stepIdx;
 
-                      return (
-                        <div
-                          key={step}
-                          className="flex items-center justify-between text-xs"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            {isDone ? (
-                              <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-                            ) : isCurrent ? (
-                              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-                            ) : (
-                              <span className="h-4 w-4 rounded-full border border-zinc-700 inline-block" />
-                            )}
-                            <span
-                              className={
-                                isDone
-                                  ? 'text-zinc-200'
-                                  : isCurrent
-                                    ? 'font-medium text-indigo-300'
-                                    : 'text-zinc-500'
-                              }
-                            >
-                              {JOB_PHASE_LABELS[step]}
+                        return (
+                          <div
+                            key={step}
+                            className="flex items-center justify-between text-xs"
+                          >
+                            <div className="flex items-center gap-2.5">
+                              {isDone ? (
+                                <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                              ) : isCurrent ? (
+                                <Loader2 className="h-4 w-4 animate-spin text-white" />
+                              ) : (
+                                <span className="h-4 w-4 rounded-full border border-zinc-700 inline-block" />
+                              )}
+                              <span
+                                className={
+                                  isDone
+                                    ? 'text-zinc-200'
+                                    : isCurrent
+                                      ? 'font-medium text-white'
+                                      : 'text-zinc-500'
+                                }
+                              >
+                                {JOB_PHASE_LABELS[step]}
+                              </span>
+                            </div>
+                            <span className="font-mono text-zinc-500 tabular-nums">
+                              {isDone ? 'OK' : isCurrent ? 'Ativo' : '—'}
                             </span>
                           </div>
-                          <span className="font-mono text-zinc-500 tabular-nums">
-                            {isDone ? 'OK' : isCurrent ? 'Ativo' : '—'}
-                          </span>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
 
-                {activeJob.status === 'failed' ? (
-                  <div className="space-y-3 pt-4 border-t border-zinc-800">
-                    <p className="text-xs text-red-400">{activeJob.error}</p>
+                  {activeJob.status === 'failed' ? (
+                    <div className="space-y-3 pt-4 border-t border-zinc-800">
+                      <p className="text-xs text-red-400">{activeJob.error}</p>
+                      <button
+                        type="button"
+                        onClick={handleStartProcessing}
+                        className="w-full rounded-full bg-white px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors"
+                      >
+                        Tentar Novamente
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="pt-4 border-t border-zinc-800">
+                      <button
+                        type="button"
+                        onClick={handleCancelJob}
+                        className="w-full rounded-full border border-zinc-800 px-5 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
+                      >
+                        Cancelar Processamento
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <h2 className="text-sm font-semibold text-zinc-100">Resumo</h2>
+
+                  <div className="space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Receita</span>
+                      <span className="truncate text-zinc-200 text-right">
+                        {selectedRecipeName}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Vídeo</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        {formatTimecode(media.durationSec)} · {resolutionLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Trecho analisado</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        {formatTimecode(sourceStartTime)} – {formatTimecode(sourceEndTime)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Cortes</span>
+                      <span className="text-zinc-200 tabular-nums">
+                        Até {targetClips} ({minDurationSec}s–{maxDurationSec}s)
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Proporção</span>
+                      <span className="font-mono text-zinc-200">
+                        {effectiveAspectRatio}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Enquadramento</span>
+                      <span className="text-zinc-200 text-right">
+                        {FRAMING_LABELS[framingMode]}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Legendas</span>
+                      <span className="text-zinc-200 text-right">
+                        {captionsEnabled && media.hasAudio
+                          ? selectedPreset.name
+                          : 'Desativadas'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-zinc-400">Auto hook</span>
+                      <span className="text-zinc-200 text-right">
+                        {autoHookEnabled
+                          ? `${AUTO_HOOK_CARDS.find((c) => c.id === autoHookStyleId)?.name ?? 'Classic'} · ${autoHookPlacement === 'center' ? 'Centro' : 'Headline'}`
+                          : 'Desativado'}
+                      </span>
+                    </div>
+                    {(motionGraphics ||
+                      (aiEmojis && captionsEnabled && media.hasAudio) ||
+                      autoBroll ||
+                      (speechCleanup && media.hasAudio) ||
+                      (enhanceAudio && media.hasAudio) ||
+                      (autoSfx && media.hasAudio) ||
+                      autoZoom ||
+                      autoTransitions ||
+                      autoColorCorrection ||
+                      (voiceDubbing && Boolean(voiceDubbingLanguage) && media.hasAudio) ||
+                      (captionTranslation && captionsEnabled && media.hasAudio)) && (
+                      <div className="flex items-start justify-between gap-4">
+                        <span className="text-zinc-400 shrink-0">Melhorias</span>
+                        <span className="text-zinc-200 text-right">
+                          {[
+                            motionGraphics && 'Motion graphics',
+                            aiEmojis && captionsEnabled && media.hasAudio && 'AI Emojis',
+                            autoBroll && 'Auto B-roll',
+                            speechCleanup && media.hasAudio && 'Limpeza de fala',
+                            enhanceAudio && media.hasAudio && 'Melhorar áudio',
+                            autoSfx && media.hasAudio && 'Auto SFX',
+                            autoZoom && 'Auto Zoom',
+                            autoTransitions && 'Auto transições',
+                            autoColorCorrection && 'Correção de cor',
+                            voiceDubbing &&
+                              Boolean(voiceDubbingLanguage) &&
+                              media.hasAudio &&
+                              `Dublagem (${TRANSLATION_LANGUAGES.find((l) => l.value === voiceDubbingLanguage)?.label ?? voiceDubbingLanguage})`,
+                            captionTranslation &&
+                              captionsEnabled &&
+                              media.hasAudio &&
+                              `Legendas (${TRANSLATION_LANGUAGES.find((l) => l.value === captionTranslationLanguage)?.label ?? captionTranslationLanguage})`,
+                          ]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border-t border-zinc-800/80 pt-4 space-y-3">
                     <button
                       type="button"
                       onClick={handleStartProcessing}
-                      className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors"
+                      disabled={sourceEndTime - sourceStartTime < 2}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-white px-6 py-3.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Tentar Novamente
+                      {clips.length > 0 ? 'Reprocessar Cortes' : 'Gerar Cortes'}
                     </button>
-                  </div>
-                ) : (
-                  <div className="pt-4 border-t border-zinc-800">
-                    <button
-                      type="button"
-                      onClick={handleCancelJob}
-                      className="w-full rounded-lg border border-zinc-800 px-4 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
-                    >
-                      Cancelar Processamento
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="flex flex-1 flex-col justify-between space-y-5">
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-semibold text-zinc-100">
-                      Configurar Análise
-                    </h2>
-                    <Sliders className="h-4 w-4 text-zinc-500" />
-                  </div>
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                        Quantidade de cortes
-                      </label>
-                      <select
-                        value={targetClips}
-                        onChange={(e) => setTargetClips(Number(e.target.value))}
-                        className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                      >
-                        {[1, 2, 3, 5, 8].map((n) => (
-                          <option key={n} value={n}>
-                            Até {n} {n === 1 ? 'corte' : 'cortes'}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                        Proporção final
-                      </label>
-                      <select
-                        value={aspectRatio}
-                        onChange={(e) =>
-                          setAspectRatio(e.target.value as AspectRatio)
-                        }
-                        className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                      >
-                        <option value="9:16">9:16 Vertical</option>
-                        <option value="1:1">1:1 Quadrado</option>
-                        <option value="16:9">16:9 Horizontal</option>
-                      </select>
-                    </div>
+                    <p className="text-center text-[11px] leading-relaxed text-zinc-500">
+                      Os cortes e legendas são processados localmente sem alterar o vídeo original.
+                    </p>
                   </div>
-
-                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="text-xs font-medium text-zinc-300">Trecho do vídeo para analisar</label>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-[11px] text-zinc-500">
-                          {formatTimecode(sourceStartTime)} – {formatTimecode(sourceEndTime)}
-                        </span>
-                        <button type="button" onClick={() => { setSourceStartTime(0); setSourceEndTime(media?.durationSec ?? 0); }}
-                          className="text-[10px] text-indigo-300 hover:text-indigo-200">Vídeo inteiro</button>
-                      </div>
-                    </div>
-                    <label className="flex items-center gap-2 text-[11px] text-zinc-400">
-                      <span className="w-12 shrink-0">Início</span>
-                      <input type="range" min={0} max={Math.max(1, media?.durationSec ?? 1)} step={1}
-                        value={sourceStartTime} onChange={(event) => setSourceStartTime(Math.min(Number(event.target.value), Math.max(0, sourceEndTime - 2)))}
-                        className="min-w-0 flex-1 accent-indigo-500" />
-                      <input type="number" min={0} max={Math.max(0, sourceEndTime - 2)} step={1} value={Math.round(sourceStartTime)}
-                        onChange={(event) => setSourceStartTime(Math.max(0, Math.min(Number(event.target.value) || 0, sourceEndTime - 2)))}
-                        className="w-16 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-right text-zinc-200" />
-                    </label>
-                    <label className="flex items-center gap-2 text-[11px] text-zinc-400">
-                      <span className="w-12 shrink-0">Fim</span>
-                      <input type="range" min={Math.min(sourceStartTime + 2, media?.durationSec ?? 2)} max={Math.max(2, media?.durationSec ?? 2)} step={1}
-                        value={sourceEndTime} onChange={(event) => setSourceEndTime(Math.max(sourceStartTime + 2, Number(event.target.value)))}
-                        className="min-w-0 flex-1 accent-indigo-500" />
-                      <input type="number" min={sourceStartTime + 2} max={media?.durationSec ?? 2} step={1} value={Math.round(sourceEndTime)}
-                        onChange={(event) => setSourceEndTime(Math.min(media?.durationSec ?? sourceEndTime, Math.max(sourceStartTime + 2, Number(event.target.value) || 0)))}
-                        className="w-16 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-right text-zinc-200" />
-                    </label>
-                    <p className="text-[10px] text-zinc-500">A transcrição e a busca de cortes ficam limitadas a esse intervalo. Informe os tempos em segundos.</p>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                        Duração mín. (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={5}
-                        max={60}
-                        value={minDurationSec}
-                        onChange={(e) =>
-                          setMinDurationSec(Number(e.target.value))
-                        }
-                        className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 font-mono text-sm text-zinc-100 tabular-nums focus:border-indigo-500 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                        Duração máx. (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={15}
-                        max={180}
-                        value={maxDurationSec}
-                        onChange={(e) =>
-                          setMaxDurationSec(Number(e.target.value))
-                        }
-                        className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 font-mono text-sm text-zinc-100 tabular-nums focus:border-indigo-500 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                      Enquadramento
-                    </label>
-                    <select
-                      value={framingMode}
-                      onChange={(e) => {
-                        const mode = e.target.value as FramingMode;
-                        setFramingMode(mode);
-                        if (mode === 'split_screen' || mode === 'smart_layout') {
-                          setAspectRatio('9:16');
-                        }
-                      }}
-                      className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                    >
-                      <option value="center">Centralizado</option>
-                      <option value="manual">Posição Manual</option>
-                      <option value="split_screen">
-                        Foco inteligente por fala (1 ou mais pessoas · 9:16)
-                      </option>
-                      <option value="smart_layout">Smart Layout · webcam + conteúdo (9:16)</option>
-                    </select>
-                    {framingMode === 'split_screen' && (
-                      <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
-                        O render final alterna entre foco e tela empilhada. Para identificar as vozes, habilite a diarização Pyannote no worker.
-                      </p>
-                    )}
-                    {framingMode === 'smart_layout' && (
-                      <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
-                        Detecta trechos com fala e pouca atividade visual para ampliar a webcam. Ajuste a região e revise os cortes no editor.
-                      </p>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                      Modelo de legendas automáticas
-                    </label>
-                    <select
-                      value={presetId}
-                      onChange={(e) =>
-                        setPresetId(e.target.value as SubtitlePresetId)
-                      }
-                      className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                    >
-                      {SUBTITLE_PRESETS.map((preset) => (
-                        <option key={preset.id} value={preset.id}>
-                          {preset.name} — {preset.description}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="pt-4 border-t border-zinc-800">
-                  <button
-                    type="button"
-                    onClick={handleStartProcessing}
-                    disabled={sourceEndTime - sourceStartTime < 2}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Scissors className="h-4 w-4" />
-                    {clips.length > 0
-                      ? 'Reprocessar Cortes com IA'
-                      : 'Gerar Cortes com IA'}
-                  </button>
-                </div>
-              </div>
-            )}
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1005,6 +2478,85 @@ export function ProjectWorkspace({
           </div>
         </div>
       )}
+      {/* Original Source Video Expanded Modal */}
+      {originalModalOpen && media && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setOriginalModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
+              <h3 className="truncate text-sm font-semibold text-zinc-100">
+                {project.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOriginalModalOpen(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center">
+              <video
+                src={`/api/v1/media/${media.id}/stream`}
+                poster={thumbUrl}
+                controls
+                autoPlay
+                playsInline
+                className="max-h-[75vh] w-full object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+      <RecipeModal
+        open={recipeModalOpen}
+        activeRecipeId={selectedRecipeId}
+        customRecipes={customRecipes}
+        currentConfig={{
+          targetClips,
+          minDurationSec,
+          maxDurationSec,
+          aspectRatio: effectiveAspectRatio,
+          framingMode,
+          captionsEnabled,
+          presetId,
+          captionPosition,
+          wordHighlight,
+          uppercaseCaptions,
+        }}
+        onClose={() => setRecipeModalOpen(false)}
+        onSelectRecipe={applyRecipeTemplate}
+        onSaveCustomRecipe={saveCustomRecipe}
+        onDeleteCustomRecipe={deleteCustomRecipe}
+      />
+      <LayoutModal
+        open={layoutModalOpen}
+        aspectRatio={effectiveAspectRatio}
+        framingMode={framingMode}
+        onSelectAspectRatio={(ratio) => {
+          setAspectRatio(ratio);
+          if (
+            ratio !== '9:16' &&
+            (framingMode === 'split_screen' || framingMode === 'smart_layout')
+          ) {
+            setFramingMode('center');
+          }
+        }}
+        onSelectFramingMode={(mode) => {
+          setFramingMode(mode);
+          if (mode === 'split_screen' || mode === 'smart_layout') {
+            setAspectRatio('9:16');
+          }
+        }}
+        onClose={() => setLayoutModalOpen(false)}
+      />
     </div>
   );
 }

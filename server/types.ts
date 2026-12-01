@@ -26,6 +26,35 @@ export interface SmartLayoutConfig {
 }
 export type SubtitlePosition = 'top' | 'middle' | 'bottom';
 export type SubtitlePresetId = 'viral-bold' | 'minimal-clean' | 'dark-box' | 'classic-yellow';
+export type AutoHookStyleId = 'editorial' | 'statement' | 'sunset' | 'classic';
+export type AutoHookPlacement = 'headline' | 'center';
+
+export interface AutoHookConfig {
+  enabled: boolean;
+  styleId: AutoHookStyleId;
+  placement: AutoHookPlacement;
+}
+
+export type AutoBrollMode = 'dynamic_cutaway' | 'ambient_frame';
+export type SpeechCleanupMode = 'pauses_and_noise' | 'noise_only';
+
+export interface EnhancementOptions {
+  motionGraphics: boolean;
+  aiEmojis: boolean;
+  autoBroll: boolean;
+  autoBrollMode: AutoBrollMode;
+  speechCleanup: boolean;
+  speechCleanupMode: SpeechCleanupMode;
+  enhanceAudio: boolean;
+  autoSfx: boolean;
+  autoZoom: boolean;
+  autoTransitions: boolean;
+  autoColorCorrection: boolean;
+  voiceDubbing: boolean;
+  voiceDubbingLanguage: string;
+  captionTranslation: boolean;
+  captionTranslationLanguage: string;
+}
 
 export interface SplitTrackKeyframe {
   t: number;
@@ -126,6 +155,8 @@ export interface Clip {
   cropOffsetX: number; // 0.0 (left) to 1.0 (right), 0.5 = center
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
+  autoHook?: AutoHookConfig;
+  enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;
   relativeSubtitlePath?: string;
@@ -187,5 +218,8 @@ export interface ProcessOptions {
   framingMode: FramingMode;
   sourceStartTime: number;
   sourceEndTime: number;
+  momentsPrompt?: string;
+  autoHook?: AutoHookConfig;
+  enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
 }

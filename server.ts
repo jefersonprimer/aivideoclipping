@@ -7,6 +7,7 @@ import path from 'path';
 import { generateDemoPortugueseSpeechWav } from './server/ai.ts';
 import {
   createDemoVideoFromAudio,
+  extractFilmstrip,
   extractThumbnail,
   probeVideo,
 } from './server/ffmpeg.ts';
@@ -18,6 +19,11 @@ import {
 import { db, DEFAULT_SUBTITLE_STYLE, storage } from './server/storage.ts';
 import type {
   AspectRatio,
+  AutoBrollMode,
+  AutoHookConfig,
+  AutoHookPlacement,
+  AutoHookStyleId,
+  EnhancementOptions,
   FramingMode,
   MediaFile,
   ProcessOptions,
@@ -25,6 +31,7 @@ import type {
   SplitPersonSettings,
   SplitScreenConfig,
   SmartLayoutConfig,
+  SpeechCleanupMode,
   SubtitleStyle,
   TranscriptSegment,
 } from './server/types.ts';
@@ -580,6 +587,41 @@ async function bootstrap() {
     streamVideoWithRange(req, res, filePath);
   });
 
+  const filmstripTasks = new Map<string, Promise<string[]>>();
+
+  app.get('/api/v1/media/:id/filmstrip', async (req, res) => {
+    const media = db.get().mediaFiles.find((m) => m.id === req.params.id);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    const videoPath = storage.getFilePath(media.relativePath);
+    if (!fs.existsSync(videoPath)) {
+      res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
+      return;
+    }
+
+    try {
+      let task = filmstripTasks.get(media.id);
+      if (!task) {
+        const thumbDir = storage.getFilePath(path.join('thumbnails', media.projectId));
+        task = extractFilmstrip(videoPath, thumbDir, media.id, media.durationSec, 8).finally(
+          () => {
+            filmstripTasks.delete(media.id);
+          }
+        );
+        filmstripTasks.set(media.id, task);
+      }
+      const filenames = await task;
+      const frames = filenames.map(
+        (name) => `/api/v1/thumbnails/${media.projectId}/${name}`
+      );
+      res.json({ frames });
+    } catch {
+      res.json({ frames: [] });
+    }
+  });
+
   app.delete('/api/v1/media/:id', (req, res) => {
     const state = db.get();
     const idx = state.mediaFiles.findIndex((m) => m.id === req.params.id);
@@ -658,6 +700,66 @@ async function bootstrap() {
       return;
     }
 
+    const momentsPrompt =
+      typeof body.momentsPrompt === 'string' && body.momentsPrompt.trim()
+        ? body.momentsPrompt.trim().slice(0, 300)
+        : undefined;
+
+    const rawHook = body.autoHook;
+    const autoHook: AutoHookConfig | undefined = rawHook
+      ? {
+          enabled: Boolean(rawHook.enabled),
+          styleId: ['editorial', 'statement', 'sunset', 'classic'].includes(
+            String(rawHook.styleId)
+          )
+            ? (rawHook.styleId as AutoHookStyleId)
+            : 'classic',
+          placement:
+            rawHook.placement === 'center'
+              ? ('center' as AutoHookPlacement)
+              : ('headline' as AutoHookPlacement),
+        }
+      : undefined;
+
+    const rawEnhancements = body.enhancements;
+    const allowedTranslateLangs = new Set(['en-US', 'es-ES', 'pt-BR', 'fr-FR', 'de-DE', 'it-IT']);
+    const dubLang =
+      typeof rawEnhancements?.voiceDubbingLanguage === 'string' &&
+      allowedTranslateLangs.has(rawEnhancements.voiceDubbingLanguage)
+        ? rawEnhancements.voiceDubbingLanguage
+        : '';
+    const capLang =
+      typeof rawEnhancements?.captionTranslationLanguage === 'string' &&
+      allowedTranslateLangs.has(rawEnhancements.captionTranslationLanguage)
+        ? rawEnhancements.captionTranslationLanguage
+        : 'en-US';
+
+    const enhancements: EnhancementOptions | undefined = rawEnhancements
+      ? {
+          motionGraphics: Boolean(rawEnhancements.motionGraphics),
+          aiEmojis: Boolean(rawEnhancements.aiEmojis),
+          autoBroll: Boolean(rawEnhancements.autoBroll),
+          autoBrollMode:
+            rawEnhancements.autoBrollMode === 'ambient_frame'
+              ? ('ambient_frame' as AutoBrollMode)
+              : ('dynamic_cutaway' as AutoBrollMode),
+          speechCleanup: Boolean(rawEnhancements.speechCleanup),
+          speechCleanupMode:
+            rawEnhancements.speechCleanupMode === 'noise_only'
+              ? ('noise_only' as SpeechCleanupMode)
+              : ('pauses_and_noise' as SpeechCleanupMode),
+          enhanceAudio: Boolean(rawEnhancements.enhanceAudio),
+          autoSfx: Boolean(rawEnhancements.autoSfx),
+          autoZoom: Boolean(rawEnhancements.autoZoom),
+          autoTransitions: Boolean(rawEnhancements.autoTransitions),
+          autoColorCorrection: Boolean(rawEnhancements.autoColorCorrection),
+          voiceDubbing: Boolean(rawEnhancements.voiceDubbing && dubLang),
+          voiceDubbingLanguage: dubLang,
+          captionTranslation: Boolean(rawEnhancements.captionTranslation),
+          captionTranslationLanguage: capLang,
+        }
+      : undefined;
+
     const options: ProcessOptions = {
       targetClips: Math.max(1, Math.min(10, Number(body.targetClips) || 3)),
       minDurationSec: Math.max(5, Math.min(60, Number(body.minDurationSec) || 15)),
@@ -666,6 +768,9 @@ async function bootstrap() {
       framingMode,
       sourceStartTime,
       sourceEndTime,
+      momentsPrompt,
+      autoHook,
+      enhancements,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
         ...settings.defaultSubtitleStyle,

@@ -3,7 +3,13 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { analyzeTranscriptForClips, transcribeAudioWithTimestamps } from './ai.ts';
+import {
+  analyzeAudioEnergyForClips,
+  analyzeTranscriptForClips,
+  synthesizeSpeechDub,
+  transcribeAudioWithTimestamps,
+  translateSegmentsForClip,
+} from './ai.ts';
 import {
   extractAudio,
   extractThumbnail,
@@ -13,7 +19,7 @@ import {
 } from './ffmpeg.ts';
 import { detectSplitScreenTracks } from './splitScreen.ts';
 import { analyzeAdaptiveFraming, type AdaptiveFramingPlan } from './adaptiveFraming.ts';
-import { localSpeakerProvider } from './providers.ts';
+import { localSpeakerProvider, WorkerUnavailableError } from './providers.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './smartLayout.ts';
 import { db, storage } from './storage.ts';
 import type {
@@ -201,6 +207,7 @@ async function runPipeline(
     const sourceDuration = Math.max(2, sourceEndTime - sourceStartTime);
 
     let transcript: Transcript | undefined;
+    let usedAudioEnergyFallback = false;
     let candidates: Array<{
       start: number;
       end: number;
@@ -277,51 +284,81 @@ async function runPipeline(
             status: 'transcribing', progress: 38,
             message: `Transcrevendo o trecho selecionado (${Math.round(sourceDuration)}s)...`,
           });
-          const localSegments = await withStageMetrics(job.id, 'transcrever trecho / faster-whisper', () =>
-            transcribeAudioWithTimestamps(rangeAudioPath, project.language || 'pt-BR', sourceDuration)
-          );
-          const segments = localSegments.map((segment) => ({
-            ...segment,
-            id: `seg-${crypto.randomUUID().slice(0, 8)}`,
-            start: segment.start + sourceStartTime,
-            end: segment.end + sourceStartTime,
-            words: segment.words.map((word) => ({ ...word, start: word.start + sourceStartTime, end: word.end + sourceStartTime })),
-          }));
-
-          if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true') {
-            try {
-              const localTurns = await withStageMetrics(job.id, 'diarização trecho / pyannote', () => localSpeakerProvider.diarize(rangeAudioPath));
-              applySpeakerLabels(segments, localTurns.map((turn) => ({ ...turn, start: turn.start + sourceStartTime, end: turn.end + sourceStartTime })));
-            } catch (error) {
-              console.warn('Diarização local ignorada:', error instanceof Error ? error.message : error);
+          let localSegments: TranscriptSegment[] | null = null;
+          try {
+            localSegments = await withStageMetrics(job.id, 'transcrever trecho / faster-whisper', () =>
+              transcribeAudioWithTimestamps(rangeAudioPath, project.language || 'pt-BR', sourceDuration)
+            );
+          } catch (error) {
+            if (!(error instanceof WorkerUnavailableError)) {
+              throw error;
             }
+            usedAudioEnergyFallback = true;
+            console.warn('[ai] Worker de transcrição indisponível; usando análise por energia de áudio:', error.message);
+            checkCancelled(job.id);
+            updateJob(job, {
+              status: 'analyzing',
+              progress: 56,
+              message: 'Worker de transcrição offline. Analisando picos de energia do áudio...',
+            });
+            const energyCandidates = await withStageMetrics(job.id, 'analisar energia do áudio / ffmpeg', () =>
+              analyzeAudioEnergyForClips(rangeAudioPath, sourceDuration, {
+                targetClips: options.targetClips,
+                minDurationSec: options.minDurationSec,
+                maxDurationSec: options.maxDurationSec,
+              })
+            );
+            candidates = energyCandidates.map((item) => ({
+              ...item,
+              start: Number((item.start + sourceStartTime).toFixed(2)),
+              end: Number((item.end + sourceStartTime).toFixed(2)),
+            })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
           }
 
-          const keptSegments = (transcript?.segments ?? []).filter((segment) => segment.end <= sourceStartTime || segment.start >= sourceEndTime);
-          const coverage = [...(transcript?.coverage ?? []), { start: sourceStartTime, end: sourceEndTime }]
-            .sort((a, b) => a.start - b.start)
-            .reduce<Array<{ start: number; end: number }>>((merged, range) => {
-              const last = merged[merged.length - 1];
-              if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
-              else merged.push({ ...range });
-              return merged;
-            }, []);
-          const now = new Date().toISOString();
-          transcript = {
-            id: transcript?.id ?? `tr-${crypto.randomUUID().slice(0, 8)}`,
-            projectId: project.id, mediaId: media.id,
-            language: project.language || 'pt-BR',
-            segments: [...keptSegments, ...segments].sort((a, b) => a.start - b.start),
-            coverage,
-            createdAt: transcript?.createdAt ?? now,
-            updatedAt: now,
-          };
-          const existingIndex = state.transcripts.findIndex((item) => item.projectId === project.id && item.mediaId === media.id);
-          if (existingIndex >= 0) state.transcripts[existingIndex] = transcript;
-          else state.transcripts.push(transcript);
-          const transcriptRelPath = path.join('transcripts', project.id, 'transcript.json');
-          await storage.saveBuffer(transcriptRelPath, Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8'));
-          db.commit();
+          if (localSegments) {
+            const segments = localSegments.map((segment) => ({
+              ...segment,
+              id: `seg-${crypto.randomUUID().slice(0, 8)}`,
+              start: segment.start + sourceStartTime,
+              end: segment.end + sourceStartTime,
+              words: segment.words.map((word) => ({ ...word, start: word.start + sourceStartTime, end: word.end + sourceStartTime })),
+            }));
+
+            if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true') {
+              try {
+                const localTurns = await withStageMetrics(job.id, 'diarização trecho / pyannote', () => localSpeakerProvider.diarize(rangeAudioPath));
+                applySpeakerLabels(segments, localTurns.map((turn) => ({ ...turn, start: turn.start + sourceStartTime, end: turn.end + sourceStartTime })));
+              } catch (error) {
+                console.warn('Diarização local ignorada:', error instanceof Error ? error.message : error);
+              }
+            }
+
+            const keptSegments = (transcript?.segments ?? []).filter((segment) => segment.end <= sourceStartTime || segment.start >= sourceEndTime);
+            const coverage = [...(transcript?.coverage ?? []), { start: sourceStartTime, end: sourceEndTime }]
+              .sort((a, b) => a.start - b.start)
+              .reduce<Array<{ start: number; end: number }>>((merged, range) => {
+                const last = merged[merged.length - 1];
+                if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+                else merged.push({ ...range });
+                return merged;
+              }, []);
+            const now = new Date().toISOString();
+            transcript = {
+              id: transcript?.id ?? `tr-${crypto.randomUUID().slice(0, 8)}`,
+              projectId: project.id, mediaId: media.id,
+              language: project.language || 'pt-BR',
+              segments: [...keptSegments, ...segments].sort((a, b) => a.start - b.start),
+              coverage,
+              createdAt: transcript?.createdAt ?? now,
+              updatedAt: now,
+            };
+            const existingIndex = state.transcripts.findIndex((item) => item.projectId === project.id && item.mediaId === media.id);
+            if (existingIndex >= 0) state.transcripts[existingIndex] = transcript;
+            else state.transcripts.push(transcript);
+            const transcriptRelPath = path.join('transcripts', project.id, 'transcript.json');
+            await storage.saveBuffer(transcriptRelPath, Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8'));
+            db.commit();
+          }
         } finally {
           await fs.promises.unlink(rangeAudioPath).catch(() => undefined);
         }
@@ -335,45 +372,52 @@ async function runPipeline(
 
       checkCancelled(job.id);
 
-      updateJob(job, {
-        status: 'analyzing',
-        progress: 56,
-        message: 'Identificando os melhores momentos com gancho e conclusão...',
-      });
-
-      const selectedSegments = transcript.segments
-        .filter((segment) => segment.end > sourceStartTime && segment.start < sourceEndTime)
-        .map((segment) => {
-          const start = Math.max(sourceStartTime, segment.start);
-          const end = Math.min(sourceEndTime, segment.end);
-          return {
-            ...segment,
-            start: start - sourceStartTime,
-            end: end - sourceStartTime,
-            words: segment.words
-              .filter((word) => word.end > sourceStartTime && word.start < sourceEndTime)
-              .map((word) => ({
-                ...word,
-                start: Math.max(sourceStartTime, word.start) - sourceStartTime,
-                end: Math.min(sourceEndTime, word.end) - sourceStartTime,
-              })),
-          };
+      if (!usedAudioEnergyFallback) {
+        updateJob(job, {
+          status: 'analyzing',
+          progress: 56,
+          message: 'Identificando os melhores momentos com gancho e conclusão...',
         });
-      const selectedCandidates = await withStageMetrics(job.id, 'selecionar momentos no trecho', () => analyzeTranscriptForClips(
-        selectedSegments,
-        sourceDuration,
-        {
-          targetClips: options.targetClips,
-          minDurationSec: options.minDurationSec,
-          maxDurationSec: options.maxDurationSec,
-          language: project.language || 'pt-BR',
+
+        if (!transcript) {
+          throw new Error('Transcrição indisponível para o trecho selecionado.');
         }
-      ));
-      candidates = selectedCandidates.map((item) => ({
-        ...item,
-        start: Number((item.start + sourceStartTime).toFixed(2)),
-        end: Number((item.end + sourceStartTime).toFixed(2)),
-      })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
+
+        const selectedSegments = transcript.segments
+          .filter((segment) => segment.end > sourceStartTime && segment.start < sourceEndTime)
+          .map((segment) => {
+            const start = Math.max(sourceStartTime, segment.start);
+            const end = Math.min(sourceEndTime, segment.end);
+            return {
+              ...segment,
+              start: start - sourceStartTime,
+              end: end - sourceStartTime,
+              words: segment.words
+                .filter((word) => word.end > sourceStartTime && word.start < sourceEndTime)
+                .map((word) => ({
+                  ...word,
+                  start: Math.max(sourceStartTime, word.start) - sourceStartTime,
+                  end: Math.min(sourceEndTime, word.end) - sourceStartTime,
+                })),
+            };
+          });
+        const selectedCandidates = await withStageMetrics(job.id, 'selecionar momentos no trecho', () => analyzeTranscriptForClips(
+          selectedSegments,
+          sourceDuration,
+          {
+            targetClips: options.targetClips,
+            minDurationSec: options.minDurationSec,
+            maxDurationSec: options.maxDurationSec,
+            language: project.language || 'pt-BR',
+            prompt: options.momentsPrompt,
+          }
+        ));
+        candidates = selectedCandidates.map((item) => ({
+          ...item,
+          start: Number((item.start + sourceStartTime).toFixed(2)),
+          end: Number((item.end + sourceStartTime).toFixed(2)),
+        })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
+      }
     }
 
     checkCancelled(job.id);
@@ -409,6 +453,8 @@ async function runPipeline(
           options.framingMode === 'split_screen' || options.framingMode === 'smart_layout' ? '9:16' : options.aspectRatio,
         framingMode: options.framingMode,
         cropOffsetX: 0.5,
+        autoHook: options.autoHook ? { ...options.autoHook } : undefined,
+        enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
         createdAt: now,
@@ -442,7 +488,9 @@ async function runPipeline(
       status: 'completed',
       progress: 100,
       completedAt: new Date().toISOString(),
-      message: `Processamento concluído: ${createdClips.length} cortes prontos.`,
+      message: usedAudioEnergyFallback
+        ? `Processamento concluído: ${createdClips.length} cortes gerados por energia de áudio.`
+        : `Processamento concluído: ${createdClips.length} cortes prontos.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Erro desconhecido';
@@ -543,36 +591,100 @@ export async function renderClipAsset(
     const subRelPath = path.join('subtitles', clip.projectId, `${clip.id}.ass`);
     const subAbsPath = storage.getFilePath(subRelPath);
 
-    const segments = transcript?.segments ?? [];
+    let renderSegments = transcript?.segments ?? [];
+    const clipInRangeSegments = renderSegments.filter(
+      (segment) => segment.end > clip.startTime && segment.start < clip.endTime
+    );
+
+    const translationCache = new Map<string, TranscriptSegment[]>();
+    const getTranslatedForClip = async (targetLang: string) => {
+      if (!targetLang || !clipInRangeSegments.length) return clipInRangeSegments;
+      const cached = translationCache.get(targetLang);
+      if (cached) return cached;
+      const translated = await translateSegmentsForClip(clipInRangeSegments, targetLang);
+      translationCache.set(targetLang, translated);
+      return translated;
+    };
+
+    if (
+      clip.enhancements?.captionTranslation &&
+      clip.enhancements.captionTranslationLanguage
+    ) {
+      renderSegments = await getTranslatedForClip(
+        clip.enhancements.captionTranslationLanguage
+      );
+    }
+
     const assContent = generateAssContent(
-      segments,
+      renderSegments,
       clip.subtitleStyle,
       clip.aspectRatio,
       clip.startTime,
-      clip.endTime
+      clip.endTime,
+      clip.autoHook,
+      clip.title,
+      clip.enhancements?.aiEmojis
     );
     await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
+
+    let dubAudioPath: string | undefined;
+    if (
+      clip.enhancements?.voiceDubbing &&
+      clip.enhancements.voiceDubbingLanguage &&
+      media.hasAudio
+    ) {
+      const dubSegments = await getTranslatedForClip(
+        clip.enhancements.voiceDubbingLanguage
+      );
+      const dubScript =
+        dubSegments.map((s) => s.text.trim()).filter(Boolean).join(' ') ||
+        clip.title;
+      if (dubScript.trim()) {
+        const candidateDubPath = storage.getFilePath(
+          path.join('audio', clip.projectId, `${clip.id}-dub.wav`)
+        );
+        try {
+          await synthesizeSpeechDub(dubScript, candidateDubPath);
+          if (fs.existsSync(candidateDubPath)) {
+            dubAudioPath = candidateDubPath;
+          }
+        } catch (dubErr) {
+          console.warn(
+            'Dublagem automática ignorada:',
+            dubErr instanceof Error ? dubErr.message : dubErr
+          );
+        }
+      }
+    }
 
     const clipRelPath = path.join('clips', clip.projectId, `${clip.id}.mp4`);
     const clipAbsPath = storage.getFilePath(clipRelPath);
 
-    await renderClipVideo({
-      originalPath,
-      outClipPath: clipAbsPath,
-      assPath: subAbsPath,
-      startTime: clip.startTime,
-      endTime: clip.endTime,
-      srcWidth: media.width,
-      srcHeight: media.height,
-      hasAudio: media.hasAudio,
-      aspectRatio: clip.aspectRatio,
-      cropOffsetX: clip.cropOffsetX,
-      framingMode: clip.framingMode,
-      splitScreen: clip.splitScreen,
-      smartLayout: clip.smartLayout,
-      adaptiveFraming,
-      subtitleEnabled: clip.subtitleStyle.enabled,
-    });
+    try {
+      await renderClipVideo({
+        originalPath,
+        outClipPath: clipAbsPath,
+        assPath: subAbsPath,
+        startTime: clip.startTime,
+        endTime: clip.endTime,
+        srcWidth: media.width,
+        srcHeight: media.height,
+        hasAudio: media.hasAudio,
+        aspectRatio: clip.aspectRatio,
+        cropOffsetX: clip.cropOffsetX,
+        framingMode: clip.framingMode,
+        splitScreen: clip.splitScreen,
+        smartLayout: clip.smartLayout,
+        adaptiveFraming,
+        subtitleEnabled: clip.subtitleStyle.enabled || Boolean(clip.autoHook?.enabled),
+        enhancements: clip.enhancements,
+        dubAudioPath,
+      });
+    } finally {
+      if (dubAudioPath) {
+        await fs.promises.unlink(dubAudioPath).catch(() => undefined);
+      }
+    }
 
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
     const thumbAbsPath = storage.getFilePath(thumbRelPath);

@@ -4,6 +4,7 @@ import {
   FileVideo,
   Link2,
   Loader2,
+  PlusCircle,
   Upload,
   Wand2,
 } from 'lucide-react';
@@ -39,9 +40,139 @@ export function VideoSourceDropzone({
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim() || busy) return;
-    onImportUrl(urlInput.trim());
+    if (busy) return;
+    if (urlInput.trim()) {
+      onImportUrl(urlInput.trim());
+    } else {
+      fileInputRef.current?.click();
+    }
   };
+
+  if (compact) {
+    return (
+      <div className="w-full space-y-3">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onSelectFile(file);
+            e.target.value = '';
+          }}
+        />
+
+        <div className="mx-auto flex w-full max-w-3xl flex-col items-center justify-center gap-3 sm:flex-row">
+          <form
+            onSubmit={handleUrlSubmit}
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!busy) setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              if (busy) return;
+              const file = e.dataTransfer.files?.[0];
+              if (file) onSelectFile(file);
+            }}
+            className={`flex w-full flex-1 items-center rounded-full border p-1.5 pl-4 transition-colors ${
+              dragActive
+                ? 'border-indigo-500 bg-indigo-950/25'
+                : 'border-zinc-800/90 bg-[#1B1B1E] focus-within:border-zinc-600'
+            }`}
+          >
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Selecionar arquivo de vídeo"
+              title="Selecionar arquivo de vídeo do computador"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:text-zinc-100 disabled:opacity-50 transition-colors"
+            >
+              {uploading ? (
+                <Loader2 className="h-5 w-5 animate-spin text-zinc-200" />
+              ) : (
+                <PlusCircle className="h-5 w-5" />
+              )}
+            </button>
+
+            <input
+              type="text"
+              inputMode="url"
+              value={urlInput}
+              disabled={busy}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder={
+                dragActive
+                  ? 'Solte o arquivo de vídeo aqui...'
+                  : uploading
+                    ? `Enviando vídeo (${uploadProgress}%)...`
+                    : importingUrl
+                      ? 'Importando vídeo do link...'
+                      : 'Cole um link de vídeo ou envie um arquivo'
+              }
+              className="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60"
+            />
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="inline-flex items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            >
+              {importingUrl || uploading ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>{uploading ? `${uploadProgress}%` : 'Importando...'}</span>
+                </>
+              ) : (
+                <span>Gerar cortes</span>
+              )}
+            </button>
+          </form>
+
+          <span className="text-sm text-zinc-400 shrink-0">ou</span>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onCreateDemo}
+            className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-full border border-zinc-800 bg-[#121215] px-6 py-3 text-sm font-semibold text-zinc-100 hover:bg-zinc-900 hover:border-zinc-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+          >
+            {creatingDemo ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Gerando demo...</span>
+              </>
+            ) : (
+              <span>Auto-editar demo</span>
+            )}
+          </button>
+        </div>
+
+        {uploading && (
+          <div className="mx-auto w-full max-w-md overflow-hidden rounded-full bg-zinc-800 h-1.5">
+            <div
+              className="h-full bg-white transition-all duration-150"
+              style={{ width: `${uploadProgress}%` }}
+            />
+          </div>
+        )}
+
+        {error && (
+          <div
+            className="mx-auto flex max-w-3xl items-start gap-2 rounded-xl border border-red-900/60 bg-red-950/30 px-4 py-2.5 text-xs text-red-300"
+            role="alert"
+          >
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
+            <span>{error}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div

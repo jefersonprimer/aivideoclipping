@@ -9,8 +9,8 @@ import {
   Plus,
   Search,
   Trash2,
+  Upload,
 } from 'lucide-react';
-import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
 import { formatTimecode, getThumbnailUrl } from '../../lib/api';
 import type { EnrichedProject } from '../../types/studio';
 
@@ -19,10 +19,8 @@ interface DashboardViewProps {
   loading: boolean;
   onOpenProject: (projectId: string) => void;
   onNewProject: () => void;
+  onGoToUpload: () => void;
   onDeleteProject: (projectId: string) => Promise<void>;
-  onQuickImportFile: (file: File, onProgress: (pct: number) => void) => Promise<void>;
-  onQuickImportUrl: (url: string) => Promise<void>;
-  onQuickCreateDemo: () => Promise<void>;
 }
 
 type StatusFilter = 'all' | 'completed' | 'processing';
@@ -55,20 +53,12 @@ export function DashboardView({
   loading,
   onOpenProject,
   onNewProject,
+  onGoToUpload,
   onDeleteProject,
-  onQuickImportFile,
-  onQuickImportUrl,
-  onQuickCreateDemo,
 }: DashboardViewProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
-
-  const [quickUploading, setQuickUploading] = useState(false);
-  const [quickProgress, setQuickProgress] = useState(0);
-  const [quickImportingUrl, setQuickImportingUrl] = useState(false);
-  const [quickCreatingDemo, setQuickCreatingDemo] = useState(false);
-  const [quickError, setQuickError] = useState<string | null>(null);
 
   const stats = useMemo(() => {
     const totalProjects = projects.length;
@@ -110,75 +100,27 @@ export function DashboardView({
     }
   };
 
-  const handleQuickFile = async (file: File) => {
-    setQuickUploading(true);
-    setQuickProgress(0);
-    setQuickError(null);
-    try {
-      await onQuickImportFile(file, setQuickProgress);
-    } catch (err) {
-      setQuickError(err instanceof Error ? err.message : 'Erro ao enviar vídeo.');
-    } finally {
-      setQuickUploading(false);
-    }
-  };
-
-  const handleQuickUrl = async (url: string) => {
-    setQuickImportingUrl(true);
-    setQuickError(null);
-    try {
-      await onQuickImportUrl(url);
-    } catch (err) {
-      setQuickError(
-        err instanceof Error ? err.message : 'Erro ao importar vídeo pelo link.'
-      );
-    } finally {
-      setQuickImportingUrl(false);
-    }
-  };
-
-  const handleQuickDemo = async () => {
-    setQuickCreatingDemo(true);
-    setQuickError(null);
-    try {
-      await onQuickCreateDemo();
-    } catch (err) {
-      setQuickError(
-        err instanceof Error
-          ? err.message
-          : 'Erro ao gerar vídeo de demonstração.'
-      );
-    } finally {
-      setQuickCreatingDemo(false);
-    }
-  };
-
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8 space-y-8">
-      {/* Header summary */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+    <div className="mx-auto max-w-6xl px-6 py-8 space-y-7">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">
-            Projetos de Cortes
+            Dashboard
           </h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Cole um link ou envie um vídeo longo para gerar cortes com legendas automaticamente.
+            Gerencie seus projetos, acompanhe processamentos e abra cortes gerados.
           </p>
         </div>
-      </div>
 
-      {/* Quick Start: Drop a video link or upload a file */}
-      <VideoSourceDropzone
-        compact
-        uploading={quickUploading}
-        uploadProgress={quickProgress}
-        importingUrl={quickImportingUrl}
-        creatingDemo={quickCreatingDemo}
-        error={quickError}
-        onSelectFile={(file) => void handleQuickFile(file)}
-        onImportUrl={(url) => void handleQuickUrl(url)}
-        onCreateDemo={() => void handleQuickDemo()}
-      />
+        <button
+          type="button"
+          onClick={onGoToUpload}
+          className="inline-flex items-center gap-2 self-start rounded-lg border border-zinc-800 bg-[#141416] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          Enviar vídeo
+        </button>
+      </div>
 
       {/* Metrics row */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
