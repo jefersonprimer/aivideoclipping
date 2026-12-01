@@ -10,6 +10,7 @@ import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import type {
   AiEmojiConfig,
   AspectRatio,
+  AutoColorConfig,
   AutoHookConfig,
   AutoSfxConfig,
   AutoTransitionConfig,
@@ -51,6 +52,7 @@ import { mapSourceTimeToEditedTime } from './talking/SmartCutEngine.ts';
 import type { KeptIntervalMap } from './talking/SmartCutEngine.ts';
 import { buildAutoZoomVideoFilters } from './autozoom/AutoZoomRenderer.ts';
 import { buildAutoTransitionsVideoFilters } from './autotransitions/AutoTransitionsRenderer.ts';
+import { buildAutoColorVideoFilters } from './autocolor/AutoColorRenderer.ts';
 import type { SpeechCleanupConfig, SpeechKeptInterval } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -556,6 +558,7 @@ export interface RenderClipParams {
   autoSfx?: AutoSfxConfig;
   autoZoom?: AutoZoomConfig;
   autoTransitions?: AutoTransitionConfig;
+  autoColor?: AutoColorConfig;
   dubAudioPath?: string;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
@@ -792,6 +795,7 @@ function buildPostVideoEffectsChain(
   autoZoomContext?: {
     autoZoom?: AutoZoomConfig;
     autoTransitions?: AutoTransitionConfig;
+    autoColor?: AutoColorConfig;
     keptIntervals?: SpeechKeptInterval[];
     framingMode?: FramingMode;
   }
@@ -814,10 +818,14 @@ function buildPostVideoEffectsChain(
   if (zoomPlan.applied && zoomPlan.filters.length > 0) {
     baseModifiers.push(zoomPlan.filters[0]);
   }
-  if (enhancements?.autoColorCorrection) {
-    baseModifiers.push(
-      'eq=contrast=1.06:brightness=0.02:saturation=1.10,colorlevels=rimin=0.03:gimin=0.03:bimin=0.03:rimax=0.97:gimax=0.97:bimax=0.97'
-    );
+  const colorPlan = buildAutoColorVideoFilters({
+    autoColor: autoZoomContext?.autoColor,
+    durationSec: duration,
+    keptIntervals: autoZoomContext?.keptIntervals,
+    legacyFallbackEnabled: Boolean(enhancements?.autoColorCorrection),
+  });
+  if (colorPlan.applied && colorPlan.filters.length > 0) {
+    baseModifiers.push(...colorPlan.filters);
   } else if (enhancements?.motionGraphics) {
     baseModifiers.push('eq=contrast=1.04:saturation=1.06');
   }
@@ -1005,6 +1013,7 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       {
         autoZoom: params.autoZoom,
         autoTransitions: params.autoTransitions,
+        autoColor: params.autoColor,
         keptIntervals,
         framingMode: 'split_screen',
       }
@@ -1193,7 +1202,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         hasSubtitles,
         enhancements,
         { ...hookCtx, aspectRatio: '9:16' },
-        { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, keptIntervals, framingMode: 'smart_layout' }
+        { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode: 'smart_layout' }
       )
     );
     const audioPlan = await buildAudioGraphAndArgs(
@@ -1276,7 +1285,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           hasSubtitles,
           enhancements,
           { ...hookCtx, aspectRatio: '9:16' },
-          { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, keptIntervals, framingMode: 'split_screen' }
+          { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode: 'split_screen' }
         ),
         ...emojiPlan.filterChain,
         ...audioPlan.extraFilterGraph,
@@ -1356,7 +1365,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       hasSubtitles,
       enhancements,
       hookCtx,
-      { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, keptIntervals, framingMode }
+      { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode }
     );
     const audioPlan = await buildAudioGraphAndArgs(
       hasAudio,

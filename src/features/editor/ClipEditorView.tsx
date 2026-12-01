@@ -63,6 +63,23 @@ import {
   evaluateClientAutoZoomAtTime,
   resolveClientEffectiveKeyframes,
 } from '../autozoom/autoZoomPresets';
+import { AutoTransitionsPanel } from '../autotransitions/AutoTransitionsPanel';
+import { TransitionsTimelineTrack } from '../autotransitions/TransitionsTimelineTrack';
+import {
+  createDefaultClientAutoTransitionConfig,
+  evaluateClientAutoTransitionAtTime,
+  getClientTransitionMeta,
+  resolveClientEffectiveTransitionEvents,
+} from '../autotransitions/autoTransitionsPresets';
+import { AutoColorPanel, type ColorCompareMode } from '../autocolor/AutoColorPanel';
+import { ColorTimelineTrack } from '../autocolor/ColorTimelineTrack';
+import {
+  buildClientCssColorFilter,
+  createDefaultClientAutoColorConfig,
+  resolveEffectiveClientColorState,
+  sanitizeClientAdjustments,
+  ZERO_CLIENT_COLOR_ADJUSTMENTS,
+} from '../autocolor/autoColorPresets';
 import {
   AUDIO_PRESET_LABELS,
   COLOR_PRESET_LABELS,
@@ -75,9 +92,15 @@ import {
   type AiEmojiConfig,
   type AspectRatio,
   type AudioEnhancementPreset,
+  type AutoColorAdjustments,
+  type AutoColorConfig,
+  type AutoColorMode,
   type AutoHookConfig,
   type AutoSfxConfig,
   type AutoSfxEvent,
+  type AutoTransitionConfig,
+  type AutoTransitionEvent,
+  type AutoTransitionType,
   type AutoZoomConfig,
   type AutoZoomKeyframe,
   type AutoZoomMovementType,
@@ -391,11 +414,33 @@ export function ClipEditorView({
     focusX: number;
     focusY: number;
   } | null>(null);
+  const [autoTransitions, setAutoTransitions] = useState<AutoTransitionConfig>(() =>
+    createDefaultClientAutoTransitionConfig()
+  );
+  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  const [generatingAutoTransitions, setGeneratingAutoTransitions] = useState(false);
+  const [applyingAllTransitions, setApplyingAllTransitions] = useState(false);
+  const [transitionsProgressPct, setTransitionsProgressPct] = useState(0);
+  const [transitionsProgressMsg, setTransitionsProgressMsg] = useState('');
+  const [applyAllTransitionsMsg, setApplyAllTransitionsMsg] = useState<string | null>(null);
+  const [autoColor, setAutoColor] = useState<AutoColorConfig>(() =>
+    createDefaultClientAutoColorConfig()
+  );
+  const [selectedColorSegmentId, setSelectedColorSegmentId] = useState<string | null>(null);
+  const [analyzingAutoColor, setAnalyzingAutoColor] = useState(false);
+  const [colorProgressPct, setColorProgressPct] = useState(0);
+  const [colorProgressMsg, setColorProgressMsg] = useState('');
+  const [applyingAllColors, setApplyingAllColors] = useState(false);
+  const [applyAllColorsMsg, setApplyAllColorsMsg] = useState<string | null>(null);
+  const [colorSplitActive, setColorSplitActive] = useState(false);
+  const [colorSplitPct, setColorSplitPct] = useState(50);
+  const [draggingColorSplit, setDraggingColorSplit] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxMixAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxSoloAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
+  const beforeCompareVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // UI state
   const [loading, setLoading] = useState(true);
@@ -408,6 +453,8 @@ export function ClipEditorView({
     | 'audio'
     | 'sfx'
     | 'zoom'
+    | 'transitions'
+    | 'autocolor'
     | 'talking'
     | 'subtitles'
     | 'transcript'
@@ -538,6 +585,24 @@ export function ClipEditorView({
           ? loadedZoom.draftKeyframes
           : loadedZoom.keyframes;
       setSelectedZoomId(initialZoomKeyframes[0]?.id ?? null);
+      const loadedTransitions = data.clip.autoTransitions
+        ? createDefaultClientAutoTransitionConfig(data.clip.autoTransitions)
+        : createDefaultClientAutoTransitionConfig({
+            enabled: Boolean(data.clip.enhancements?.autoTransitions),
+          });
+      setAutoTransitions(loadedTransitions);
+      const initialTransitionEvents =
+        loadedTransitions.hasPendingDraft && loadedTransitions.draftEvents?.length
+          ? loadedTransitions.draftEvents
+          : loadedTransitions.events;
+      setSelectedTransitionId(initialTransitionEvents[0]?.id ?? null);
+      const loadedAutoColor = data.clip.autoColor
+        ? createDefaultClientAutoColorConfig(data.clip.autoColor)
+        : createDefaultClientAutoColorConfig({
+            enabled: Boolean(data.clip.enhancements?.autoColorCorrection),
+          });
+      setAutoColor(loadedAutoColor);
+      setSelectedColorSegmentId(loadedAutoColor.segments[0]?.id ?? null);
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -751,18 +816,30 @@ export function ClipEditorView({
         if (bottomVideoRef.current) {
           bottomVideoRef.current.currentTime = startTime;
         }
+        if (beforeCompareVideoRef.current) {
+          beforeCompareVideoRef.current.currentTime = startTime;
+        }
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = 0;
         }
         if (sfxMixAudioRef.current) {
           sfxMixAudioRef.current.currentTime = 0;
         }
-      } else if (
-        bottomVideoRef.current &&
-        (framingMode === 'split_screen' || framingMode === 'smart_layout') &&
-        Math.abs(bottomVideoRef.current.currentTime - video.currentTime) > 0.1
-      ) {
-        bottomVideoRef.current.currentTime = video.currentTime;
+      } else {
+        if (
+          bottomVideoRef.current &&
+          (framingMode === 'split_screen' || framingMode === 'smart_layout') &&
+          Math.abs(bottomVideoRef.current.currentTime - video.currentTime) > 0.1
+        ) {
+          bottomVideoRef.current.currentTime = video.currentTime;
+        }
+        if (
+          beforeCompareVideoRef.current &&
+          colorSplitActive &&
+          Math.abs(beforeCompareVideoRef.current.currentTime - video.currentTime) > 0.1
+        ) {
+          beforeCompareVideoRef.current.currentTime = video.currentTime;
+        }
       }
 
       const ea = enhancedAudioRef.current;
@@ -798,6 +875,7 @@ export function ClipEditorView({
   const togglePlay = () => {
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
+    const cmp = beforeCompareVideoRef.current;
     const ea = enhancedAudioRef.current;
     const sm = sfxMixAudioRef.current;
     if (!video) return;
@@ -808,6 +886,10 @@ export function ClipEditorView({
       if (bot && previewMode === 'live' && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
         bot.currentTime = video.currentTime;
         void bot.play().catch(() => undefined);
+      }
+      if (cmp && previewMode === 'live' && colorSplitActive) {
+        cmp.currentTime = video.currentTime;
+        void cmp.play().catch(() => undefined);
       }
       if (ea && usingEnhancedAudioTrack) {
         ea.currentTime = Math.max(0, video.currentTime - startTime);
@@ -821,6 +903,7 @@ export function ClipEditorView({
     } else {
       video.pause();
       bot?.pause();
+      cmp?.pause();
       ea?.pause();
       sm?.pause();
     }
@@ -836,6 +919,9 @@ export function ClipEditorView({
     video.currentTime = target;
     if (bottomVideoRef.current && previewMode === 'live') {
       bottomVideoRef.current.currentTime = target;
+    }
+    if (beforeCompareVideoRef.current && previewMode === 'live') {
+      beforeCompareVideoRef.current.currentTime = target;
     }
     if (enhancedAudioRef.current && previewMode === 'live') {
       enhancedAudioRef.current.currentTime = Math.max(0, clamped - startTime);
@@ -1036,6 +1122,8 @@ export function ClipEditorView({
         enhanceAudio,
         autoSfx,
         autoZoom,
+        autoTransitions,
+        autoColor,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -1070,6 +1158,12 @@ export function ClipEditorView({
       }
       if (updated.autoZoom) {
         setAutoZoom(createDefaultClientAutoZoomConfig(updated.autoZoom));
+      }
+      if (updated.autoTransitions) {
+        setAutoTransitions(createDefaultClientAutoTransitionConfig(updated.autoTransitions));
+      }
+      if (updated.autoColor) {
+        setAutoColor(createDefaultClientAutoColorConfig(updated.autoColor));
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -1412,6 +1506,413 @@ export function ClipEditorView({
         err instanceof Error ? err.message : 'Erro ao atualizar trilha de Auto Zoom.'
       );
     }
+  };
+
+  const handleGenerateAutoTransitions = async (opts?: {
+    reuseAnalysis?: boolean;
+    applyImmediately?: boolean;
+    randomize?: boolean;
+  }) => {
+    if (!clip) return;
+    setGeneratingAutoTransitions(true);
+    setTransitionsProgressPct(8);
+    setTransitionsProgressMsg('Detectando cenas, cortes e mudanças de assunto...');
+    setApplyAllTransitionsMsg(null);
+    setError(null);
+    const unsubscribe = api.autoTransitions.subscribeProgress(clip.id, (ev) => {
+      setTransitionsProgressPct(ev.progressPct);
+      setTransitionsProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.autoTransitions.generate(clip.id, {
+        autoTransitions: {
+          ...autoTransitions,
+          enabled: true,
+        },
+        reuseAnalysis: Boolean(opts?.reuseAnalysis),
+        applyImmediately: Boolean(opts?.applyImmediately),
+        randomize: Boolean(opts?.randomize),
+      });
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoTransitionConfig(res.autoTransitions);
+      setAutoTransitions(nextCfg);
+      const list =
+        nextCfg.hasPendingDraft && Array.isArray(nextCfg.draftEvents)
+          ? nextCfg.draftEvents
+          : nextCfg.events;
+      setSelectedTransitionId(list[0]?.id ?? null);
+      if (!res.cancelled) {
+        setTransitionsProgressPct(100);
+        setPreviewMode('live');
+        setCompareView('after');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao gerar Auto Transitions.'
+      );
+    } finally {
+      unsubscribe();
+      setGeneratingAutoTransitions(false);
+    }
+  };
+
+  const handleCancelAutoTransitions = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.autoTransitions.cancel(clip.id);
+      setClip(res.clip);
+      setAutoTransitions(createDefaultClientAutoTransitionConfig(res.autoTransitions));
+      setGeneratingAutoTransitions(false);
+      setTransitionsProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar análise de Auto Transitions.'
+      );
+    }
+  };
+
+  const handleAutoTransitionsAction = async (payload: {
+    action:
+      | 'apply_draft'
+      | 'discard_draft'
+      | 'update_event'
+      | 'delete_event'
+      | 'add_manual_event'
+      | 'remove_all'
+      | 'undo'
+      | 'redo';
+    eventId?: string;
+    patch?: Partial<AutoTransitionEvent>;
+    event?: Partial<AutoTransitionEvent> & { startSec: number; type: AutoTransitionType };
+  }) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.autoTransitions.performAction(clip.id, payload);
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoTransitionConfig(res.autoTransitions);
+      setAutoTransitions(nextCfg);
+      const list =
+        nextCfg.hasPendingDraft && Array.isArray(nextCfg.draftEvents)
+          ? nextCfg.draftEvents
+          : nextCfg.events;
+      if (
+        payload.action === 'delete_event' ||
+        payload.action === 'remove_all' ||
+        payload.action === 'discard_draft'
+      ) {
+        setSelectedTransitionId(list[0]?.id ?? null);
+      } else if (payload.action === 'add_manual_event' && list.length > 0) {
+        const targetT = payload.event?.startSec ?? 0;
+        const added = [...list].sort(
+          (a, b) => Math.abs(a.startSec - targetT) - Math.abs(b.startSec - targetT)
+        )[0];
+        if (added) setSelectedTransitionId(added.id);
+      }
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar trilha de Auto Transitions.'
+      );
+    }
+  };
+
+  const handleApplyAutoTransitionsToAll = async () => {
+    if (!clip) return;
+    setApplyingAllTransitions(true);
+    setApplyAllTransitionsMsg(null);
+    setError(null);
+    try {
+      const res = await api.autoTransitions.applyToAllClips(clip.projectId, {
+        sourceClipId: clip.id,
+        autoTransitions: {
+          ...autoTransitions,
+          enabled: true,
+        },
+        regenerate: true,
+      });
+      setApplyAllTransitionsMsg(
+        `Aplicado em ${res.updatedCount} corte${res.updatedCount === 1 ? '' : 's'} compatíve${res.updatedCount === 1 ? 'l' : 'is'}.`
+      );
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao aplicar Auto Transitions em lote.'
+      );
+    } finally {
+      setApplyingAllTransitions(false);
+    }
+  };
+
+  const handlePreviewTransitionEvent = (ev: AutoTransitionEvent) => {
+    setPreviewMode('live');
+    setCompareView('after');
+    const dur = Math.max(0.5, endTime - startTime);
+    const seekRel =
+      ev.type === 'fade_in'
+        ? 0
+        : ev.type === 'fade_out'
+          ? Math.max(0, dur - ev.durationSec - 0.35)
+          : Math.max(0, ev.startSec - ev.durationSec * 0.75 - 0.35);
+    const absTarget = startTime + seekRel;
+    if (videoRef.current) {
+      videoRef.current.currentTime = absTarget;
+      setCurrentTime(absTarget);
+      void videoRef.current.play().catch(() => undefined);
+    } else {
+      setCurrentTime(absTarget);
+    }
+  };
+
+  const handlePreviewAutoTransitions = () => {
+    const events = resolveClientEffectiveTransitionEvents(autoTransitions, true);
+    if (!events.length) {
+      void handleGenerateAutoTransitions({ reuseAnalysis: Boolean(autoTransitions.analysisCache), applyImmediately: false });
+      return;
+    }
+    const first = events.find((e) => e.type !== 'fade_in') ?? events[0];
+    setSelectedTransitionId(first.id);
+    handlePreviewTransitionEvent(first);
+  };
+
+  const handleAnalyzeAutoColor = async (opts?: {
+    mode?: AutoColorMode;
+    smartScene?: boolean;
+    reuseAnalysis?: boolean;
+  }) => {
+    if (!clip) return;
+    setAnalyzingAutoColor(true);
+    setColorProgressPct(8);
+    setColorProgressMsg('Iniciando análise inteligente de frames...');
+    setApplyAllColorsMsg(null);
+    setError(null);
+    const unsubscribe = api.autoColor.subscribeProgress(clip.id, (ev) => {
+      setColorProgressPct(ev.progressPct);
+      setColorProgressMsg(ev.message);
+    });
+    try {
+      const nextMode = opts?.mode ?? (autoColor.mode === 'reset' ? 'auto' : autoColor.mode);
+      const nextSmartScene = opts?.smartScene ?? autoColor.smartScene;
+      const res = await api.autoColor.generate(clip.id, {
+        autoColor: {
+          ...autoColor,
+          enabled: true,
+          mode: nextMode,
+          smartScene: nextSmartScene,
+        },
+        reuseAnalysis: Boolean(opts?.reuseAnalysis),
+        applyImmediately: true,
+      });
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoColorConfig(res.autoColor);
+      setAutoColor(nextCfg);
+      setSelectedColorSegmentId(nextCfg.segments[0]?.id ?? null);
+      if (!res.cancelled) {
+        setColorProgressPct(100);
+        setPreviewMode('live');
+        setCompareView('after');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao analisar cores com IA.'
+      );
+    } finally {
+      unsubscribe();
+      setAnalyzingAutoColor(false);
+    }
+  };
+
+  const handleCancelAutoColor = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.autoColor.cancel(clip.id);
+      setClip(res.clip);
+      setAutoColor(createDefaultClientAutoColorConfig(res.autoColor));
+      setAnalyzingAutoColor(false);
+      setColorProgressPct(0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao cancelar análise de cor.');
+    }
+  };
+
+  const handleAutoColorAction = async (
+    payload: Parameters<typeof api.autoColor.performAction>[1]
+  ) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.autoColor.performAction(clip.id, payload);
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoColorConfig(res.autoColor);
+      setAutoColor(nextCfg);
+      if (!selectedColorSegmentId && nextCfg.segments[0]) {
+        setSelectedColorSegmentId(nextCfg.segments[0].id);
+      }
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar correção de cor.');
+    }
+  };
+
+  const handleUpdateColorAdjustments = (
+    patch: Partial<AutoColorAdjustments>,
+    targetSegmentId?: string | null
+  ) => {
+    setPreviewMode('live');
+    setCompareView('after');
+    setAutoColor((prev) => {
+      if (prev.smartScene && targetSegmentId) {
+        const nextSegs = prev.segments.map((seg) =>
+          seg.id === targetSegmentId
+            ? {
+                ...seg,
+                adjustments: sanitizeClientAdjustments({
+                  ...seg.adjustments,
+                  ...patch,
+                }),
+                isManual: true,
+              }
+            : seg
+        );
+        return {
+          ...prev,
+          enabled: true,
+          mode: prev.mode === 'reset' ? 'auto' : prev.mode,
+          segments: nextSegs,
+        };
+      }
+      const nextAdj = sanitizeClientAdjustments({
+        ...prev.adjustments,
+        ...patch,
+      });
+      return {
+        ...prev,
+        enabled: true,
+        mode: prev.mode === 'reset' ? 'auto' : prev.mode,
+        adjustments: nextAdj,
+      };
+    });
+  };
+
+  const handleSelectColorMode = (mode: AutoColorMode) => {
+    setPreviewMode('live');
+    setCompareView('after');
+    if (mode === 'reset') {
+      void handleAutoColorAction({ action: 'reset' });
+      return;
+    }
+    if (autoColor.analysisCache) {
+      void handleAutoColorAction({ action: 'set_mode', mode });
+    } else {
+      void handleAnalyzeAutoColor({ mode, smartScene: autoColor.smartScene });
+    }
+  };
+
+  const handleApplyColor = async () => {
+    if (!clip) return;
+    if (autoColor.hasPendingDraft) {
+      await handleAutoColorAction({ action: 'apply_draft' });
+      return;
+    }
+    try {
+      const { clip: updated } = await api.clips.update(clip.id, {
+        autoColor: {
+          ...autoColor,
+          enabled: autoColor.mode !== 'reset' && autoColor.enabled,
+        },
+      });
+      setClip(updated);
+      if (updated.autoColor) {
+        setAutoColor(createDefaultClientAutoColorConfig(updated.autoColor));
+      }
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1800);
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao aplicar correção de cor.');
+    }
+  };
+
+  const handleApplyColorToAllClips = async () => {
+    if (!clip) return;
+    setApplyingAllColors(true);
+    setApplyAllColorsMsg(null);
+    setError(null);
+    try {
+      const res = await api.autoColor.applyToAllClips(clip.projectId, {
+        sourceClipId: clip.id,
+        autoColor: {
+          ...autoColor,
+          enabled: true,
+        },
+        regenerate: true,
+      });
+      setApplyAllColorsMsg(
+        `Aplicado em ${res.updatedCount} corte${res.updatedCount === 1 ? '' : 's'} do projeto.`
+      );
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao aplicar cores em lote.');
+    } finally {
+      setApplyingAllColors(false);
+    }
+  };
+
+  const colorCompareMode: ColorCompareMode = colorSplitActive
+    ? 'split'
+    : compareView === 'before'
+      ? 'before'
+      : 'after';
+
+  const handleChangeColorCompareMode = (mode: ColorCompareMode) => {
+    setPreviewMode('live');
+    if (mode === 'split') {
+      setCompareView('after');
+      setColorSplitActive(true);
+    } else {
+      setColorSplitActive(false);
+      setCompareView(mode);
+    }
+  };
+
+  const handleSuggestSfxForTransition = async (
+    startSec: number,
+    type: AutoTransitionType
+  ) => {
+    if (!clip) return;
+    const existing =
+      autoSfx.hasPendingDraft && Array.isArray(autoSfx.draftEvents)
+        ? autoSfx.draftEvents
+        : autoSfx.events;
+    if (existing.some((ev) => Math.abs(ev.startSec - startSec) <= 0.48)) {
+      return;
+    }
+    const preferWhoosh =
+      type === 'zoom_blur' || type === 'smooth_zoom_in' || type === 'smooth_zoom_out';
+    const match =
+      (preferWhoosh
+        ? sfxLibrary.find(
+            (s) =>
+              s.category === 'transitions' &&
+              (s.subType.includes('whoosh') || s.tags.some((t) => t.includes('whoosh')))
+          )
+        : sfxLibrary.find((s) => s.category === 'transitions')) ??
+      sfxLibrary.find((s) => s.category === 'transitions' || s.category === 'impact') ??
+      sfxLibrary[0];
+    if (!match) return;
+    await handleAutoSfxAction({
+      action: 'add_manual_event',
+      manualEvent: {
+        sfxId: match.id,
+        startSec: Number(Math.max(0, startSec - 0.1).toFixed(2)),
+      },
+    });
   };
 
   const handlePlaySoloSfx = (item: SfxLibraryClientItem) => {
@@ -1945,8 +2446,19 @@ export function ClipEditorView({
 
   const relPlayheadSec = Math.max(0, currentTime - startTime);
 
+  const effectiveAutoColorState = useMemo(
+    () => resolveEffectiveClientColorState(autoColor, relPlayheadSec),
+    [autoColor, relPlayheadSec]
+  );
+
   const liveVideoCssFilter = useMemo(() => {
-    if (compareView === 'before' || !talkingEdit?.videoEnhancement.enabled) {
+    if (compareView === 'before') {
+      return undefined;
+    }
+    if (autoColor.enabled && autoColor.mode !== 'reset') {
+      return buildClientCssColorFilter(effectiveAutoColorState.adjustments);
+    }
+    if (!talkingEdit?.videoEnhancement.enabled) {
       return undefined;
     }
     const v = talkingEdit.videoEnhancement;
@@ -1958,7 +2470,7 @@ export function ClipEditorView({
     return `brightness(${brightness.toFixed(2)}) contrast(${contrast.toFixed(2)}) saturate(${saturate.toFixed(2)})${
       sepia > 0 ? ` sepia(${sepia.toFixed(2)})` : ''
     }${hueRotate !== 0 ? ` hue-rotate(${hueRotate}deg)` : ''}`;
-  }, [compareView, talkingEdit?.videoEnhancement]);
+  }, [compareView, autoColor.enabled, autoColor.mode, effectiveAutoColorState, talkingEdit?.videoEnhancement]);
 
   const effectiveAutoZoomKeyframes = useMemo(() => {
     const base = resolveClientEffectiveKeyframes(autoZoom, true);
@@ -2023,6 +2535,40 @@ export function ClipEditorView({
       transition: 'transform 180ms ease-out',
     };
   }, [compareView, effectiveAutoZoomKeyframes, talkingEdit?.zoom, relPlayheadSec]);
+
+  const effectiveAutoTransitionEvents = useMemo(
+    () => resolveClientEffectiveTransitionEvents(autoTransitions, true),
+    [autoTransitions]
+  );
+
+  const liveTransitionEval = useMemo(() => {
+    if (compareView === 'before' || !effectiveAutoTransitionEvents.length) {
+      return evaluateClientAutoTransitionAtTime([], relPlayheadSec, Math.max(0.5, endTime - startTime));
+    }
+    return evaluateClientAutoTransitionAtTime(
+      effectiveAutoTransitionEvents,
+      relPlayheadSec,
+      Math.max(0.5, endTime - startTime)
+    );
+  }, [compareView, effectiveAutoTransitionEvents, relPlayheadSec, endTime, startTime]);
+
+  const composedLiveFilter = useMemo(() => {
+    const parts = [liveVideoCssFilter, liveTransitionEval.videoStyle.filter].filter(Boolean);
+    return parts.length ? parts.join(' ') : undefined;
+  }, [liveVideoCssFilter, liveTransitionEval.videoStyle.filter]);
+
+  const composedLiveTransformStyle = useMemo((): React.CSSProperties => {
+    const transforms = [
+      liveZoomTransform.transform,
+      liveTransitionEval.videoStyle.transform,
+    ].filter(Boolean);
+    return {
+      ...liveZoomTransform,
+      ...liveTransitionEval.videoStyle,
+      transform: transforms.length ? transforms.join(' ') : undefined,
+      filter: composedLiveFilter,
+    };
+  }, [liveZoomTransform, liveTransitionEval.videoStyle, composedLiveFilter]);
 
   const activeBrollSlot = useMemo(() => {
     if (compareView === 'before' || !talkingEdit || talkingEdit.broll.mode === 'none') {
@@ -2167,14 +2713,14 @@ export function ClipEditorView({
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {(talkingEdit || speechCleanup.changes.some((c) => c.status === 'approved')) &&
+          {(talkingEdit || autoColor.enabled || speechCleanup.changes.some((c) => c.status === 'approved')) &&
             previewMode === 'live' && (
             <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
               <button
                 type="button"
-                onClick={() => setCompareView('before')}
+                onClick={() => handleChangeColorCompareMode('before')}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  compareView === 'before'
+                  colorCompareMode === 'before'
                     ? 'bg-zinc-800 text-zinc-100'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
@@ -2184,9 +2730,20 @@ export function ClipEditorView({
               </button>
               <button
                 type="button"
-                onClick={() => setCompareView('after')}
+                onClick={() => handleChangeColorCompareMode('split')}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  compareView === 'after'
+                  colorCompareMode === 'split'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Antes / Depois
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeColorCompareMode('after')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  colorCompareMode === 'after'
                     ? 'bg-indigo-600 text-white'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
@@ -2359,7 +2916,15 @@ export function ClipEditorView({
                     height: 1,
                   };
                   return (
-                    <div className="flex h-full w-full flex-col cursor-pointer" onClick={togglePlay}>
+                    <div
+                      className="flex h-full w-full flex-col cursor-pointer"
+                      style={{
+                        transform: liveTransitionEval.videoStyle.transform,
+                        opacity: liveTransitionEval.videoStyle.opacity,
+                        filter: composedLiveFilter,
+                      }}
+                      onClick={togglePlay}
+                    >
                       {fullGameplay ? (
                         <div className="relative h-full w-full overflow-hidden bg-black">
                           <video
@@ -2413,7 +2978,7 @@ export function ClipEditorView({
                 <>
                   <div
                     className="flex h-full w-full flex-col cursor-pointer"
-                    style={liveZoomTransform}
+                    style={composedLiveTransformStyle}
                     onClick={togglePlay}
                   >
                     <div className="relative h-1/2 w-full overflow-hidden border-b border-zinc-800/70 bg-black">
@@ -2562,8 +3127,7 @@ export function ClipEditorView({
                     className="h-full w-full object-cover cursor-pointer"
                     style={{
                       objectPosition: `${cropOffsetX * 100}% 50%`,
-                      filter: liveVideoCssFilter,
-                      ...liveZoomTransform,
+                      ...composedLiveTransformStyle,
                     }}
                   />
 
@@ -2636,6 +3200,130 @@ export function ClipEditorView({
                   )}
                 </>
               )}
+
+              {/* Interactive Before / After Color Split Comparison Slider */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                colorSplitActive && (
+                  <div
+                    className="absolute inset-0 z-15 select-none"
+                    onPointerMove={(e) => {
+                      if (!draggingColorSplit) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+                      setColorSplitPct(Math.max(4, Math.min(96, Math.round(pct))));
+                    }}
+                    onPointerUp={() => setDraggingColorSplit(false)}
+                    onPointerCancel={() => setDraggingColorSplit(false)}
+                  >
+                    {/* Original (Before) Left Clipped Layer */}
+                    <div
+                      className="pointer-events-none absolute inset-0 overflow-hidden bg-black"
+                      style={{ clipPath: `inset(0 ${100 - colorSplitPct}% 0 0)` }}
+                    >
+                      <video
+                        ref={beforeCompareVideoRef}
+                        muted
+                        src={`/api/v1/media/${media.id}/stream`}
+                        onLoadedMetadata={(e) => {
+                          e.currentTarget.currentTime = currentTime;
+                          if (isPlaying) {
+                            void e.currentTarget.play().catch(() => undefined);
+                          }
+                        }}
+                        className="h-full w-full object-cover"
+                        style={{
+                          objectPosition: `${cropOffsetX * 100}% 50%`,
+                        }}
+                      />
+                    </div>
+
+                    {/* Split Labels */}
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 rounded bg-black/75 px-2 py-0.5 font-mono text-[10px] font-medium text-zinc-200">
+                      Original (Antes)
+                    </span>
+                    <span className="pointer-events-none absolute top-2.5 right-2.5 rounded bg-indigo-600/85 px-2 py-0.5 font-mono text-[10px] font-medium text-white">
+                      Corrigido (Depois)
+                    </span>
+
+                    {/* Draggable Divider Line & Handle */}
+                    <div
+                      role="slider"
+                      aria-label="Comparador Antes e Depois de Cor"
+                      aria-valuemin={4}
+                      aria-valuemax={96}
+                      aria-valuenow={colorSplitPct}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowLeft') setColorSplitPct((p) => Math.max(4, p - 4));
+                        if (e.key === 'ArrowRight') setColorSplitPct((p) => Math.min(96, p + 4));
+                      }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                        setDraggingColorSplit(true);
+                      }}
+                      style={{ left: `${colorSplitPct}%` }}
+                      className="absolute top-0 bottom-0 -ml-0.5 w-1 cursor-ew-resize bg-white shadow-[0_0_8px_rgba(0,0,0,0.85)]"
+                    >
+                      <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-zinc-900 bg-white text-[10px] font-bold text-zinc-950 shadow">
+                        ↔
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+              {/* Live Auto Transitions Visual Overlay */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                liveTransitionEval.activeEvent && (
+                  <>
+                    {liveTransitionEval.overlayKind === 'black' && (
+                      <div
+                        className="pointer-events-none absolute inset-0 z-10 bg-black"
+                        style={{ opacity: liveTransitionEval.overlayOpacity }}
+                      />
+                    )}
+                    {liveTransitionEval.overlayKind === 'white' && (
+                      <div
+                        className="pointer-events-none absolute inset-0 z-10 bg-white"
+                        style={{ opacity: liveTransitionEval.overlayOpacity }}
+                      />
+                    )}
+                    {liveTransitionEval.overlayKind === 'light_leak' && (
+                      <div
+                        className="pointer-events-none absolute inset-0 z-10"
+                        style={{
+                          opacity: liveTransitionEval.overlayOpacity,
+                          background:
+                            'radial-gradient(circle at 75% 30%, rgba(251,191,36,0.9), rgba(249,115,22,0.5) 45%, transparent 78%)',
+                        }}
+                      />
+                    )}
+                    {liveTransitionEval.overlayKind === 'dissolve' && (
+                      <div
+                        className="pointer-events-none absolute inset-0 z-10 bg-zinc-900"
+                        style={{ opacity: liveTransitionEval.overlayOpacity }}
+                      />
+                    )}
+                    {liveTransitionEval.overlayKind === 'wipe' &&
+                      liveTransitionEval.overlayStyle && (
+                        <div
+                          className="pointer-events-none absolute z-10 bg-white/80 shadow-[0_0_16px_rgba(255,255,255,0.85)]"
+                          style={{
+                            ...liveTransitionEval.overlayStyle,
+                            opacity: liveTransitionEval.overlayOpacity,
+                          }}
+                        />
+                      )}
+                    {inspectorTab === 'transitions' && (
+                      <div className="pointer-events-none absolute top-2.5 right-2.5 z-30 rounded border border-sky-400/50 bg-zinc-950/85 px-2 py-0.5 font-mono text-[10px] text-sky-200 shadow">
+                        {getClientTransitionMeta(liveTransitionEval.activeEvent.type).label}
+                      </div>
+                    )}
+                  </>
+                )}
 
               {/* Shared Live Synchronized Subtitle + AI Emoji Preview Overlay (all framing modes) */}
               {!selectingCamera &&
@@ -3343,6 +4031,62 @@ export function ClipEditorView({
               onRedo={() => void handleAutoZoomAction({ action: 'redo' })}
               onOpenZoomTab={() => setInspectorTab('zoom')}
             />
+
+            <TransitionsTimelineTrack
+              config={autoTransitions}
+              autoSfx={autoSfx}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedEventId={selectedTransitionId}
+              onSelectEvent={(id) => {
+                setSelectedTransitionId(id);
+                if (id) setInspectorTab('transitions');
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onPreviewEvent={handlePreviewTransitionEvent}
+              onUpdateEvent={(eventId, patch) =>
+                void handleAutoTransitionsAction({
+                  action: 'update_event',
+                  eventId,
+                  patch,
+                })
+              }
+              onDeleteEvent={(eventId) =>
+                void handleAutoTransitionsAction({ action: 'delete_event', eventId })
+              }
+              onAddManualEvent={(sec) =>
+                void handleAutoTransitionsAction({
+                  action: 'add_manual_event',
+                  event: { startSec: sec, type: 'cross_dissolve' },
+                })
+              }
+              onUndo={() => void handleAutoTransitionsAction({ action: 'undo' })}
+              onRedo={() => void handleAutoTransitionsAction({ action: 'redo' })}
+              onOpenTransitionsTab={() => setInspectorTab('transitions')}
+              onSuggestSfxForTransition={(sec, type) =>
+                void handleSuggestSfxForTransition(sec, type)
+              }
+            />
+
+            <ColorTimelineTrack
+              config={autoColor}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedSegmentId={selectedColorSegmentId}
+              onSelectSegment={(id) => setSelectedColorSegmentId(id)}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onSplitAtPlayhead={() =>
+                void handleAutoColorAction({
+                  action: 'split_segment',
+                  atSec: relPlayheadSec,
+                  clipDurationSec: clipDuration,
+                })
+              }
+              onReset={() => void handleAutoColorAction({ action: 'reset' })}
+              onUndo={() => void handleAutoColorAction({ action: 'undo' })}
+              onRedo={() => void handleAutoColorAction({ action: 'redo' })}
+              onOpenColorTab={() => setInspectorTab('autocolor')}
+            />
           </div>
         </div>
 
@@ -3387,6 +4131,8 @@ export function ClipEditorView({
                   { id: 'audio', label: 'Áudio IA' },
                   { id: 'sfx', label: 'Auto SFX' },
                   { id: 'zoom', label: 'Auto Zoom' },
+                  { id: 'transitions', label: 'Auto Transitions' },
+                  { id: 'autocolor', label: 'Auto Color Correction' },
                   ...(talkingEdit
                     ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
                     : []),
@@ -4219,6 +4965,109 @@ export function ClipEditorView({
                     manualKeyframe: { startSec: sec },
                   })
                 }
+              />
+            )}
+
+            {inspectorTab === 'transitions' && (
+              <AutoTransitionsPanel
+                value={autoTransitions}
+                autoSfx={autoSfx}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                selectedEventId={selectedTransitionId}
+                generating={generatingAutoTransitions}
+                applyingAll={applyingAllTransitions}
+                progressPct={transitionsProgressPct}
+                progressMessage={transitionsProgressMsg}
+                applyAllMessage={applyAllTransitionsMsg}
+                onChange={(next) => {
+                  setAutoTransitions(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onGenerate={(opts) => void handleGenerateAutoTransitions(opts)}
+                onCancel={() => void handleCancelAutoTransitions()}
+                onPreview={handlePreviewAutoTransitions}
+                onApplyDraft={() =>
+                  void handleAutoTransitionsAction({ action: 'apply_draft' })
+                }
+                onDiscardDraft={() =>
+                  void handleAutoTransitionsAction({ action: 'discard_draft' })
+                }
+                onApplyToAllClips={() => void handleApplyAutoTransitionsToAll()}
+                onRemoveAll={() =>
+                  void handleAutoTransitionsAction({ action: 'remove_all' })
+                }
+                onSelectEvent={(id) => setSelectedTransitionId(id)}
+                onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+                onToggleEventEnabled={(eventId, enabled) =>
+                  void handleAutoTransitionsAction({
+                    action: 'update_event',
+                    eventId,
+                    patch: { enabled },
+                  })
+                }
+                onDeleteEvent={(eventId) =>
+                  void handleAutoTransitionsAction({
+                    action: 'delete_event',
+                    eventId,
+                  })
+                }
+                onAddManualEvent={(type, sec) =>
+                  void handleAutoTransitionsAction({
+                    action: 'add_manual_event',
+                    event: { startSec: sec, type },
+                  })
+                }
+                onSuggestSfxForTransition={(sec, type) =>
+                  void handleSuggestSfxForTransition(sec, type)
+                }
+              />
+            )}
+
+            {inspectorTab === 'autocolor' && (
+              <AutoColorPanel
+                value={autoColor}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                selectedSegmentId={selectedColorSegmentId}
+                compareMode={colorCompareMode}
+                analyzing={analyzingAutoColor}
+                applyingAll={applyingAllColors}
+                progressPct={colorProgressPct}
+                progressMessage={colorProgressMsg}
+                applyAllMessage={applyAllColorsMsg}
+                onChange={(next) => {
+                  setAutoColor(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onChangeCompareMode={handleChangeColorCompareMode}
+                onAnalyze={(opts) => void handleAnalyzeAutoColor(opts)}
+                onCancelAnalyze={() => void handleCancelAutoColor()}
+                onApply={() => void handleApplyColor()}
+                onReset={() => void handleAutoColorAction({ action: 'reset' })}
+                onSelectMode={handleSelectColorMode}
+                onUpdateAdjustments={handleUpdateColorAdjustments}
+                onToggleSegmentEnabled={(segmentId, enabled) =>
+                  void handleAutoColorAction({
+                    action: 'update_segment',
+                    segmentId,
+                    patch: { enabled },
+                  })
+                }
+                onSplitSegmentAtPlayhead={() =>
+                  void handleAutoColorAction({
+                    action: 'split_segment',
+                    atSec: relPlayheadSec,
+                    clipDurationSec: clipDuration,
+                  })
+                }
+                onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+                onSelectSegment={(id) => setSelectedColorSegmentId(id)}
+                onUndo={() => void handleAutoColorAction({ action: 'undo' })}
+                onRedo={() => void handleAutoColorAction({ action: 'redo' })}
+                onApplyToAllClips={() => void handleApplyColorToAllClips()}
               />
             )}
 

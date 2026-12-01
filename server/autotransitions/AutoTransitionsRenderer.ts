@@ -319,7 +319,7 @@ export function buildAutoTransitionsVideoFilters(params: {
               ? `,avgblur=sizeX=${Math.round(strength.motionSize * 0.9)}:sizeY=1`
               : '';
           return [
-            `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.cutSec.toFixed(3)},setpts=(PTS-STARTPTS)*${aRatio}${blurSuffix}${taLabel}`,
+            `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.cutSec.toFixed(3)},setpts=(PTS-STARTPTS)*${aRatio}${blurSuffix},tpad=stop_mode=clone:stop_duration=0.25,format=yuv420p${taLabel}`,
           ];
         },
       });
@@ -333,13 +333,13 @@ export function buildAutoTransitionsVideoFilters(params: {
               ? `,avgblur=sizeX=${Math.round(strength.motionSize * 0.9)}:sizeY=1`
               : '';
           return [
-            `${splitIn}trim=start=${win.cutSec.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=(PTS-STARTPTS)*${bRatio}${filmGrade}${blurSuffix}${tbLabel}`,
+            `${splitIn}trim=start=${win.cutSec.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=(PTS-STARTPTS)*${bRatio}${filmGrade}${blurSuffix},tpad=stop_mode=clone:stop_duration=0.25,format=yuv420p${tbLabel}`,
           ];
         },
       });
 
       filters.push(
-        `${taLabel}${tbLabel}xfade=transition=${xfadeName}:duration=${win.dur.toFixed(3)}:offset=0,trim=duration=${win.dur.toFixed(3)},setpts=PTS-STARTPTS,setsar=1${trOut}`
+        `${taLabel}${tbLabel}xfade=transition=${xfadeName}:duration=${win.dur.toFixed(3)}:offset=0,trim=duration=${win.dur.toFixed(3)},setpts=PTS-STARTPTS,format=yuv420p,setsar=1${trOut}`
       );
       concatInputs.push(trOut);
     } else if (win.ev.type === 'light_leak') {
@@ -363,7 +363,7 @@ export function buildAutoTransitionsVideoFilters(params: {
       splitDefs.push({
         tag: `[tr_mb_${idx}]`,
         build: (splitIn) => [
-          `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=PTS-STARTPTS,avgblur=sizeX=${sx}:sizeY=${sy}:enable='between(t,${b0},${b1})',setsar=1${trOut}`,
+          `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=PTS-STARTPTS,avgblur=sizeX=${sx}:sizeY=${sy}:enable='between(t,${b0},${b1})',format=yuv420p,setsar=1${trOut}`,
         ],
       });
       concatInputs.push(trOut);
@@ -382,7 +382,7 @@ export function buildAutoTransitionsVideoFilters(params: {
       splitDefs.push({
         tag: `[tr_zm_${idx}]`,
         build: (splitIn) => [
-          `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=PTS-STARTPTS,scale=w='trunc(iw*(${zoomExpr})/2)*2':h='trunc(ih*(${zoomExpr})/2)*2':eval=frame:flags=bilinear,crop=${outW}:${outH}:x='(iw-${outW})/2':y='(ih-${outH})/2'${blurPart},setsar=1${trOut}`,
+          `${splitIn}trim=start=${win.winStart.toFixed(3)}:end=${win.winEnd.toFixed(3)},setpts=PTS-STARTPTS,scale=w='trunc(iw*(${zoomExpr})/2)*2':h='trunc(ih*(${zoomExpr})/2)*2':eval=frame:flags=bilinear,crop=${outW}:${outH}:x='(iw-${outW})/2':y='(ih-${outH})/2'${blurPart},format=yuv420p,setsar=1${trOut}`,
         ],
       });
       concatInputs.push(trOut);

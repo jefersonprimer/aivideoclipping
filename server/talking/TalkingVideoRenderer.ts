@@ -7,6 +7,7 @@ import { computePersonCropPlan, createDefaultSplitScreenConfig } from '../splitS
 import { storage } from '../storage.ts';
 import type {
   AspectRatio,
+  AutoColorConfig,
   AutoHookConfig,
   AutoSfxConfig,
   AutoTransitionConfig,
@@ -50,6 +51,7 @@ import {
   resolveEffectiveAutoZoomKeyframes,
 } from '../autozoom/AutoZoomRenderer.ts';
 import { buildAutoTransitionsVideoFilters } from '../autotransitions/AutoTransitionsRenderer.ts';
+import { buildAutoColorVideoFilters } from '../autocolor/AutoColorRenderer.ts';
 import { buildVideoEnhancementFilters } from './VideoEnhancementService.ts';
 
 const execFileAsync = promisify(execFile);
@@ -107,6 +109,7 @@ export interface RenderTalkingClipParams {
   autoSfx?: AutoSfxConfig;
   autoZoom?: AutoZoomConfig;
   autoTransitions?: AutoTransitionConfig;
+  autoColor?: AutoColorConfig;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
 }
@@ -460,10 +463,15 @@ export async function renderTalkingEditVideo(
     currentVLabel = '[vtr_talk]';
   }
 
-  // 5. Video Color/Light Enhancement + Auto Hook Smart Background + Subtitles/Graphics ASS
-  const postVideoFilters = [
-    ...buildVideoEnhancementFilters(talkingEdit.videoEnhancement),
-  ];
+  // 5. Video Color/Light Enhancement (AutoColor takes precedence when enabled) + Auto Hook Smart Background + Subtitles/Graphics ASS
+  const talkingColorPlan = buildAutoColorVideoFilters({
+    autoColor: params.autoColor,
+    durationSec: editedDuration,
+    keptIntervals,
+  });
+  const postVideoFilters = talkingColorPlan.applied
+    ? [...talkingColorPlan.filters]
+    : [...buildVideoEnhancementFilters(talkingEdit.videoEnhancement)];
   const needsHookVideoBg = Boolean(
     params.autoHook?.enabled && params.autoHook.mode !== 'visual_intro'
   );

@@ -76,8 +76,20 @@ import {
   AUTO_ZOOM_STYLE_OPTIONS,
   createDefaultClientAutoZoomConfig,
 } from '../autozoom/autoZoomPresets';
+import {
+  AUTO_TRANSITION_INTENSITY_OPTIONS,
+  AUTO_TRANSITION_STYLE_OPTIONS,
+  createDefaultClientAutoTransitionConfig,
+} from '../autotransitions/autoTransitionsPresets';
+import {
+  AUTO_COLOR_MODE_OPTIONS,
+  createDefaultClientAutoColorConfig,
+} from '../autocolor/autoColorPresets';
 import type {
+  AutoColorMode,
   AutoSfxStyle,
+  AutoTransitionIntensity,
+  AutoTransitionStyle,
   AutoZoomIntensity,
   AutoZoomStyle,
   EnhanceAudioNoiseIntensity,
@@ -444,7 +456,18 @@ export function ProjectWorkspace({
   const [autoZoomSpeakerFocus, setAutoZoomSpeakerFocus] = useState(true);
   const [autoZoomMinGapSec, setAutoZoomMinGapSec] = useState(3.2);
   const [autoTransitions, setAutoTransitions] = useState(false);
+  const [autoTransitionStyle, setAutoTransitionStyle] =
+    useState<AutoTransitionStyle>('modern');
+  const [autoTransitionIntensity, setAutoTransitionIntensity] =
+    useState<AutoTransitionIntensity>('balanced');
+  const [autoTransitionDurationSec, setAutoTransitionDurationSec] = useState(0.4);
+  const [autoTransitionSmartSelection, setAutoTransitionSmartSelection] =
+    useState(true);
+  const [autoTransitionPreserveDryCuts, setAutoTransitionPreserveDryCuts] =
+    useState(true);
   const [autoColorCorrection, setAutoColorCorrection] = useState(false);
+  const [autoColorMode, setAutoColorMode] = useState<AutoColorMode>('auto');
+  const [autoColorSmartScene, setAutoColorSmartScene] = useState(false);
   const [voiceDubbing, setVoiceDubbing] = useState(false);
   const [voiceDubbingLanguage, setVoiceDubbingLanguage] = useState('');
   const [captionTranslation, setCaptionTranslation] = useState(false);
@@ -1060,6 +1083,23 @@ export function ProjectWorkspace({
               faceTracking: autoZoomFaceTracking,
               smartSpeakerFocus: autoZoomSpeakerFocus,
               minTimeBetweenZoomsSec: autoZoomMinGapSec,
+            })
+          : undefined,
+        autoTransitions: autoTransitions
+          ? createDefaultClientAutoTransitionConfig({
+              enabled: true,
+              style: autoTransitionStyle,
+              intensity: autoTransitionIntensity,
+              defaultDurationSec: autoTransitionDurationSec,
+              smartSelection: autoTransitionSmartSelection,
+              preserveDryCutsOnFastPace: autoTransitionPreserveDryCuts,
+            })
+          : undefined,
+        autoColor: autoColorCorrection
+          ? createDefaultClientAutoColorConfig({
+              enabled: true,
+              mode: autoColorMode,
+              smartScene: autoColorSmartScene,
             })
           : undefined,
         enhancements: {
@@ -4229,65 +4269,191 @@ export function ProjectWorkspace({
                     </div>
 
                     {/* Auto transitions */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            autoTransitions
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <svg
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            className="h-4 w-4"
-                            aria-hidden="true"
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              autoTransitions
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
                           >
-                            <path d="M5 7v10l7-5-7-5Z" />
-                            <path d="M19 7v10l-7-5 7-5Z" />
-                          </svg>
+                            <svg
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              className="h-4 w-4"
+                              aria-hidden="true"
+                            >
+                              <path d="M5 7v10l7-5-7-5Z" />
+                              <path d="M19 7v10l-7-5 7-5Z" />
+                            </svg>
+                          </div>
+                          <span className="text-sm font-medium text-zinc-100">
+                            Auto transições
+                          </span>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Auto transições
-                        </span>
+
+                        <SwitchToggle
+                          checked={autoTransitions}
+                          disabled={isJobRunning}
+                          onChange={(next) => setAutoTransitions(next)}
+                          label="Ativar Auto transições"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={autoTransitions}
-                        disabled={isJobRunning}
-                        onChange={(next) => setAutoTransitions(next)}
-                        label="Ativar Auto transições"
-                      />
+                      {autoTransitions && (
+                        <div className="ml-11 space-y-2.5">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {AUTO_TRANSITION_STYLE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => setAutoTransitionStyle(opt.id)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  autoTransitionStyle === opt.id
+                                    ? 'border-white bg-white text-zinc-950'
+                                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {AUTO_TRANSITION_INTENSITY_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => setAutoTransitionIntensity(opt.id)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  autoTransitionIntensity === opt.id
+                                    ? 'border-white bg-white text-zinc-950'
+                                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                            <span className="whitespace-nowrap">Duração padrão</span>
+                            <input
+                              type="range"
+                              min={0.15}
+                              max={1.5}
+                              step={0.05}
+                              disabled={isJobRunning}
+                              value={autoTransitionDurationSec}
+                              onChange={(e) =>
+                                setAutoTransitionDurationSec(Number(e.target.value))
+                              }
+                              className="flex-1 accent-white cursor-pointer"
+                            />
+                            <span className="font-mono text-zinc-200 tabular-nums w-11 text-right">
+                              {autoTransitionDurationSec.toFixed(2)}s
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 text-[11px] text-zinc-300">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={autoTransitionSmartSelection}
+                                disabled={isJobRunning}
+                                onChange={(e) =>
+                                  setAutoTransitionSmartSelection(e.target.checked)
+                                }
+                                className="h-3.5 w-3.5 accent-white"
+                              />
+                              <span>Seleção IA por contexto</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={autoTransitionPreserveDryCuts}
+                                disabled={isJobRunning}
+                                onChange={(e) =>
+                                  setAutoTransitionPreserveDryCuts(e.target.checked)
+                                }
+                                className="h-3.5 w-3.5 accent-white"
+                              />
+                              <span>Preservar cortes secos em ritmo rápido</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Auto Color Correction */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            autoColorCorrection
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <Palette className="h-4 w-4" />
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              autoColorCorrection
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <Palette className="h-4 w-4" />
+                          </div>
+                          <span className="text-sm font-medium text-zinc-100">
+                            Auto Color Correction
+                          </span>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Correção de cor automática
-                        </span>
+
+                        <SwitchToggle
+                          checked={autoColorCorrection}
+                          disabled={isJobRunning}
+                          onChange={(next) => setAutoColorCorrection(next)}
+                          label="Ativar Auto Color Correction"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={autoColorCorrection}
-                        disabled={isJobRunning}
-                        onChange={(next) => setAutoColorCorrection(next)}
-                        label="Ativar correção de cor automática"
-                      />
+                      {autoColorCorrection && (
+                        <div className="ml-11 grid grid-cols-1 sm:grid-cols-2 gap-2.5 rounded-lg border border-zinc-800/80 bg-[#09090B] p-3">
+                          <label className="space-y-1">
+                            <span className="block text-[11px] text-zinc-400">
+                              Modo de correção
+                            </span>
+                            <select
+                              value={autoColorMode}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setAutoColorMode(e.target.value as AutoColorMode)
+                              }
+                              className="w-full rounded border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-100"
+                            >
+                              {AUTO_COLOR_MODE_OPTIONS.filter((o) => o.id !== 'reset').map(
+                                (opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </label>
+                          <label className="flex items-center gap-2 pt-4 text-[11px] text-zinc-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={autoColorSmartScene}
+                              disabled={isJobRunning}
+                              onChange={(e) => setAutoColorSmartScene(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-white"
+                            />
+                            <span>Smart Scene (por cena)</span>
+                          </label>
+                        </div>
+                      )}
                     </div>
                   </div>
 

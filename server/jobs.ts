@@ -69,6 +69,8 @@ import {
   createDefaultAutoTransitionConfig,
   selectAutoTransitions,
 } from './autotransitions/AutoTransitionsSelectionService.ts';
+import { analyzeClipForAutoColor } from './autocolor/AutoColorAnalyzer.ts';
+import { createDefaultAutoColorConfig } from './autocolor/AutoColorSelectionService.ts';
 import { db, storage } from './storage.ts';
 import type {
   AiEmojiConfig,
@@ -825,6 +827,17 @@ async function runPipeline(
             })
           : undefined;
 
+      const shouldEnableAutoColor = Boolean(
+        options.autoColor?.enabled || options.enhancements?.autoColorCorrection
+      );
+      const baseAutoColor =
+        options.autoColor || shouldEnableAutoColor
+          ? createDefaultAutoColorConfig({
+              ...(options.autoColor ?? {}),
+              enabled: shouldEnableAutoColor,
+            })
+          : undefined;
+
       const nextClip: Clip = {
         id,
         projectId: project.id,
@@ -851,6 +864,7 @@ async function runPipeline(
         autoSfx: baseAutoSfx,
         autoZoom: baseAutoZoom,
         autoTransitions: baseAutoTransitions,
+        autoColor: baseAutoColor,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
@@ -942,6 +956,33 @@ async function runPipeline(
           console.warn(
             'Preparação automática do Auto Transitions ignorada:',
             trErr instanceof Error ? trErr.message : trErr
+          );
+        }
+      }
+      if (shouldEnableAutoColor && nextClip.autoColor) {
+        try {
+          const colorCache = await analyzeClipForAutoColor({
+            clip: nextClip,
+            mediaPath: originalPath,
+            mode: nextClip.autoColor.mode,
+            smartScene: nextClip.autoColor.smartScene,
+          });
+          nextClip.autoColor = {
+            ...nextClip.autoColor,
+            enabled: true,
+            adjustments: colorCache.suggestedAdjustments,
+            segments: colorCache.suggestedSegments,
+            analysisCache: colorCache,
+            status: 'ready',
+            progressStage: 'completed',
+            progressPct: 100,
+            progressMessage: `${colorCache.frameCount} frames analisados (${nextClip.autoColor.mode}).`,
+            lastGeneratedAt: new Date().toISOString(),
+          };
+        } catch (colorErr) {
+          console.warn(
+            'Preparação automática do Auto Color ignorada:',
+            colorErr instanceof Error ? colorErr.message : colorErr
           );
         }
       }
@@ -1301,6 +1342,7 @@ export async function renderClipAsset(
         autoSfx: clip.autoSfx,
         autoZoom: clip.autoZoom,
         autoTransitions: clip.autoTransitions,
+        autoColor: clip.autoColor,
         enhancedAudioPath,
         emojiOverlays,
       });
@@ -1418,6 +1460,7 @@ export async function renderClipAsset(
         autoSfx: clip.autoSfx,
         autoZoom: clip.autoZoom,
         autoTransitions: clip.autoTransitions,
+        autoColor: clip.autoColor,
         dubAudioPath,
         enhancedAudioPath,
         emojiOverlays,

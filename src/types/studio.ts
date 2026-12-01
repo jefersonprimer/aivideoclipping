@@ -1254,6 +1254,8 @@ export interface AutoTransitionConfig {
   defaultDurationSec: number;
   intensity: AutoTransitionIntensity;
   smartSelection: boolean;
+  preserveDryCutsOnFastPace?: boolean;
+  avoidZoomConflict?: boolean;
   events: AutoTransitionEvent[];
   draftEvents?: AutoTransitionEvent[];
   hasPendingDraft?: boolean;
@@ -1273,6 +1275,124 @@ export interface AutoTransitionProgressEvent {
   clipId: string;
   status: AutoTransitionConfig['status'];
   stage: AutoTransitionStage;
+  progressPct: number;
+  message: string;
+}
+
+export type AutoColorMode = 'auto' | 'natural' | 'vibrant' | 'cinematic' | 'reset';
+
+export type AutoColorStage =
+  | 'queued'
+  | 'sampling_frames'
+  | 'analyzing_color'
+  | 'smoothing_scenes'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export type AutoColorIssueTag =
+  | 'underexposed'
+  | 'overexposed'
+  | 'low_contrast'
+  | 'high_contrast'
+  | 'desaturated'
+  | 'oversaturated'
+  | 'warm_cast'
+  | 'cool_cast'
+  | 'tint_cast'
+  | 'crushed_shadows'
+  | 'blown_highlights'
+  | 'tonal_imbalance'
+  | 'balanced';
+
+export interface AutoColorAdjustments {
+  brightness: number;
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  highlights: number;
+  shadows: number;
+}
+
+export interface AutoColorFrameDiagnostics {
+  timeSec: number;
+  meanLuma: number;
+  contrastSpread: number;
+  p5Luma: number;
+  p95Luma: number;
+  meanSaturation: number;
+  warmCoolBias: number;
+  greenMagentaBias: number;
+  shadowClipRatio: number;
+  highlightClipRatio: number;
+  skinToneRatio: number;
+  issues: AutoColorIssueTag[];
+}
+
+export interface AutoColorSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  label: string;
+  mode: AutoColorMode;
+  adjustments: AutoColorAdjustments;
+  issues: AutoColorIssueTag[];
+  skinToneRatio: number;
+  enabled: boolean;
+  isManual?: boolean;
+}
+
+export interface AutoColorAnalysisCache {
+  clipStart: number;
+  clipEnd: number;
+  analyzedAt: string;
+  frameCount: number;
+  lightingShiftCount: number;
+  skinToneDetected: boolean;
+  summaryIssues: AutoColorIssueTag[];
+  globalMetrics: Omit<AutoColorFrameDiagnostics, 'timeSec'>;
+  sampleFrames: AutoColorFrameDiagnostics[];
+  suggestedAdjustments: AutoColorAdjustments;
+  suggestedSegments: AutoColorSegment[];
+}
+
+export interface AutoColorSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  mode: AutoColorMode;
+  smartScene: boolean;
+  enabled: boolean;
+  adjustments: AutoColorAdjustments;
+  segments: AutoColorSegment[];
+}
+
+export interface AutoColorConfig {
+  enabled: boolean;
+  mode: AutoColorMode;
+  smartScene: boolean;
+  adjustments: AutoColorAdjustments;
+  segments: AutoColorSegment[];
+  draftAdjustments?: AutoColorAdjustments;
+  draftSegments?: AutoColorSegment[];
+  hasPendingDraft?: boolean;
+  undoStack: AutoColorSnapshot[];
+  redoStack: AutoColorSnapshot[];
+  analysisCache?: AutoColorAnalysisCache;
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: AutoColorStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  error?: string;
+}
+
+export interface AutoColorProgressEvent {
+  clipId: string;
+  status: AutoColorConfig['status'];
+  stage: AutoColorStage;
   progressPct: number;
   message: string;
 }
@@ -1409,6 +1529,7 @@ export interface Clip {
   autoSfx?: AutoSfxConfig;
   autoZoom?: AutoZoomConfig;
   autoTransitions?: AutoTransitionConfig;
+  autoColor?: AutoColorConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

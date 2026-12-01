@@ -194,6 +194,24 @@ import {
   selectAutoTransitions,
   type AutoTransitionsActionPayload,
 } from './server/autotransitions/AutoTransitionsSelectionService.ts';
+import type { AutoColorConfig } from './server/types.ts';
+import {
+  analyzeClipForAutoColor,
+  AutoColorCancelledError,
+  cancelAutoColorTask,
+  emitAutoColorProgress,
+  finishAutoColorTask,
+  isAutoColorProcessing,
+  registerAutoColorTask,
+  subscribeAutoColorProgress,
+} from './server/autocolor/AutoColorAnalyzer.ts';
+import {
+  applyAutoColorAction,
+  createDefaultAutoColorConfig,
+  recomputeForModeFromCache,
+  sanitizeAutoColorConfig,
+  type AutoColorActionPayload,
+} from './server/autocolor/AutoColorSelectionService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -1220,6 +1238,20 @@ async function bootstrap() {
           })
         : undefined;
 
+    const rawAutoColor = body.autoColor as Partial<AutoColorConfig> | undefined;
+    const autoColorEnabled = Boolean(
+      typeof rawAutoColor?.enabled === 'boolean'
+        ? rawAutoColor.enabled
+        : rawEnhancements?.autoColorCorrection
+    );
+    const autoColorConfig: AutoColorConfig | undefined =
+      rawAutoColor || autoColorEnabled
+        ? createDefaultAutoColorConfig({
+            ...(rawAutoColor ?? {}),
+            enabled: autoColorEnabled,
+          })
+        : undefined;
+
     const enhancements: EnhancementOptions | undefined =
       rawEnhancements ||
       motionGraphics?.enabled ||
@@ -1228,7 +1260,8 @@ async function bootstrap() {
       enhanceAudioConfig?.enabled ||
       autoSfxConfig?.enabled ||
       autoZoomConfig?.enabled ||
-      autoTransitionsConfig?.enabled
+      autoTransitionsConfig?.enabled ||
+      autoColorConfig?.enabled
         ? {
             motionGraphics: Boolean(
               rawEnhancements?.motionGraphics || motionGraphics?.enabled
@@ -1255,7 +1288,9 @@ async function bootstrap() {
             autoTransitions: Boolean(
               rawEnhancements?.autoTransitions || autoTransitionsConfig?.enabled
             ),
-            autoColorCorrection: Boolean(rawEnhancements?.autoColorCorrection),
+            autoColorCorrection: Boolean(
+              rawEnhancements?.autoColorCorrection || autoColorConfig?.enabled
+            ),
             voiceDubbing: Boolean(rawEnhancements?.voiceDubbing && dubLang),
             voiceDubbingLanguage: dubLang,
             captionTranslation: Boolean(rawEnhancements?.captionTranslation),
@@ -1603,6 +1638,7 @@ async function bootstrap() {
       autoSfx: autoSfxConfig,
       autoZoom: autoZoomConfig,
       autoTransitions: autoTransitionsConfig,
+      autoColor: autoColorConfig,
       enhancements,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
@@ -1793,6 +1829,7 @@ async function bootstrap() {
       autoSfx?: Partial<AutoSfxConfig>;
       autoZoom?: Partial<AutoZoomConfig>;
       autoTransitions?: Partial<AutoTransitionConfig>;
+      autoColor?: Partial<AutoColorConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -2495,6 +2532,48 @@ async function bootstrap() {
     ) {
       clip.autoTransitions = {
         ...clip.autoTransitions,
+        analysisCache: undefined,
+      };
+    }
+
+    if (body.autoColor && typeof body.autoColor === 'object') {
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      clip.autoColor = sanitizeAutoColorConfig(
+        {
+          ...(clip.autoColor ?? createDefaultAutoColorConfig()),
+          ...body.autoColor,
+        },
+        clipDur
+      );
+      if (clip.enhancements) {
+        clip.enhancements.autoColorCorrection = clip.autoColor.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: Boolean(clip.enhanceAudio?.enabled),
+          autoSfx: Boolean(clip.autoSfx?.enabled),
+          autoZoom: Boolean(clip.autoZoom?.enabled),
+          autoTransitions: Boolean(clip.autoTransitions?.enabled),
+          autoColorCorrection: clip.autoColor.enabled,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.autoColor
+    ) {
+      clip.autoColor = {
+        ...clip.autoColor,
         analysisCache: undefined,
       };
     }
@@ -4429,6 +4508,348 @@ async function bootstrap() {
       target.autoTransitions = mergedTarget;
       if (target.enhancements) {
         target.enhancements.autoTransitions = mergedTarget.enabled;
+      }
+      target.updatedAt = new Date().toISOString();
+      updatedCount++;
+    }
+
+    db.commit();
+    res.json({
+      updatedCount,
+      clips: projectClips,
+    });
+  });
+
+  // Auto Color Correction API
+  app.get('/api/v1/clips/:id/auto-color/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeAutoColorProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-color/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      autoColor?: Partial<AutoColorConfig>;
+      reuseAnalysis?: boolean;
+      applyImmediately?: boolean;
+    };
+
+    const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+    const mergedCfg = sanitizeAutoColorConfig(
+      {
+        ...(clip.autoColor ?? createDefaultAutoColorConfig({ enabled: true })),
+        ...(body.autoColor ?? {}),
+        enabled: body.autoColor?.enabled ?? clip.autoColor?.enabled ?? true,
+        status: 'processing',
+        error: undefined,
+      },
+      clipDur
+    );
+
+    const controller = registerAutoColorTask(clip.id);
+    const emit = (
+      stage: Parameters<typeof emitAutoColorProgress>[0]['stage'],
+      pct: number,
+      msg: string
+    ) => {
+      emitAutoColorProgress({
+        clipId: clip.id,
+        status:
+          stage === 'completed'
+            ? 'ready'
+            : stage === 'cancelled'
+              ? 'cancelled'
+              : stage === 'error'
+                ? 'error'
+                : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const canReuse =
+        Boolean(body.reuseAnalysis) &&
+        Boolean(mergedCfg.analysisCache) &&
+        Math.abs((mergedCfg.analysisCache?.clipStart ?? -1) - clip.startTime) < 0.05 &&
+        Math.abs((mergedCfg.analysisCache?.clipEnd ?? -1) - clip.endTime) < 0.05;
+
+      let analysisCache = canReuse ? mergedCfg.analysisCache! : undefined;
+      if (!analysisCache) {
+        analysisCache = await analyzeClipForAutoColor({
+          clip,
+          mediaPath: storage.getFilePath(media.relativePath),
+          mode: mergedCfg.mode,
+          smartScene: mergedCfg.smartScene,
+          signal: controller.signal,
+          onProgress: (stage, pct, msg) => emit(stage, pct, msg),
+        });
+      } else {
+        emit('smoothing_scenes', 82, `Aplicando modo ${mergedCfg.mode} sobre análise existente...`);
+      }
+
+      if (controller.signal.aborted) {
+        throw new AutoColorCancelledError();
+      }
+
+      const recomputed = recomputeForModeFromCache(analysisCache, mergedCfg.mode);
+      const applyNow = body.applyImmediately !== false;
+      clip.autoColor = {
+        ...mergedCfg,
+        enabled: applyNow ? mergedCfg.mode !== 'reset' : mergedCfg.enabled,
+        adjustments: applyNow ? recomputed.adjustments : mergedCfg.adjustments,
+        segments: applyNow ? recomputed.segments : mergedCfg.segments,
+        draftAdjustments: applyNow ? undefined : recomputed.adjustments,
+        draftSegments: applyNow ? undefined : recomputed.segments,
+        hasPendingDraft: !applyNow,
+        analysisCache: {
+          ...analysisCache,
+          suggestedAdjustments: recomputed.adjustments,
+          suggestedSegments: recomputed.segments,
+        },
+        status: 'ready',
+        progressStage: 'completed',
+        progressPct: 100,
+        progressMessage: `${analysisCache.frameCount} frames analisados (${mergedCfg.mode}).`,
+        lastGeneratedAt: new Date().toISOString(),
+        error: undefined,
+      };
+      if (applyNow && clip.enhancements) {
+        clip.enhancements.autoColorCorrection = clip.autoColor.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      emit('completed', 100, 'Correção de cor inteligente concluída.');
+      res.json({
+        clip,
+        autoColor: clip.autoColor,
+        reusedAnalysis: canReuse,
+      });
+    } catch (err) {
+      if (err instanceof AutoColorCancelledError) {
+        clip.autoColor = {
+          ...mergedCfg,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Análise de Auto Color cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Análise cancelada.');
+        res.json({ cancelled: true, clip, autoColor: clip.autoColor });
+        return;
+      }
+
+      const message = err instanceof Error ? err.message : 'Falha ao analisar cores.';
+      clip.autoColor = {
+        ...mergedCfg,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, autoColor: clip.autoColor });
+    } finally {
+      finishAutoColorTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/auto-color/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const hadActive = isAutoColorProcessing(clip.id);
+    const cancelled = cancelAutoColorTask(clip.id);
+    if (clip.autoColor) {
+      clip.autoColor = {
+        ...clip.autoColor,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitAutoColorProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled: cancelled || hadActive,
+      clip,
+      autoColor: clip.autoColor ?? createDefaultAutoColorConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-color/actions', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as AutoColorActionPayload;
+    const allowedActions = new Set([
+      'apply_draft',
+      'discard_draft',
+      'set_mode',
+      'update_global',
+      'update_segment',
+      'split_segment',
+      'delete_segment',
+      'reset',
+      'undo',
+      'redo',
+    ]);
+
+    if (!body?.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ error: 'Ação de Auto Color inválida.' });
+      return;
+    }
+
+    try {
+      const current = clip.autoColor ?? createDefaultAutoColorConfig();
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      const updated = applyAutoColorAction(current, body, clipDur);
+      clip.autoColor = updated;
+      if (clip.enhancements) {
+        clip.enhancements.autoColorCorrection = updated.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, autoColor: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar correção de cor.',
+      });
+    }
+  });
+
+  app.post('/api/v1/projects/:id/auto-color/apply-all', async (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === project.mediaId);
+    const body = (req.body ?? {}) as {
+      sourceClipId?: string;
+      autoColor?: Partial<AutoColorConfig>;
+      regenerate?: boolean;
+    };
+
+    const projectClips = state.clips.filter((c) => c.projectId === project.id);
+    if (!projectClips.length) {
+      res.status(400).json({ error: 'Nenhum clipe compatível neste projeto.' });
+      return;
+    }
+
+    const sourceClip = body.sourceClipId
+      ? projectClips.find((c) => c.id === body.sourceClipId)
+      : undefined;
+    const baseCfg = sanitizeAutoColorConfig({
+      ...(sourceClip?.autoColor ?? createDefaultAutoColorConfig({ enabled: true })),
+      ...(body.autoColor ?? {}),
+      enabled: true,
+    });
+
+    const mediaPath = media ? storage.getFilePath(media.relativePath) : undefined;
+    let updatedCount = 0;
+
+    for (const target of projectClips) {
+      const targetDur = Math.max(0.5, target.endTime - target.startTime);
+      const mergedTarget = sanitizeAutoColorConfig(
+        {
+          ...baseCfg,
+          segments:
+            target.id === sourceClip?.id
+              ? baseCfg.segments
+              : target.autoColor?.segments ?? [],
+          analysisCache: target.autoColor?.analysisCache,
+          draftAdjustments: undefined,
+          draftSegments: undefined,
+          hasPendingDraft: false,
+        },
+        targetDur
+      );
+
+      if (body.regenerate !== false && target.id !== sourceClip?.id && mediaPath) {
+        try {
+          const analysis =
+            mergedTarget.analysisCache &&
+            Math.abs(mergedTarget.analysisCache.clipStart - target.startTime) < 0.05 &&
+            Math.abs(mergedTarget.analysisCache.clipEnd - target.endTime) < 0.05
+              ? mergedTarget.analysisCache
+              : await analyzeClipForAutoColor({
+                  clip: target,
+                  mediaPath,
+                  mode: mergedTarget.mode,
+                  smartScene: mergedTarget.smartScene,
+                });
+          const recomputed = recomputeForModeFromCache(analysis, mergedTarget.mode);
+          mergedTarget.adjustments = recomputed.adjustments;
+          mergedTarget.segments = recomputed.segments;
+          mergedTarget.analysisCache = analysis;
+          mergedTarget.status = 'ready';
+          mergedTarget.progressStage = 'completed';
+          mergedTarget.progressPct = 100;
+          mergedTarget.lastGeneratedAt = new Date().toISOString();
+          mergedTarget.progressMessage = `${analysis.frameCount} frames corrigidos em lote.`;
+        } catch {
+          // Keep copied global adjustments on analysis failure
+        }
+      }
+
+      target.autoColor = mergedTarget;
+      if (target.enhancements) {
+        target.enhancements.autoColorCorrection = mergedTarget.enabled;
       }
       target.updatedAt = new Date().toISOString();
       updatedCount++;

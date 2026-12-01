@@ -393,7 +393,7 @@ export async function analyzeClipForAutoTransitions(params: {
       pushMoment(
         relStart,
         'time_passage',
-        gap >= 1.9 ? 0.82 : 0.78,
+        TIME_PASSAGE_REGEX.test(text) && gap >= 1.9 ? 0.86 : gap >= 1.9 ? 0.83 : 0.8,
         'Passagem de tempo',
         gap >= 1.9
           ? `Pausa narrativa longa (${gap.toFixed(1)}s) antes de nova fala.`
@@ -403,7 +403,7 @@ export async function analyzeClipForAutoTransitions(params: {
       pushMoment(
         relStart,
         'topic_change',
-        0.8,
+        0.82,
         'Mudança de assunto',
         `Novo tópico iniciado em "${text.slice(0, 45)}".`
       );
@@ -411,7 +411,7 @@ export async function analyzeClipForAutoTransitions(params: {
       pushMoment(
         relStart,
         'story_beat',
-        0.77,
+        0.8,
         'Virada na história',
         `Ponto narrativo importante: "${text.slice(0, 45)}".`
       );
@@ -421,12 +421,16 @@ export async function analyzeClipForAutoTransitions(params: {
   // Merge moments that sit within 0.65s keeping the highest-priority / highest-confidence moment
   const sortedRaw = [...moments].sort((a, b) => a.timeSec - b.timeSec);
   const merged: AutoTransitionAnalysisMoment[] = [];
+  const kindPriorityBoost = (kind: AutoTransitionMomentKind) => {
+    if (kind === 'gameplay_switch' || kind === 'environment_change') return 0.14;
+    if (kind === 'time_passage' || kind === 'topic_change' || kind === 'story_beat') return 0.08;
+    return 0;
+  };
   for (const m of sortedRaw) {
     const last = merged[merged.length - 1];
     if (last && Math.abs(m.timeSec - last.timeSec) <= 0.65) {
-      // Gameplay switch and environment change win ties over generic speech cuts
-      const lastBoost = last.kind === 'gameplay_switch' || last.kind === 'environment_change' ? 0.12 : 0;
-      const currBoost = m.kind === 'gameplay_switch' || m.kind === 'environment_change' ? 0.12 : 0;
+      const lastBoost = kindPriorityBoost(last.kind);
+      const currBoost = kindPriorityBoost(m.kind);
       if (m.confidence + currBoost > last.confidence + lastBoost) {
         merged[merged.length - 1] = {
           ...m,

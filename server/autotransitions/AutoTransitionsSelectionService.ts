@@ -277,6 +277,8 @@ export function createDefaultAutoTransitionConfig(
       ? (overrides.intensity as AutoTransitionIntensity)
       : 'balanced',
     smartSelection: overrides.smartSelection !== false,
+    preserveDryCutsOnFastPace: overrides.preserveDryCutsOnFastPace !== false,
+    avoidZoomConflict: overrides.avoidZoomConflict !== false,
     events: Array.isArray(overrides.events) ? overrides.events : [],
     draftEvents: Array.isArray(overrides.draftEvents) ? overrides.draftEvents : undefined,
     hasPendingDraft: Boolean(overrides.hasPendingDraft),
@@ -414,7 +416,7 @@ function pickCandidatePoolForMoment(params: {
 }): AutoTransitionType[] {
   const { kind, style, isFastPaced, smartSelection, avoidZoom } = params;
 
-  const filterZoom = (pool: AutoTransitionType[]) => {
+  const filterZoom = (pool: AutoTransitionType[]): AutoTransitionType[] => {
     if (!avoidZoom) return pool;
     const filtered = pool.filter((t) => !isZoomTransitionType(t));
     return filtered.length ? filtered : ['cross_dissolve', 'soft_blur'];
@@ -532,11 +534,14 @@ export function selectAutoTransitions(params: {
   let dryCutsPreserved = 0;
   const midCandidates: AutoTransitionAnalysisMoment[] = [];
 
+  const preserveDry = config.preserveDryCutsOnFastPace !== false;
+
   for (const m of analysis.moments) {
     if (m.kind === 'clip_start' || m.kind === 'clip_end') continue;
 
     // Rule: Rapid cuts / fast React / Shorts cuts remain dry cuts unless high-significance switch
     if (
+      preserveDry &&
       m.isFastCut &&
       (m.kind === 'camera_shift' || m.kind === 'speech_cut') &&
       m.confidence < 0.85
@@ -550,8 +555,8 @@ export function selectAutoTransitions(params: {
       continue;
     }
 
-    // Even in fast-paced videos, preserve at least ~35% of cuts as dry cuts so rhythm stays punchy
-    if (analysis.isFastPaced && m.kind === 'scene_change' && m.confidence < 0.79) {
+    // Even in fast-paced videos, preserve cuts as dry cuts so rhythm stays punchy
+    if (preserveDry && analysis.isFastPaced && m.kind === 'scene_change' && m.confidence < 0.79) {
       dryCutsPreserved++;
       continue;
     }
@@ -614,7 +619,9 @@ export function selectAutoTransitions(params: {
 
   for (let idx = 0; idx < chosenMoments.length; idx++) {
     const m = chosenMoments[idx];
-    const avoidZoom = m.hasActiveZoomNearby || hasActiveZoomNear(m.timeSec, activeZoomKeyframes);
+    const avoidZoom =
+      config.avoidZoomConflict !== false &&
+      (m.hasActiveZoomNearby || hasActiveZoomNear(m.timeSec, activeZoomKeyframes));
     const pool = pickCandidatePoolForMoment({
       kind: m.kind,
       style,
@@ -733,11 +740,12 @@ export function applyAutoTransitionsAction(params: {
   switch (payload.action) {
     case 'apply_draft': {
       if (!config.hasPendingDraft || !config.draftEvents) return config;
+      const draftEvents = config.draftEvents;
       config = pushUndoSnapshot(config, 'Aplicar rascunho de transições');
       return {
         ...config,
         enabled: true,
-        events: config.draftEvents.map((e) => ({ ...e })),
+        events: draftEvents.map((e) => ({ ...e })),
         draftEvents: undefined,
         hasPendingDraft: false,
         status: 'ready',

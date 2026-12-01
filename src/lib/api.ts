@@ -3,6 +3,11 @@ import type {
   AiEmojiConfig,
   AppSettings,
   AspectRatio,
+  AutoColorAdjustments,
+  AutoColorConfig,
+  AutoColorMode,
+  AutoColorProgressEvent,
+  AutoColorSegment,
   AutoHookConfig,
   AutoHookPlacement,
   AutoHookStyleId,
@@ -173,6 +178,7 @@ export const api = {
         autoSfx?: Partial<AutoSfxConfig>;
         autoZoom?: Partial<AutoZoomConfig>;
         autoTransitions?: Partial<AutoTransitionConfig>;
+        autoColor?: Partial<AutoColorConfig>;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
@@ -300,6 +306,7 @@ export const api = {
         autoSfx?: Partial<AutoSfxConfig>;
         autoZoom?: Partial<AutoZoomConfig>;
         autoTransitions?: Partial<AutoTransitionConfig>;
+        autoColor?: Partial<AutoColorConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -956,6 +963,97 @@ export const api = {
         updatedCount: number;
         clips: Clip[];
       }>(`/api/v1/projects/${projectId}/auto-transitions/apply-all`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+  },
+
+  autoColor: {
+    subscribeProgress: (
+      clipId: string,
+      onProgress: (ev: AutoColorProgressEvent) => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/auto-color/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as AutoColorProgressEvent;
+          onProgress(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        autoColor?: Partial<AutoColorConfig>;
+        reuseAnalysis?: boolean;
+        applyImmediately?: boolean;
+      }
+    ) =>
+      request<{
+        cancelled?: boolean;
+        clip: Clip;
+        autoColor: AutoColorConfig;
+        reusedAnalysis?: boolean;
+      }>(`/api/v1/clips/${clipId}/auto-color/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        autoColor: AutoColorConfig;
+      }>(`/api/v1/clips/${clipId}/auto-color/cancel`, {
+        method: 'POST',
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'set_mode'
+          | 'update_global'
+          | 'update_segment'
+          | 'split_segment'
+          | 'delete_segment'
+          | 'reset'
+          | 'undo'
+          | 'redo';
+        mode?: AutoColorMode;
+        adjustments?: Partial<AutoColorAdjustments>;
+        label?: string;
+        segmentId?: string;
+        patch?: Partial<AutoColorSegment>;
+        atSec?: number;
+        clipDurationSec?: number;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoColor: AutoColorConfig;
+      }>(`/api/v1/clips/${clipId}/auto-color/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    applyToAllClips: (
+      projectId: string,
+      payload?: {
+        sourceClipId?: string;
+        autoColor?: Partial<AutoColorConfig>;
+        regenerate?: boolean;
+      }
+    ) =>
+      request<{
+        updatedCount: number;
+        clips: Clip[];
+      }>(`/api/v1/projects/${projectId}/auto-color/apply-all`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
