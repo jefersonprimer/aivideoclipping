@@ -33,7 +33,9 @@ import { generateLongVideoCandidates } from './longvideo/ClipGenerationService.t
 import { generateTalkingEditCandidates } from './talking/TalkingEditPipelineService.ts';
 import { getKeptIntervals, remapSegmentsAfterCuts } from './talking/SmartCutEngine.ts';
 import { buildTalkingEditAssContent } from './talking/CaptionEngine.ts';
-import { renderTalkingEditVideo } from './talking/TalkingVideoRenderer.ts';
+import { renderTalkingEditVideo, resolveExportDimensions } from './talking/TalkingVideoRenderer.ts';
+import { prepareAutoHookForClip } from './autohook/AutoHookCompositionService.ts';
+import { sanitizeAutoHookConfig } from './autohook/HookTemplateEngine.ts';
 import { db, storage } from './storage.ts';
 import type {
   AspectRatio,
@@ -577,7 +579,30 @@ async function runPipeline(
         ? '9:16'
         : options.aspectRatio;
 
-    const createdClips: Clip[] = candidates.map((cand) => {
+    const shouldPrepareAutoHook = Boolean(
+      options.autoHook?.enabled || options.talkingEdit?.hookGenerator?.enabled
+    );
+    const baseAutoHook = shouldPrepareAutoHook
+      ? sanitizeAutoHookConfig({
+          ...(options.autoHook ?? {}),
+          enabled: options.autoHook?.enabled ?? Boolean(options.talkingEdit?.hookGenerator?.enabled),
+        })
+      : options.autoHook
+        ? sanitizeAutoHookConfig(options.autoHook)
+        : undefined;
+
+    const moduleHint: 'clip_long_video' | 'gaming' | 'talking_edit' | 'standard' = isGamingMode
+      ? 'gaming'
+      : isTalkingEditMode
+        ? 'talking_edit'
+        : isLongVideoMode
+          ? 'clip_long_video'
+          : 'standard';
+
+    const createdClips: Clip[] = [];
+    for (let idx = 0; idx < candidates.length; idx++) {
+      checkCancelled(job.id);
+      const cand = candidates[idx];
       const id = `clip-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
       const framingMode = cand.framingMode ?? defaultFramingMode;
@@ -586,7 +611,33 @@ async function runPipeline(
         (framingMode === 'split_screen' || framingMode === 'smart_layout'
           ? '9:16'
           : defaultAspectRatio);
-      return {
+
+      let preparedAutoHook = baseAutoHook ? { ...baseAutoHook } : undefined;
+      if (shouldPrepareAutoHook && baseAutoHook) {
+        try {
+          preparedAutoHook = await prepareAutoHookForClip({
+            mediaPath: originalPath,
+            hasAudio: media.hasAudio,
+            startTime: cand.start,
+            endTime: cand.end,
+            segments: transcript.segments,
+            aspectRatio,
+            framingMode,
+            subtitlePosition: options.subtitleStyle.position,
+            subtitlesEnabled: options.subtitleStyle.enabled,
+            moduleHint,
+            baseConfig: baseAutoHook,
+            seed: idx,
+          });
+        } catch (hookErr) {
+          console.warn(
+            'Preparação automática do Auto Hook ignorada:',
+            hookErr instanceof Error ? hookErr.message : hookErr
+          );
+        }
+      }
+
+      createdClips.push({
         id,
         projectId: project.id,
         mediaId: media.id,
@@ -604,14 +655,14 @@ async function runPipeline(
         gaming: cand.gaming,
         longVideo: cand.longVideo,
         talkingEdit: cand.talkingEdit,
-        autoHook: options.autoHook ? { ...options.autoHook } : undefined,
+        autoHook: preparedAutoHook,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
         createdAt: now,
         updatedAt: now,
-      };
-    });
+      });
+    }
 
     state.clips.push(...createdClips);
     db.commit();
@@ -789,15 +840,29 @@ export async function renderClipAsset(
         clip.talkingEdit.hooks.enabled && !clip.talkingEdit.hooks.keepOriginal
           ? clip.talkingEdit.hooks.suggestions[clip.talkingEdit.hooks.selectedIndex]?.text
           : undefined;
-      const hookTextForRender = selectedHook || (clip.autoHook?.enabled ? clip.title : undefined);
+      const hookTextForRender =
+        clip.autoHook?.headlineText?.trim() ||
+        selectedHook ||
+        (clip.autoHook?.enabled ? clip.title : undefined);
       const hookConfigForRender =
-        clip.talkingEdit.hooks.enabled && !clip.talkingEdit.hooks.keepOriginal && selectedHook
+        clip.autoHook?.enabled
           ? {
-              enabled: true,
-              styleId: clip.autoHook?.styleId ?? ('classic' as const),
-              placement: clip.autoHook?.placement ?? ('headline' as const),
+              ...clip.autoHook,
+              headlineText: hookTextForRender,
             }
-          : clip.autoHook;
+          : clip.talkingEdit.hooks.enabled && !clip.talkingEdit.hooks.keepOriginal && selectedHook
+            ? sanitizeAutoHookConfig({
+                enabled: true,
+                styleId: clip.autoHook?.styleId ?? 'classic',
+                placement: clip.autoHook?.placement ?? 'headline',
+                headlineText: selectedHook,
+              })
+            : clip.autoHook;
+
+      const exportDims = resolveExportDimensions(
+        clip.aspectRatio,
+        clip.talkingEdit.exportSettings?.resolution ?? '1080p'
+      );
 
       const talkingAss = buildTalkingEditAssContent({
         remappedSegments: remappedSegs,
@@ -809,6 +874,8 @@ export async function renderClipAsset(
         graphics: clip.talkingEdit.graphics.items,
         keptIntervals,
         aiEmojis: clip.enhancements?.aiEmojis,
+        widthOverride: exportDims.width,
+        heightOverride: exportDims.height,
       });
       await storage.saveBuffer(subRelPath, Buffer.from(talkingAss, 'utf-8'));
 
@@ -831,6 +898,9 @@ export async function renderClipAsset(
         splitScreen: clip.splitScreen,
         smartLayout: clip.smartLayout,
         subtitleEnabled: clip.subtitleStyle.enabled || Boolean(hookConfigForRender?.enabled),
+        subtitlePosition: clip.subtitleStyle.position,
+        autoHook: hookConfigForRender,
+        hookTitle: hookTextForRender,
         talkingEdit: clip.talkingEdit,
       });
 
@@ -851,6 +921,7 @@ export async function renderClipAsset(
       return clip;
     }
 
+    const effectiveHookTitle = clip.autoHook?.headlineText?.trim() || clip.title;
     const assContent = generateAssContent(
       renderSegments,
       clip.subtitleStyle,
@@ -858,7 +929,7 @@ export async function renderClipAsset(
       clip.startTime,
       clip.endTime,
       clip.autoHook,
-      clip.title,
+      effectiveHookTitle,
       clip.enhancements?.aiEmojis
     );
     await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
@@ -913,6 +984,9 @@ export async function renderClipAsset(
         smartLayout: clip.smartLayout,
         adaptiveFraming,
         subtitleEnabled: clip.subtitleStyle.enabled || Boolean(clip.autoHook?.enabled),
+        subtitlePosition: clip.subtitleStyle.position,
+        autoHook: clip.autoHook,
+        hookTitle: effectiveHookTitle,
         enhancements: clip.enhancements,
         dubAudioPath,
       });

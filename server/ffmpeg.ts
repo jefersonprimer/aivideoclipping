@@ -14,9 +14,15 @@ import type {
   FramingMode,
   SplitScreenConfig,
   SmartLayoutConfig,
+  SubtitlePosition,
   SubtitleStyle,
   TranscriptSegment,
 } from './types.ts';
+import {
+  buildAutoHookAssLayer,
+  buildAutoHookVideoFilters,
+  prependVisualIntroIfNeeded,
+} from './autohook/AutoHookCompositionService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -279,9 +285,12 @@ export function generateAssContent(
   clipEnd: number,
   autoHook?: AutoHookConfig,
   hookTitle?: string,
-  aiEmojis?: boolean
+  aiEmojis?: boolean,
+  options?: { omitAutoHook?: boolean; widthOverride?: number; heightOverride?: number }
 ): string {
-  const { width, height } = getTargetDimensions(aspectRatio);
+  const baseDims = getTargetDimensions(aspectRatio);
+  const width = options?.widthOverride ?? baseDims.width;
+  const height = options?.heightOverride ?? baseDims.height;
   const primaryAss = hexToAssColor(style.primaryColor, '00');
   const highlightAss = hexToAssColor(style.highlightColor, '00');
   const outlineAss = hexToAssColor(style.outlineColor, '00');
@@ -319,40 +328,21 @@ export function generateAssContent(
   const scaledFontSize =
     aspectRatio === '9:16' ? style.fontSize : Math.round(style.fontSize * 0.85);
 
-  const hookStyleId = autoHook?.styleId ?? 'classic';
-  const hookPlacement = autoHook?.placement ?? 'headline';
-  const hookAlignment = hookPlacement === 'center' ? 5 : 8;
-  const hookMarginV =
-    hookAlignment === 5 ? 0 : aspectRatio === '9:16' ? 170 : 72;
-  const hookFontSize =
-    aspectRatio === '9:16'
-      ? hookStyleId === 'editorial'
-        ? 58
-        : 52
-      : 44;
-
-  const hookPrimary =
-    hookStyleId === 'classic'
-      ? hexToAssColor('#111111', '00')
-      : hexToAssColor('#FFFFFF', '00');
-  const hookBack =
-    hookStyleId === 'sunset'
-      ? hexToAssColor('#EC4899', '00')
-      : hookStyleId === 'classic'
-        ? hexToAssColor('#FFFFFF', '00')
-        : '&H80000000';
-  const hookOutline =
-    hookStyleId === 'sunset'
-      ? hexToAssColor('#EC4899', '00')
-      : hookStyleId === 'classic'
-        ? hexToAssColor('#FFFFFF', '00')
-        : hexToAssColor('#000000', '00');
-  const hookBorderStyle =
-    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 3 : 1;
-  const hookOutlineWidth =
-    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 14 : 4;
-  const hookShadow =
-    hookStyleId === 'sunset' || hookStyleId === 'classic' ? 0 : 2;
+  const clipDuration = Math.max(0.1, clipEnd - clipStart);
+  const effectiveHook =
+    options?.omitAutoHook || autoHook?.mode === 'visual_intro'
+      ? undefined
+      : autoHook;
+  const hookLayer = buildAutoHookAssLayer({
+    autoHook: effectiveHook,
+    fallbackHeadline: hookTitle ?? '',
+    aspectRatio,
+    outWidth: width,
+    outHeight: height,
+    clipDuration,
+    subtitlePosition: style.position,
+    subtitleEnabled: style.enabled,
+  });
 
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -364,26 +354,13 @@ WrapStyle: 2
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,${letterSpacing},0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
-Style: Hook,${style.fontFamily || 'DejaVu Sans'},${hookFontSize},${hookPrimary},${hookPrimary},${hookOutline},${hookBack},-1,0,0,0,100,100,0,0,${hookBorderStyle},${hookOutlineWidth},${hookShadow},${hookAlignment},72,72,${hookMarginV},1
+${hookLayer.styleLine}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
 
-  const lines: string[] = [];
-  const clipDuration = Math.max(0.1, clipEnd - clipStart);
-
-  if (autoHook?.enabled && hookTitle?.trim()) {
-    const hookEnd = Math.min(clipDuration, 3.6);
-    const rawHook = hookTitle.trim().slice(0, 64);
-    const formattedHook =
-      hookStyleId === 'sunset' || hookStyleId === 'classic'
-        ? rawHook.toUpperCase()
-        : rawHook;
-    lines.push(
-      `Dialogue: 1,${formatAssTime(0)},${formatAssTime(hookEnd)},Hook,,0,0,0,,${escapeAssText(formattedHook)}`
-    );
-  }
+  const lines: string[] = [...hookLayer.dialogues];
 
   const animMode = style.animation ?? 'pop';
   const animTag =
@@ -492,6 +469,9 @@ export interface RenderClipParams {
   smartLayout?: SmartLayoutConfig;
   adaptiveFraming?: AdaptiveFramingPlan;
   subtitleEnabled: boolean;
+  subtitlePosition?: SubtitlePosition;
+  autoHook?: AutoHookConfig;
+  hookTitle?: string;
   enhancements?: EnhancementOptions;
   dubAudioPath?: string;
 }
@@ -592,7 +572,14 @@ function buildPostVideoEffectsChain(
   duration: number,
   assPath: string | undefined,
   hasSubtitles: boolean,
-  enhancements?: EnhancementOptions
+  enhancements?: EnhancementOptions,
+  hookContext?: {
+    autoHook?: AutoHookConfig;
+    hookTitle?: string;
+    aspectRatio: AspectRatio;
+    subtitlePosition?: SubtitlePosition;
+    subtitleEnabled?: boolean;
+  }
 ): string[] {
   const chain: string[] = [];
   const current = inLabel;
@@ -621,6 +608,11 @@ function buildPostVideoEffectsChain(
     transitionFilters.push(`fade=t=out:st=${outStart.toFixed(2)}:d=0.35`);
   }
 
+  const needsHookVideoBg = Boolean(
+    hookContext?.autoHook?.enabled && hookContext.autoHook.mode !== 'visual_intro'
+  );
+  const preAssLabel = needsHookVideoBg ? '[v_prehook]' : outLabel;
+
   if (enhancements?.autoBroll && duration >= 6) {
     const bStart = Math.min(duration - 2.2, Math.max(2.5, duration * 0.38));
     const bEnd = Math.min(duration - 0.5, bStart + 2.4);
@@ -633,25 +625,46 @@ function buildPostVideoEffectsChain(
         : `crop=w=floor(iw*0.78/2)*2:h=floor(ih*0.78/2)*2:x=floor(iw*0.11):y=floor(ih*0.11),scale=${outW}:${outH}:flags=lanczos`;
     chain.push(`[vb_cut]${cutZoom}[vb_zoomed]`);
     const tailParts = [...transitionFilters];
-    if (hasSubtitles && assPath) {
+    if (!needsHookVideoBg && hasSubtitles && assPath) {
       tailParts.push(`ass='${escapeFilterPath(assPath)}'`);
     }
     const tailStr = tailParts.length ? `,${tailParts.join(',')}` : '';
     chain.push(
-      `[vb_main][vb_zoomed]overlay=enable='between(t,${bStart.toFixed(2)},${bEnd.toFixed(2)})'${tailStr}${outLabel}`
+      `[vb_main][vb_zoomed]overlay=enable='between(t,${bStart.toFixed(2)},${bEnd.toFixed(2)})'${tailStr}${preAssLabel}`
     );
-    return chain;
+  } else {
+    const tailFilters = [...baseModifiers, ...transitionFilters];
+    if (!needsHookVideoBg && hasSubtitles && assPath) {
+      tailFilters.push(`ass='${escapeFilterPath(assPath)}'`);
+    }
+    if (tailFilters.length) {
+      chain.push(`${current}${tailFilters.join(',')}${preAssLabel}`);
+    } else {
+      chain.push(`${current}null${preAssLabel}`);
+    }
   }
 
-  const tailFilters = [...baseModifiers, ...transitionFilters];
-  if (hasSubtitles && assPath) {
-    tailFilters.push(`ass='${escapeFilterPath(assPath)}'`);
+  if (needsHookVideoBg && hookContext) {
+    const postBgLabel = hasSubtitles && assPath ? '[v_hookbg]' : outLabel;
+    chain.push(
+      ...buildAutoHookVideoFilters({
+        inLabel: preAssLabel,
+        outLabel: postBgLabel,
+        width: outW,
+        height: outH,
+        autoHook: hookContext.autoHook,
+        fallbackHeadline: hookContext.hookTitle ?? '',
+        aspectRatio: hookContext.aspectRatio,
+        clipDuration: duration,
+        subtitlePosition: hookContext.subtitlePosition,
+        subtitleEnabled: hookContext.subtitleEnabled,
+      })
+    );
+    if (hasSubtitles && assPath) {
+      chain.push(`${postBgLabel}ass='${escapeFilterPath(assPath)}'${outLabel}`);
+    }
   }
-  if (tailFilters.length) {
-    chain.push(`${current}${tailFilters.join(',')}${outLabel}`);
-  } else {
-    chain.push(`${current}null${outLabel}`);
-  }
+
   return chain;
 }
 
@@ -722,7 +735,14 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       duration,
       assPath,
       hasSubtitles,
-      params.enhancements
+      params.enhancements,
+      {
+        autoHook: params.autoHook,
+        hookTitle: params.hookTitle,
+        aspectRatio: '9:16',
+        subtitlePosition: params.subtitlePosition,
+        subtitleEnabled: params.subtitleEnabled,
+      }
     )
   );
   const audioPlan = buildAudioGraphAndArgs(hasAudio, params.enhancements, params.dubAudioPath);
@@ -761,7 +781,20 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   const duration = Math.max(0.5, endTime - startTime);
   const hasSubtitles = Boolean(subtitleEnabled && assPath && fs.existsSync(assPath));
 
+  const hookCtx = {
+    autoHook: params.autoHook,
+    hookTitle: params.hookTitle,
+    aspectRatio,
+    subtitlePosition: params.subtitlePosition,
+    subtitleEnabled,
+  };
+
+  let renderedOutW = getTargetDimensions(aspectRatio).width;
+  let renderedOutH = getTargetDimensions(aspectRatio).height;
+
   if (framingMode === 'smart_layout') {
+    renderedOutW = 1080;
+    renderedOutH = 1920;
     const config = params.smartLayout;
     if (!config?.intervals.length) throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
     const scenes = config.intervals.map((item) => ({
@@ -833,7 +866,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     });
     filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[slconcat]`);
     filters.push(
-      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements)
+      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' })
     );
     const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
     filters.push(...audioPlan.extraFilterGraph);
@@ -845,30 +878,92 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
     ];
     await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
-    return;
-  }
-
-  if (framingMode === 'split_screen') {
+  } else if (framingMode === 'split_screen') {
+    renderedOutW = 1080;
+    renderedOutH = 1920;
     if (params.adaptiveFraming) {
       await renderAdaptiveSpeakerVideo({ ...params, adaptiveFraming: params.adaptiveFraming });
-      return;
+    } else {
+      const config = splitScreen ?? createDefaultSplitScreenConfig();
+      const topPerson = config.swapPositions ? config.bottom : config.top;
+      const bottomPerson = config.swapPositions ? config.top : config.bottom;
+
+      const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
+      const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
+
+      const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
+      const filterComplex = [
+        `[0:v]split=2[s_top][s_bot]`,
+        `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
+        `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
+        `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
+        ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' }),
+        ...audioPlan.extraFilterGraph,
+      ].join(';');
+
+      const args = [
+        '-y',
+        '-ss',
+        String(Math.max(0, startTime)),
+        '-t',
+        String(duration),
+        '-i',
+        originalPath,
+        ...audioPlan.extraInputArgs,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[vout]',
+        ...audioPlan.audioOutputArgs,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        outClipPath,
+      ];
+
+      await execFileAsync(FFMPEG_PATH, args, {
+        maxBuffer: 1024 * 1024 * 20,
+      });
     }
-    const config = splitScreen ?? createDefaultSplitScreenConfig();
-    const topPerson = config.swapPositions ? config.bottom : config.top;
-    const bottomPerson = config.swapPositions ? config.top : config.bottom;
+  } else {
+    const { width: outW, height: outH } = getTargetDimensions(aspectRatio);
+    renderedOutW = outW;
+    renderedOutH = outH;
+    const targetRatio = outW / outH;
+    const srcRatio = srcWidth / Math.max(1, srcHeight);
 
-    const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
-    const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
+    let cropW: number;
+    let cropH: number;
+    let cropX: number;
+    let cropY: number;
 
+    if (srcRatio > targetRatio) {
+      cropH = srcHeight - (srcHeight % 2);
+      cropW = Math.floor(cropH * targetRatio);
+      cropW -= cropW % 2;
+      cropW = Math.min(cropW, srcWidth - (srcWidth % 2));
+      const clampedOffset = Math.max(0, Math.min(1, cropOffsetX));
+      cropX = Math.round((srcWidth - cropW) * clampedOffset);
+      cropY = Math.round((srcHeight - cropH) / 2);
+    } else {
+      cropW = srcWidth - (srcWidth % 2);
+      cropH = Math.floor(cropW / targetRatio);
+      cropH -= cropH % 2;
+      cropH = Math.min(cropH, srcHeight - (srcHeight % 2));
+      cropX = Math.round((srcWidth - cropW) / 2);
+      cropY = Math.round((srcHeight - cropH) / 2);
+    }
+
+    const baseFilter = `[0:v]crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
+    const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, duration, assPath, hasSubtitles, enhancements, hookCtx);
     const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
-    const filterComplex = [
-      `[0:v]split=2[s_top][s_bot]`,
-      `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
-      `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
-      `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
-      ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements),
-      ...audioPlan.extraFilterGraph,
-    ].join(';');
 
     const args = [
       '-y',
@@ -880,7 +975,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       originalPath,
       ...audioPlan.extraInputArgs,
       '-filter_complex',
-      filterComplex,
+      [baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
       '-map',
       '[vout]',
       ...audioPlan.audioOutputArgs,
@@ -900,69 +995,23 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     await execFileAsync(FFMPEG_PATH, args, {
       maxBuffer: 1024 * 1024 * 20,
     });
-    return;
   }
 
-  const { width: outW, height: outH } = getTargetDimensions(aspectRatio);
-  const targetRatio = outW / outH;
-  const srcRatio = srcWidth / Math.max(1, srcHeight);
-
-  let cropW: number;
-  let cropH: number;
-  let cropX: number;
-  let cropY: number;
-
-  if (srcRatio > targetRatio) {
-    cropH = srcHeight - (srcHeight % 2);
-    cropW = Math.floor(cropH * targetRatio);
-    cropW -= cropW % 2;
-    cropW = Math.min(cropW, srcWidth - (srcWidth % 2));
-    const clampedOffset = Math.max(0, Math.min(1, cropOffsetX));
-    cropX = Math.round((srcWidth - cropW) * clampedOffset);
-    cropY = Math.round((srcHeight - cropH) / 2);
-  } else {
-    cropW = srcWidth - (srcWidth % 2);
-    cropH = Math.floor(cropW / targetRatio);
-    cropH -= cropH % 2;
-    cropH = Math.min(cropH, srcHeight - (srcHeight % 2));
-    cropX = Math.round((srcWidth - cropW) / 2);
-    cropY = Math.round((srcHeight - cropH) / 2);
+  if (params.autoHook?.enabled && params.autoHook.mode === 'visual_intro') {
+    await prependVisualIntroIfNeeded({
+      originalPath,
+      clipPath: outClipPath,
+      tempDir: path.dirname(outClipPath),
+      width: renderedOutW,
+      height: renderedOutH,
+      aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
+      autoHook: params.autoHook,
+      headlineText: params.hookTitle ?? '',
+      clipStartTime: startTime,
+      subtitlePosition: params.subtitlePosition,
+      subtitleEnabled,
+    });
   }
-
-  const baseFilter = `[0:v]crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
-  const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, duration, assPath, hasSubtitles, enhancements);
-  const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
-
-  const args = [
-    '-y',
-    '-ss',
-    String(Math.max(0, startTime)),
-    '-t',
-    String(duration),
-    '-i',
-    originalPath,
-    ...audioPlan.extraInputArgs,
-    '-filter_complex',
-    [baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
-    '-map',
-    '[vout]',
-    ...audioPlan.audioOutputArgs,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-crf',
-    '22',
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart',
-    outClipPath,
-  ];
-
-  await execFileAsync(FFMPEG_PATH, args, {
-    maxBuffer: 1024 * 1024 * 20,
-  });
 }
 
 export async function createDemoVideoFromAudio(

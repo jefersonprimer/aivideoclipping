@@ -154,8 +154,46 @@ export type SubtitlePresetId =
   | 'karaoke-pro'
   | 'podcast-studio'
   | 'cinematic-soft';
-export type AutoHookStyleId = 'editorial' | 'statement' | 'sunset' | 'classic';
-export type AutoHookPlacement = 'headline' | 'center';
+export type AutoHookStyleId =
+  | 'editorial'
+  | 'statement'
+  | 'sunset'
+  | 'classic'
+  | 'minimal'
+  | 'bold'
+  | 'cinematic'
+  | 'podcast';
+export type AutoHookCategory =
+  | 'all'
+  | 'editorial'
+  | 'impact'
+  | 'entertainment'
+  | 'podcast';
+export type AutoHookPlacement =
+  | 'headline'
+  | 'center'
+  | 'top'
+  | 'bottom'
+  | 'smart_face'
+  | 'custom';
+export type AutoHookMode = 'overlay' | 'visual_intro';
+export type AutoHookAnimationType =
+  | 'fade_in'
+  | 'slide_up'
+  | 'slide_down'
+  | 'zoom_in'
+  | 'scale_pop'
+  | 'typewriter'
+  | 'smooth_reveal'
+  | 'word_by_word';
+export type AutoHookBackgroundType =
+  | 'transparent'
+  | 'solid'
+  | 'translucent'
+  | 'gradient'
+  | 'box'
+  | 'ribbon'
+  | 'blur';
 
 export type TalkingVideoType =
   | 'talking_head'
@@ -384,10 +422,95 @@ export interface MusicLibraryTrack {
   license: string;
 }
 
+export interface AutoHookSuggestion {
+  id: string;
+  text: string;
+  angle: 'impact' | 'curiosity' | 'summary';
+  reason: string;
+  score: number;
+  isVerbatim: boolean;
+}
+
+export interface AutoHookTimingConfig {
+  durationSec: number;
+  startOffsetSec: number;
+  preset: '2' | '3' | '5' | '7' | 'custom';
+}
+
+export interface AutoHookAnimationConfig {
+  type: AutoHookAnimationType;
+  speed: 'slow' | 'normal' | 'fast';
+  introMs: number;
+  outroMs: number;
+  direction: 'up' | 'down' | 'center';
+  intensity: number;
+}
+
+export interface AutoHookTypographyConfig {
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: 'medium' | 'bold' | 'extrabold';
+  color: string;
+  accentColor: string;
+  align: 'left' | 'center' | 'right';
+  letterSpacing: number;
+  uppercase: boolean;
+  outlineWidth: number;
+  outlineColor: string;
+  shadowDepth: number;
+}
+
+export interface AutoHookBackgroundConfig {
+  type: AutoHookBackgroundType;
+  color: string;
+  secondaryColor?: string;
+  opacity: number;
+  borderColor?: string;
+  borderWidth: number;
+  borderRadius: number;
+  paddingX: number;
+  paddingY: number;
+  shadow: boolean;
+}
+
+export interface AutoHookPositionConfig {
+  x: number;
+  y: number;
+  maxWidthPct: number;
+  autoFaceAvoidance: boolean;
+  detectedFaceBox?: { cx: number; cy: number; width: number; height: number } | null;
+  zoneReason?: string;
+}
+
+export interface AutoHookVisualIntroConfig {
+  frameTimestampSec: number;
+  transitionType: 'fade' | 'slide' | 'zoom';
+  transitionDurationSec: number;
+}
+
+export interface AutoHookAnalysisSummary {
+  mainTopic: string;
+  hookType: string;
+  tone: string;
+  contentType: string;
+}
+
 export interface AutoHookConfig {
   enabled: boolean;
+  autoSelectTemplate?: boolean;
   styleId: AutoHookStyleId;
   placement: AutoHookPlacement;
+  mode?: AutoHookMode;
+  headlineText?: string;
+  suggestions?: AutoHookSuggestion[];
+  selectedSuggestionIndex?: number;
+  timing?: AutoHookTimingConfig;
+  animation?: AutoHookAnimationConfig;
+  typography?: AutoHookTypographyConfig;
+  background?: AutoHookBackgroundConfig;
+  position?: AutoHookPositionConfig;
+  introVisual?: AutoHookVisualIntroConfig;
+  analysisSummary?: AutoHookAnalysisSummary;
 }
 
 export type AutoBrollMode = 'dynamic_cutaway' | 'ambient_frame';
@@ -564,6 +687,7 @@ export interface AppSettings {
   defaultAspectRatio: AspectRatio;
   defaultFramingMode: FramingMode;
   defaultSubtitleStyle: SubtitleStyle;
+  favoriteHookHeadlines?: string[];
   storageDriver: 'local';
   storagePath: string;
 }

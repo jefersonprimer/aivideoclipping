@@ -41,6 +41,8 @@ export function buildTalkingEditAssContent(params: {
   graphics?: TalkingGraphicElement[];
   keptIntervals: KeptIntervalMap[];
   aiEmojis?: boolean;
+  widthOverride?: number;
+  heightOverride?: number;
 }): string {
   const {
     remappedSegments,
@@ -52,6 +54,8 @@ export function buildTalkingEditAssContent(params: {
     graphics = [],
     keptIntervals,
     aiEmojis,
+    widthOverride,
+    heightOverride,
   } = params;
 
   const baseAss = generateAssContent(
@@ -62,7 +66,12 @@ export function buildTalkingEditAssContent(params: {
     editedDuration,
     autoHook,
     hookText,
-    aiEmojis
+    aiEmojis,
+    {
+      omitAutoHook: autoHook?.mode === 'visual_intro',
+      widthOverride,
+      heightOverride,
+    }
   );
 
   const activeGraphics = graphics.filter((g) => g.enabled);
@@ -70,7 +79,9 @@ export function buildTalkingEditAssContent(params: {
     return baseAss;
   }
 
-  const { width, height } = getTargetDimensions(aspectRatio);
+  const baseDims = getTargetDimensions(aspectRatio);
+  const width = widthOverride ?? baseDims.width;
+  const height = heightOverride ?? baseDims.height;
   const gfxFontSize = aspectRatio === '9:16' ? 40 : 32;
   const statFontSize = aspectRatio === '9:16' ? 54 : 42;
   const font = subtitleStyle.fontFamily || 'DejaVu Sans';

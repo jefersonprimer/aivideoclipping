@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultAspectRatio: '9:16',
   defaultFramingMode: 'center',
   defaultSubtitleStyle: DEFAULT_SUBTITLE_STYLE,
+  favoriteHookHeadlines: [],
   storageDriver: 'local',
   storagePath: './storage',
 };
@@ -192,6 +193,9 @@ class JsonDatabase {
           settings: {
             ...initial.settings,
             ...(parsed.settings ?? {}),
+            favoriteHookHeadlines: Array.isArray(parsed.settings?.favoriteHookHeadlines)
+              ? parsed.settings!.favoriteHookHeadlines.slice(0, 60)
+              : [],
             defaultSubtitleStyle: {
               ...initial.settings.defaultSubtitleStyle,
               ...(parsed.settings?.defaultSubtitleStyle ?? {}),

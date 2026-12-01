@@ -2,6 +2,9 @@ import type {
   AppSettings,
   AspectRatio,
   AutoHookConfig,
+  AutoHookPlacement,
+  AutoHookStyleId,
+  AutoHookSuggestion,
   Clip,
   EnhancementOptions,
   EnrichedProject,
@@ -260,6 +263,7 @@ export const api = {
         splitScreen?: SplitScreenConfig;
         smartLayout?: SmartLayoutConfig;
         subtitleStyle?: Partial<SubtitleStyle>;
+        autoHook?: Partial<AutoHookConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -352,6 +356,57 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+  },
+
+  autoHook: {
+    listTemplates: () =>
+      request<{ templates: Array<{ id: AutoHookStyleId; name: string; category: string; description: string }> }>(
+        '/api/v1/autohook/templates'
+      ),
+    suggestForProject: (
+      projectId: string,
+      payload: {
+        sourceStartTime?: number;
+        sourceEndTime?: number;
+        aspectRatio?: AspectRatio;
+        framingMode?: FramingMode;
+        subtitlePosition?: 'top' | 'middle' | 'bottom';
+        subtitlesEnabled?: boolean;
+        moduleHint?: 'clip_long_video' | 'gaming' | 'talking_edit' | 'standard';
+        baseConfig?: Partial<AutoHookConfig>;
+        seed?: number;
+      }
+    ) =>
+      request<{
+        autoHook: AutoHookConfig;
+        suggestions: AutoHookSuggestion[];
+        recommendedStyleId: AutoHookStyleId;
+      }>(`/api/v1/projects/${projectId}/autohook/suggest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    regenerateForClip: (clipId: string, payload?: { seed?: number; keepHeadline?: boolean }) =>
+      request<{ clip: Clip; suggestions: AutoHookSuggestion[] }>(
+        `/api/v1/clips/${clipId}/autohook/regenerate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload ?? {}),
+        }
+      ),
+    analyzeClip: (
+      clipId: string,
+      payload?: { placement?: AutoHookPlacement; autoSelectTemplate?: boolean }
+    ) =>
+      request<{ clip: Clip; autoHook: AutoHookConfig }>(
+        `/api/v1/clips/${clipId}/autohook/analyze`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload ?? {}),
+        }
+      ),
   },
 };
 

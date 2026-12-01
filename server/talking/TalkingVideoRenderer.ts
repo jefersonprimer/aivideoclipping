@@ -7,13 +7,19 @@ import { computePersonCropPlan, createDefaultSplitScreenConfig } from '../splitS
 import { storage } from '../storage.ts';
 import type {
   AspectRatio,
+  AutoHookConfig,
   FramingMode,
   SmartLayoutConfig,
   SplitScreenConfig,
+  SubtitlePosition,
   TalkingEditClipMetadata,
   TalkingExportCodec,
   TalkingExportResolution,
 } from '../types.ts';
+import {
+  buildAutoHookVideoFilters,
+  prependVisualIntroIfNeeded,
+} from '../autohook/AutoHookCompositionService.ts';
 import {
   buildSpeechPlusMusicGraph,
   buildVoiceEnhancementFilters,
@@ -75,6 +81,9 @@ export interface RenderTalkingClipParams {
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
   subtitleEnabled: boolean;
+  subtitlePosition?: SubtitlePosition;
+  autoHook?: AutoHookConfig;
+  hookTitle?: string;
   talkingEdit: TalkingEditClipMetadata;
 }
 
@@ -387,23 +396,53 @@ export async function renderTalkingEditVideo(
     currentVLabel = brNext;
   });
 
-  // 5. Video Color/Light Enhancement + Subtitles/Graphics ASS
+  // 5. Video Color/Light Enhancement + Auto Hook Smart Background + Subtitles/Graphics ASS
   const postVideoFilters = [
     ...buildVideoEnhancementFilters(talkingEdit.videoEnhancement),
   ];
+  const needsHookVideoBg = Boolean(
+    params.autoHook?.enabled && params.autoHook.mode !== 'visual_intro'
+  );
   const hasAss = Boolean(
-    (subtitleEnabled || talkingEdit.graphics.enabled || talkingEdit.hooks.enabled) &&
+    (subtitleEnabled || talkingEdit.graphics.enabled || talkingEdit.hooks.enabled || needsHookVideoBg) &&
       assPath &&
       fs.existsSync(assPath)
   );
-  if (hasAss && assPath) {
-    postVideoFilters.push(`ass='${escapeFilterPath(assPath)}'`);
-  }
 
-  if (postVideoFilters.length) {
-    filters.push(`${currentVLabel}${postVideoFilters.join(',')}[vout]`);
+  if (needsHookVideoBg) {
+    const preHookLabel = '[v_pre_ah]';
+    if (postVideoFilters.length) {
+      filters.push(`${currentVLabel}${postVideoFilters.join(',')}${preHookLabel}`);
+    } else {
+      filters.push(`${currentVLabel}null${preHookLabel}`);
+    }
+    const afterBgLabel = hasAss && assPath ? '[v_ah_bg]' : '[vout]';
+    filters.push(
+      ...buildAutoHookVideoFilters({
+        inLabel: preHookLabel,
+        outLabel: afterBgLabel,
+        width: outW,
+        height: outH,
+        autoHook: params.autoHook,
+        fallbackHeadline: params.hookTitle ?? '',
+        aspectRatio,
+        clipDuration: editedDuration,
+        subtitlePosition: params.subtitlePosition,
+        subtitleEnabled,
+      })
+    );
+    if (hasAss && assPath) {
+      filters.push(`${afterBgLabel}ass='${escapeFilterPath(assPath)}'[vout]`);
+    }
   } else {
-    filters.push(`${currentVLabel}null[vout]`);
+    if (hasAss && assPath) {
+      postVideoFilters.push(`ass='${escapeFilterPath(assPath)}'`);
+    }
+    if (postVideoFilters.length) {
+      filters.push(`${currentVLabel}${postVideoFilters.join(',')}[vout]`);
+    } else {
+      filters.push(`${currentVLabel}null[vout]`);
+    }
   }
 
   // 6. Audio Enhancement + Optional Background Music Auto-Ducking
@@ -454,5 +493,27 @@ export async function renderTalkingEditVideo(
     throw new Error('FFmpeg produziu um arquivo MP4 vazio na renderização Auto-Edit.');
   }
 
-  return { editedDurationSec: editedDuration, keptIntervals };
+  if (params.autoHook?.enabled && params.autoHook.mode === 'visual_intro') {
+    await prependVisualIntroIfNeeded({
+      originalPath,
+      clipPath: outClipPath,
+      tempDir: path.dirname(outClipPath),
+      width: outW,
+      height: outH,
+      codec: talkingEdit.exportSettings?.codec ?? 'h264',
+      autoHook: params.autoHook,
+      headlineText: params.hookTitle ?? '',
+      aspectRatio,
+      clipStartTime: startTime,
+      subtitlePosition: params.subtitlePosition,
+      subtitleEnabled,
+    });
+  }
+
+  const finalDur =
+    params.autoHook?.enabled && params.autoHook.mode === 'visual_intro'
+      ? editedDuration + Math.max(0.8, (params.autoHook.timing?.durationSec ?? 2.6) - (params.autoHook.introVisual?.transitionDurationSec ?? 0.4))
+      : editedDuration;
+
+  return { editedDurationSec: finalDur, keptIntervals };
 }

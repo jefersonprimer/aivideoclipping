@@ -22,8 +22,6 @@ import type {
   AudioEnhancementPreset,
   AutoBrollMode,
   AutoHookConfig,
-  AutoHookPlacement,
-  AutoHookStyleId,
   BRollSuggestionMode,
   ColorEnhancementPreset,
   EnhancementOptions,
@@ -71,6 +69,13 @@ import {
 } from './server/talking/AudioEnhancementService.ts';
 import { recomputeSmartCutMetrics } from './server/talking/SmartCutEngine.ts';
 import { resolveColorPresetConfig } from './server/talking/VideoEnhancementService.ts';
+import {
+  AUTO_HOOK_TEMPLATES,
+  sanitizeAutoHookConfig,
+} from './server/autohook/HookTemplateEngine.ts';
+import { prepareAutoHookForClip } from './server/autohook/AutoHookCompositionService.ts';
+import { analyzeClipForAutoHook } from './server/autohook/AutoHookAnalyzer.ts';
+import { generateAutoHookHeadlines } from './server/autohook/HeadlineGenerator.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -933,18 +938,7 @@ async function bootstrap() {
 
     const rawHook = body.autoHook;
     const autoHook: AutoHookConfig | undefined = rawHook
-      ? {
-          enabled: Boolean(rawHook.enabled),
-          styleId: ['editorial', 'statement', 'sunset', 'classic'].includes(
-            String(rawHook.styleId)
-          )
-            ? (rawHook.styleId as AutoHookStyleId)
-            : 'classic',
-          placement:
-            rawHook.placement === 'center'
-              ? ('center' as AutoHookPlacement)
-              : ('headline' as AutoHookPlacement),
-        }
+      ? sanitizeAutoHookConfig(rawHook)
       : undefined;
 
     const rawEnhancements = body.enhancements;
@@ -1499,6 +1493,7 @@ async function bootstrap() {
       splitScreen?: Partial<SplitScreenConfig>;
       smartLayout?: SmartLayoutConfig;
       subtitleStyle?: Partial<SubtitleStyle>;
+      autoHook?: Partial<AutoHookConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -1962,9 +1957,218 @@ async function bootstrap() {
       }
     }
 
+    if (body.autoHook && typeof body.autoHook === 'object') {
+      clip.autoHook = sanitizeAutoHookConfig(body.autoHook, clip.autoHook);
+      if (clip.talkingEdit && clip.autoHook.headlineText) {
+        const idx = clip.talkingEdit.hooks.selectedIndex ?? 0;
+        if (clip.talkingEdit.hooks.suggestions[idx]) {
+          clip.talkingEdit.hooks.suggestions[idx].text = clip.autoHook.headlineText;
+        }
+        clip.talkingEdit.hooks.enabled = clip.autoHook.enabled;
+      }
+    }
+
     clip.updatedAt = new Date().toISOString();
     db.commit();
     res.json({ clip });
+  });
+
+  // Auto Hook API: templates library, project AI headline suggestions, clip regeneration & smart face analyze
+  app.get('/api/v1/autohook/templates', (_req, res) => {
+    res.json({ templates: AUTO_HOOK_TEMPLATES });
+  });
+
+  app.post('/api/v1/projects/:id/autohook/suggest', async (req, res) => {
+    try {
+      const state = db.get();
+      const project = state.projects.find((p) => p.id === req.params.id);
+      if (!project) {
+        res.status(404).json({ error: 'Projeto não encontrado.' });
+        return;
+      }
+      const media = state.mediaFiles.find((m) => m.id === project.mediaId);
+      if (!media) {
+        res.status(404).json({ error: 'Mídia do projeto não encontrada.' });
+        return;
+      }
+      const transcript = state.transcripts.find((t) => t.mediaId === media.id);
+      const body = req.body as {
+        sourceStartTime?: number;
+        sourceEndTime?: number;
+        aspectRatio?: AspectRatio;
+        framingMode?: FramingMode;
+        subtitlePosition?: 'top' | 'middle' | 'bottom';
+        subtitlesEnabled?: boolean;
+        moduleHint?: 'clip_long_video' | 'gaming' | 'talking_edit' | 'standard';
+        baseConfig?: Partial<AutoHookConfig>;
+        seed?: number;
+      };
+
+      const startTime = Math.max(0, Math.min(media.durationSec - 1, Number(body.sourceStartTime) || 0));
+      const endTime = Math.max(
+        startTime + 2,
+        Math.min(media.durationSec, Number(body.sourceEndTime) || Math.min(media.durationSec, startTime + 35))
+      );
+
+      const prepared = await prepareAutoHookForClip({
+        mediaPath: storage.getFilePath(media.relativePath),
+        hasAudio: media.hasAudio,
+        startTime,
+        endTime: Math.min(endTime, startTime + 45),
+        segments: transcript?.segments ?? [],
+        aspectRatio: body.aspectRatio ?? '9:16',
+        framingMode: body.framingMode ?? 'center',
+        subtitlePosition: body.subtitlePosition ?? 'bottom',
+        subtitlesEnabled: body.subtitlesEnabled ?? true,
+        moduleHint: body.moduleHint ?? 'standard',
+        baseConfig: { ...(body.baseConfig ?? {}), enabled: true },
+        seed: Number(body.seed) || 0,
+      });
+
+      res.json({
+        autoHook: prepared,
+        suggestions: prepared.suggestions ?? [],
+        recommendedStyleId: prepared.styleId,
+        analysisSummary: prepared.analysisSummary,
+        position: prepared.position,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao gerar sugestões de Auto Hook.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/autohook/regenerate', async (req, res) => {
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
+      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+      const transcript = state.transcripts.find((t) => t.mediaId === clip.mediaId);
+      const body = req.body as { seed?: number; keepHeadline?: boolean };
+
+      const analysis = await analyzeClipForAutoHook({
+        mediaPath: media ? storage.getFilePath(media.relativePath) : undefined,
+        hasAudio: media?.hasAudio ?? true,
+        startTime: clip.startTime,
+        endTime: clip.endTime,
+        segments: transcript?.segments ?? [],
+        moduleHint: clip.talkingEdit
+          ? 'talking_edit'
+          : clip.gaming
+            ? 'gaming'
+            : clip.longVideo
+              ? 'clip_long_video'
+              : 'standard',
+      });
+
+      const seed = Number.isFinite(Number(body.seed))
+        ? Number(body.seed)
+        : Math.floor(Math.random() * 6) + 1;
+
+      const suggestions = await generateAutoHookHeadlines({
+        analysis,
+        segments: transcript?.segments ?? [],
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+        moduleHint: clip.talkingEdit
+          ? 'talking_edit'
+          : clip.gaming
+            ? 'gaming'
+            : clip.longVideo
+              ? 'clip_long_video'
+              : 'standard',
+        seed,
+      });
+
+      const nextConfig = sanitizeAutoHookConfig(
+        {
+          ...(clip.autoHook ?? {}),
+          enabled: clip.autoHook?.enabled ?? true,
+          suggestions,
+          selectedSuggestionIndex: 0,
+          headlineText: body.keepHeadline && clip.autoHook?.headlineText
+            ? clip.autoHook.headlineText
+            : suggestions[0]?.text ?? clip.title,
+          analysisSummary: {
+            mainTopic: analysis.mainTopic,
+            hookType: analysis.hookType,
+            tone: analysis.tone,
+            contentType: analysis.contentType,
+          },
+        },
+        clip.autoHook
+      );
+
+      clip.autoHook = nextConfig;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, suggestions, analysisSummary: nextConfig.analysisSummary });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao regenerar headlines do Auto Hook.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/autohook/analyze', async (req, res) => {
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
+      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+      const transcript = state.transcripts.find((t) => t.mediaId === clip.mediaId);
+      const body = req.body as {
+        placement?: AutoHookConfig['placement'];
+        autoSelectTemplate?: boolean;
+      };
+
+      const prepared = await prepareAutoHookForClip({
+        mediaPath: media ? storage.getFilePath(media.relativePath) : undefined,
+        hasAudio: media?.hasAudio ?? true,
+        startTime: clip.startTime,
+        endTime: clip.endTime,
+        segments: transcript?.segments ?? [],
+        aspectRatio: clip.aspectRatio,
+        framingMode: clip.framingMode,
+        subtitlePosition: clip.subtitleStyle.position,
+        subtitlesEnabled: clip.subtitleStyle.enabled,
+        moduleHint: clip.talkingEdit
+          ? 'talking_edit'
+          : clip.gaming
+            ? 'gaming'
+            : clip.longVideo
+              ? 'clip_long_video'
+              : 'standard',
+        baseConfig: {
+          ...(clip.autoHook ?? {}),
+          enabled: true,
+          placement: body.placement ?? clip.autoHook?.placement ?? 'smart_face',
+          autoSelectTemplate: body.autoSelectTemplate ?? clip.autoHook?.autoSelectTemplate,
+        },
+      });
+
+      // Preserve user's existing headline if they already customized one
+      if (clip.autoHook?.headlineText) {
+        prepared.headlineText = clip.autoHook.headlineText;
+      }
+
+      clip.autoHook = prepared;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, autoHook: prepared });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao analisar posicionamento inteligente do Auto Hook.',
+      });
+    }
   });
 
   app.post('/api/v1/clips/:id/detect-split-screen', async (req, res) => {
@@ -2338,6 +2542,17 @@ async function bootstrap() {
         ...state.settings.defaultSubtitleStyle,
         ...body.defaultSubtitleStyle,
       };
+    }
+    if (Array.isArray(body.favoriteHookHeadlines)) {
+      const deduped = new Set<string>();
+      for (const item of body.favoriteHookHeadlines) {
+        if (typeof item === 'string') {
+          const clean = item.trim().slice(0, 120);
+          if (clean) deduped.add(clean);
+        }
+        if (deduped.size >= 60) break;
+      }
+      state.settings.favoriteHookHeadlines = [...deduped];
     }
     db.commit();
     res.json({ settings: state.settings });
