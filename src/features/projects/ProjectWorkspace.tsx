@@ -69,6 +69,16 @@ import {
   getClientAutoHookTemplate,
 } from '../autohook/autoHookPresets';
 import {
+  buildClientMotionGraphicsConfig,
+  CLIENT_MOTION_TEMPLATES,
+  MOTION_CATEGORY_LABELS,
+} from '../motiongraphics/motionGraphicsPresets';
+import {
+  buildClientSpeechCleanupConfig,
+  FILLER_CATEGORY_OPTIONS,
+  PAUSE_MODE_OPTIONS,
+} from '../speechcleanup/speechCleanupPresets';
+import {
   SUBTITLE_PRESETS,
   type AppSettings,
   type AspectRatio,
@@ -87,13 +97,20 @@ import {
   type LongVideoDurationPreset,
   type LongVideoMomentCategory,
   type MediaFile,
+  type MotionElementCategory,
+  type MotionGraphicsConfig,
+  type MotionIntensity,
+  type MotionTemplateId,
   type MusicLibraryTrack,
   type ProcessingJob,
   type Project,
   type SmartCropMode,
   type SmartCutIntensity,
   type SmartZoomIntensity,
+  type SpeechCleanupConfig,
+  type SpeechCleanupFillerCategories,
   type SpeechCleanupMode,
+  type SpeechCleanupPauseMode,
   type SubtitlePosition,
   type SubtitlePresetId,
   type TalkingEditConfig,
@@ -361,14 +378,31 @@ export function ProjectWorkspace({
   const [generatingHookSuggestions, setGeneratingHookSuggestions] =
     useState(false);
   const [analyzingHookPosition, setAnalyzingHookPosition] = useState(false);
-  const [motionGraphics, setMotionGraphics] = useState(false);
+  const [motionGraphicsConfig, setMotionGraphicsConfig] =
+    useState<MotionGraphicsConfig>(() =>
+      buildClientMotionGraphicsConfig({ enabled: false })
+    );
+  const motionGraphics = motionGraphicsConfig.enabled;
+  const setMotionGraphics = (next: boolean) =>
+    setMotionGraphicsConfig((prev) => ({ ...prev, enabled: next }));
   const [aiEmojis, setAiEmojis] = useState(false);
   const [autoBroll, setAutoBroll] = useState(false);
   const [autoBrollMode, setAutoBrollMode] =
     useState<AutoBrollMode>('dynamic_cutaway');
-  const [speechCleanup, setSpeechCleanup] = useState(false);
-  const [speechCleanupMode, setSpeechCleanupMode] =
-    useState<SpeechCleanupMode>('pauses_and_noise');
+  const [speechCleanupConfig, setSpeechCleanupConfig] =
+    useState<SpeechCleanupConfig>(() =>
+      buildClientSpeechCleanupConfig(30, { enabled: false })
+    );
+  const speechCleanup = speechCleanupConfig.enabled;
+  const setSpeechCleanup = (next: boolean) =>
+    setSpeechCleanupConfig((prev) => ({
+      ...prev,
+      enabled: next,
+      audioNoiseCleanup: next,
+    }));
+  const speechCleanupMode: SpeechCleanupMode = speechCleanupConfig.audioNoiseMode;
+  const setSpeechCleanupMode = (mode: SpeechCleanupMode) =>
+    setSpeechCleanupConfig((prev) => ({ ...prev, audioNoiseMode: mode }));
   const [enhanceAudio, setEnhanceAudio] = useState(false);
   const [autoSfx, setAutoSfx] = useState(false);
   const [autoZoom, setAutoZoom] = useState(false);
@@ -939,8 +973,15 @@ export function ProjectWorkspace({
             : undefined,
         talkingEdit: isTalkingMode ? talkingConfig : undefined,
         autoHook: autoHookConfig,
+        motionGraphics: motionGraphicsConfig,
+        speechCleanup: {
+          ...speechCleanupConfig,
+          enabled: speechCleanup && Boolean(media?.hasAudio),
+          audioNoiseCleanup: speechCleanup && Boolean(media?.hasAudio),
+          audioNoiseMode: speechCleanupMode,
+        },
         enhancements: {
-          motionGraphics,
+          motionGraphics: motionGraphicsConfig.enabled,
           aiEmojis: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
           autoBroll,
           autoBrollMode,
@@ -3254,33 +3295,149 @@ export function ProjectWorkspace({
                   {/* Motion graphics, AI Emojis & Auto B-roll */}
                   <div className="space-y-4 pt-1">
                     {/* Motion graphics */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            motionGraphics
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <Sparkles className="h-4 w-4" />
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              motionGraphicsConfig.enabled
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <Sparkles className="h-4 w-4" />
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-medium text-zinc-100">
+                              AI Motion graphics
+                            </span>
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                              IA
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium text-zinc-100">
-                            Motion graphics
-                          </span>
-                          <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
-                            Beta
-                          </span>
-                        </div>
+
+                        <SwitchToggle
+                          checked={motionGraphicsConfig.enabled}
+                          disabled={isJobRunning}
+                          onChange={(next) => setMotionGraphics(next)}
+                          label="Ativar AI Motion graphics"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={motionGraphics}
-                        disabled={isJobRunning}
-                        onChange={(next) => setMotionGraphics(next)}
-                        label="Ativar Motion graphics"
-                      />
+                      {motionGraphicsConfig.enabled && (
+                        <div className="ml-11 space-y-3 rounded-lg border border-zinc-800 bg-[#09090B] p-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-zinc-300">
+                              Template visual
+                            </span>
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(motionGraphicsConfig.autoSelectTemplate)}
+                                disabled={isJobRunning}
+                                onChange={(e) =>
+                                  setMotionGraphicsConfig((prev) => ({
+                                    ...prev,
+                                    autoSelectTemplate: e.target.checked,
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 accent-indigo-500"
+                              />
+                              Automático por conteúdo
+                            </label>
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {Object.values(CLIENT_MOTION_TEMPLATES).map((tpl) => {
+                              const active = motionGraphicsConfig.templateId === tpl.id;
+                              return (
+                                <button
+                                  key={tpl.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() =>
+                                    setMotionGraphicsConfig((prev) => ({
+                                      ...prev,
+                                      templateId: tpl.id as MotionTemplateId,
+                                      autoSelectTemplate: false,
+                                    }))
+                                  }
+                                  className={`flex items-center gap-1.5 rounded border px-2 py-1.5 text-[11px] transition-colors ${
+                                    active
+                                      ? 'border-indigo-400 bg-indigo-500/15 text-zinc-100'
+                                      : 'border-zinc-800 bg-[#141416] text-zinc-300 hover:border-zinc-700'
+                                  }`}
+                                >
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                                    style={{ backgroundColor: tpl.accentColor }}
+                                  />
+                                  <span className="truncate">{tpl.name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] text-zinc-400">Intensidade:</span>
+                              {(['low', 'medium', 'high'] as MotionIntensity[]).map((lvl) => (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() =>
+                                    setMotionGraphicsConfig((prev) => ({
+                                      ...prev,
+                                      intensity: lvl,
+                                      smartTiming: {
+                                        ...prev.smartTiming,
+                                        maxConcurrent: lvl === 'high' ? 3 : 2,
+                                      },
+                                    }))
+                                  }
+                                  className={`rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                                    motionGraphicsConfig.intensity === lvl
+                                      ? 'bg-zinc-800 text-zinc-100'
+                                      : 'text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {lvl === 'low' ? 'Baixa' : lvl === 'high' ? 'Alta' : 'Média'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2 pt-1 border-t border-zinc-800">
+                            {(Object.keys(MOTION_CATEGORY_LABELS) as MotionElementCategory[]).map(
+                              (cat) => (
+                                <label
+                                  key={cat}
+                                  className="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-[#141416] px-2 py-1 text-[11px] text-zinc-300 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={isJobRunning}
+                                    checked={motionGraphicsConfig.enabledCategories[cat]}
+                                    onChange={(e) =>
+                                      setMotionGraphicsConfig((prev) => ({
+                                        ...prev,
+                                        enabledCategories: {
+                                          ...prev.enabledCategories,
+                                          [cat]: e.target.checked,
+                                        },
+                                      }))
+                                    }
+                                    className="h-3.5 w-3.5 accent-indigo-500"
+                                  />
+                                  <span>{MOTION_CATEGORY_LABELS[cat]}</span>
+                                </label>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* AI Emojis */}
@@ -3362,49 +3519,196 @@ export function ProjectWorkspace({
                   <div className="space-y-4 border-t border-zinc-800/80 pt-5">
                     <p className="text-xs font-medium text-zinc-400">Som limpo</p>
 
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            speechCleanup && media.hasAudio
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <AudioLines className="h-4 w-4" />
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              speechCleanup && media.hasAudio
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <AudioLines className="h-4 w-4" />
+                          </div>
+                          <div>
+                            <span className="block text-sm font-medium text-zinc-100">
+                              Limpeza de fala (Speech Cleanup)
+                            </span>
+                            <span className="block text-[11px] text-zinc-400">
+                              Remove pausas longas, vícios e tentativas ruins
+                            </span>
+                          </div>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Limpeza de fala
-                        </span>
+
+                        <div className="flex items-center gap-3">
+                          <select
+                            value={speechCleanupMode}
+                            disabled={isJobRunning || !media.hasAudio}
+                            aria-label="Modo de limpeza de fala"
+                            onChange={(e) =>
+                              setSpeechCleanupMode(
+                                e.target.value as SpeechCleanupMode
+                              )
+                            }
+                            className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
+                          >
+                            <option value="pauses_and_noise" className="bg-[#141416]">
+                              Reduzir ruído e nivelar
+                            </option>
+                            <option value="noise_only" className="bg-[#141416]">
+                              Redução leve de ruído
+                            </option>
+                          </select>
+
+                          <SwitchToggle
+                            checked={speechCleanup && Boolean(media.hasAudio)}
+                            disabled={isJobRunning || !media.hasAudio}
+                            onChange={(next) => setSpeechCleanup(next)}
+                            label="Ativar limpeza de fala"
+                          />
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-3">
-                        <select
-                          value={speechCleanupMode}
-                          disabled={isJobRunning || !media.hasAudio}
-                          aria-label="Modo de limpeza de fala"
-                          onChange={(e) =>
-                            setSpeechCleanupMode(
-                              e.target.value as SpeechCleanupMode
-                            )
-                          }
-                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
-                        >
-                          <option value="pauses_and_noise" className="bg-[#141416]">
-                            Reduzir ruído e nivelar
-                          </option>
-                          <option value="noise_only" className="bg-[#141416]">
-                            Redução leve de ruído
-                          </option>
-                        </select>
+                      {speechCleanup && media.hasAudio && (
+                        <div className="ml-11 space-y-3 rounded-xl border border-zinc-800 bg-[#09090B] p-3.5 text-xs">
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-zinc-200">Shorten Pauses</span>
+                              <div className="flex items-center gap-2">
+                                <select
+                                  value={speechCleanupConfig.pauseMode}
+                                  disabled={isJobRunning}
+                                  onChange={(e) => {
+                                    const mode = e.target.value as SpeechCleanupPauseMode;
+                                    setSpeechCleanupConfig((prev) => ({
+                                      ...prev,
+                                      pauseMode: mode,
+                                      shortenPauses: mode !== 'off',
+                                    }));
+                                  }}
+                                  className="rounded border border-zinc-800 bg-[#141416] px-2 py-1 text-[11px] text-zinc-200 focus:outline-none"
+                                >
+                                  {PAUSE_MODE_OPTIONS.map((opt) => (
+                                    <option key={opt.id} value={opt.id}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                {speechCleanupConfig.pauseMode !== 'off' && (
+                                  <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                                    &ge; {speechCleanupConfig.minSilenceSec.toFixed(2)}s
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {speechCleanupConfig.pauseMode !== 'off' && (
+                              <input
+                                type="range"
+                                min={0.25}
+                                max={2.0}
+                                step={0.05}
+                                disabled={isJobRunning}
+                                value={speechCleanupConfig.minSilenceSec}
+                                onChange={(e) =>
+                                  setSpeechCleanupConfig((prev) => ({
+                                    ...prev,
+                                    minSilenceSec: Number(e.target.value) || 0.55,
+                                  }))
+                                }
+                                className="w-full accent-indigo-500"
+                              />
+                            )}
+                          </div>
 
-                        <SwitchToggle
-                          checked={speechCleanup && Boolean(media.hasAudio)}
-                          disabled={isJobRunning || !media.hasAudio}
-                          onChange={(next) => setSpeechCleanup(next)}
-                          label="Ativar limpeza de fala"
-                        />
-                      </div>
+                          <div className="space-y-1.5 border-t border-zinc-800/80 pt-2.5">
+                            <label className="flex items-center justify-between cursor-pointer">
+                              <span className="font-medium text-zinc-200">
+                                Clean Up Filler Words
+                              </span>
+                              <input
+                                type="checkbox"
+                                disabled={isJobRunning}
+                                checked={speechCleanupConfig.cleanFillerWords}
+                                onChange={(e) =>
+                                  setSpeechCleanupConfig((prev) => ({
+                                    ...prev,
+                                    cleanFillerWords: e.target.checked,
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 accent-indigo-500"
+                              />
+                            </label>
+                            {speechCleanupConfig.cleanFillerWords && (
+                              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                                {FILLER_CATEGORY_OPTIONS.map((cat) => (
+                                  <label
+                                    key={cat.key}
+                                    className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={isJobRunning}
+                                      checked={
+                                        speechCleanupConfig.fillerCategories[
+                                          cat.key as keyof SpeechCleanupFillerCategories
+                                        ]
+                                      }
+                                      onChange={() =>
+                                        setSpeechCleanupConfig((prev) => ({
+                                          ...prev,
+                                          fillerCategories: {
+                                            ...prev.fillerCategories,
+                                            [cat.key]:
+                                              !prev.fillerCategories[
+                                                cat.key as keyof SpeechCleanupFillerCategories
+                                              ],
+                                          },
+                                        }))
+                                      }
+                                      className="h-3 w-3 accent-indigo-500"
+                                    />
+                                    <span>{cat.label}</span>
+                                  </label>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
+                            <label className="inline-flex items-center gap-2 text-[11px] text-zinc-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={isJobRunning}
+                                checked={speechCleanupConfig.removeBadTakes}
+                                onChange={(e) =>
+                                  setSpeechCleanupConfig((prev) => ({
+                                    ...prev,
+                                    removeBadTakes: e.target.checked,
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 accent-indigo-500"
+                              />
+                              <span>Remove Bad Takes</span>
+                            </label>
+                            <label className="inline-flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={isJobRunning}
+                                checked={speechCleanupConfig.hideChangesInTranscript}
+                                onChange={(e) =>
+                                  setSpeechCleanupConfig((prev) => ({
+                                    ...prev,
+                                    hideChangesInTranscript: e.target.checked,
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 accent-indigo-500"
+                              />
+                              <span>Hide Changes in Transcript After Cleanup</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Enhance audio */}

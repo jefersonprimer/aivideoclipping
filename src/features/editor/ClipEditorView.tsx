@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowUpDown,
+  AudioLines,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -22,7 +24,9 @@ import {
   Save,
   ScanFace,
   Scissors,
+  ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
   Volume2,
   ZoomIn,
@@ -31,6 +35,16 @@ import { api, formatTimecode } from '../../lib/api';
 import { AutoHookPanel } from '../autohook/AutoHookPanel';
 import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
 import { buildClientAutoHookConfig } from '../autohook/autoHookPresets';
+import { MotionGraphicsPanel } from '../motiongraphics/MotionGraphicsPanel';
+import { MotionGraphicsPreviewOverlay } from '../motiongraphics/MotionGraphicsPreviewOverlay';
+import { MotionGraphicsTimeline } from '../motiongraphics/MotionGraphicsTimeline';
+import { buildClientMotionGraphicsConfig } from '../motiongraphics/motionGraphicsPresets';
+import { SpeechCleanupPanel } from '../speechcleanup/SpeechCleanupPanel';
+import {
+  SpeechCleanupReviewEditor,
+  type SpeechCleanupAction,
+} from '../speechcleanup/SpeechCleanupReviewEditor';
+import { buildClientSpeechCleanupConfig } from '../speechcleanup/speechCleanupPresets';
 import {
   AUDIO_PRESET_LABELS,
   COLOR_PRESET_LABELS,
@@ -48,8 +62,10 @@ import {
   type ColorEnhancementPreset,
   type FramingMode,
   type MediaFile,
+  type MotionGraphicsConfig,
   type MusicLibraryTrack,
   type SmartCropMode,
+  type SpeechCleanupConfig,
   type SplitPersonSettings,
   type SplitScreenConfig,
   type SmartLayoutConfig,
@@ -282,6 +298,22 @@ export function ClipEditorView({
   const [showHookFaceGuide, setShowHookFaceGuide] = useState(true);
   const [pinHookPreview, setPinHookPreview] = useState(true);
   const [hookPreviewIntroUrl, setHookPreviewIntroUrl] = useState<string | null>(null);
+  const [motionGraphics, setMotionGraphics] = useState<MotionGraphicsConfig>(() =>
+    buildClientMotionGraphicsConfig({ enabled: false })
+  );
+  const [selectedMotionId, setSelectedMotionId] = useState<string | null>(null);
+  const [analyzingMotion, setAnalyzingMotion] = useState(false);
+  const [speechCleanup, setSpeechCleanup] = useState<SpeechCleanupConfig>(() =>
+    buildClientSpeechCleanupConfig(30)
+  );
+  const [applyingCleanup, setApplyingCleanup] = useState(false);
+  const [cleanupProgressPct, setCleanupProgressPct] = useState(0);
+  const [cleanupProgressMsg, setCleanupProgressMsg] = useState('');
+  const [loadingCleanupAction, setLoadingCleanupAction] = useState(false);
+  const [cleanupTranscriptText, setCleanupTranscriptText] = useState<{
+    originalText: string;
+    cleanedText: string;
+  } | null>(null);
   const [musicTracks, setMusicTracks] = useState<MusicLibraryTrack[]>([]);
   const [compareView, setCompareView] = useState<'after' | 'before'>('after');
   const [previewingMusic, setPreviewingMusic] = useState(false);
@@ -294,7 +326,7 @@ export function ClipEditorView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
-    'trim' | 'autohook' | 'talking' | 'subtitles' | 'transcript'
+    'trim' | 'autohook' | 'motion' | 'cleanup' | 'talking' | 'subtitles' | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [saving, setSaving] = useState(false);
@@ -358,6 +390,26 @@ export function ClipEditorView({
               headlineText: data.clip.title,
             })
       );
+      setMotionGraphics(
+        data.clip.motionGraphics
+          ? buildClientMotionGraphicsConfig(data.clip.motionGraphics)
+          : buildClientMotionGraphicsConfig({
+              enabled: Boolean(data.clip.enhancements?.motionGraphics),
+            })
+      );
+      setSelectedMotionId(data.clip.motionGraphics?.elements?.[0]?.id ?? null);
+      const loadedDur = Math.max(1, data.clip.endTime - data.clip.startTime);
+      setSpeechCleanup(
+        data.clip.speechCleanup
+          ? buildClientSpeechCleanupConfig(loadedDur, data.clip.speechCleanup)
+          : buildClientSpeechCleanupConfig(loadedDur, {
+              enabled: Boolean(data.clip.enhancements?.speechCleanup),
+              audioNoiseCleanup: Boolean(data.clip.enhancements?.speechCleanup),
+              audioNoiseMode:
+                data.clip.enhancements?.speechCleanupMode ?? 'pauses_and_noise',
+            })
+      );
+      setCleanupTranscriptText(null);
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -433,17 +485,33 @@ export function ClipEditorView({
     const video = videoRef.current;
     if (!video) return;
     if (previewMode === 'live') {
-      if (
-        compareView === 'after' &&
-        talkingEdit?.smartCuts.enabled &&
-        talkingEdit.smartCuts.segments.length > 0
-      ) {
+      if (compareView === 'after') {
         const rel = video.currentTime - startTime;
-        const insideCut = talkingEdit.smartCuts.segments.find(
-          (s) => s.kind !== 'keep' && s.approved && rel >= s.start && rel < s.end - 0.04
-        );
-        if (insideCut) {
-          const jumpTo = Math.min(endTime - 0.05, startTime + insideCut.end);
+        let jumpEndSec: number | null = null;
+
+        if (
+          talkingEdit?.smartCuts.enabled &&
+          talkingEdit.smartCuts.segments.length > 0
+        ) {
+          const insideCut = talkingEdit.smartCuts.segments.find(
+            (s) => s.kind !== 'keep' && s.approved && rel >= s.start && rel < s.end - 0.04
+          );
+          if (insideCut) jumpEndSec = insideCut.end;
+        } else if (
+          speechCleanup.enabled &&
+          speechCleanup.changes.length > 0
+        ) {
+          const insideCleanupCut = speechCleanup.changes.find(
+            (c) =>
+              c.status === 'approved' &&
+              rel >= c.originalStartSec &&
+              rel < c.originalEndSec - 0.04
+          );
+          if (insideCleanupCut) jumpEndSec = insideCleanupCut.originalEndSec;
+        }
+
+        if (jumpEndSec !== null) {
+          const jumpTo = Math.min(endTime - 0.05, startTime + jumpEndSec);
           video.currentTime = jumpTo;
           if (bottomVideoRef.current) {
             bottomVideoRef.current.currentTime = jumpTo;
@@ -688,6 +756,8 @@ export function ClipEditorView({
         smartLayout,
         subtitleStyle,
         autoHook,
+        motionGraphics,
+        speechCleanup,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -704,6 +774,13 @@ export function ClipEditorView({
       if (updated.autoHook) {
         setAutoHook(buildClientAutoHookConfig(updated.autoHook.styleId, updated.autoHook));
       }
+      if (updated.motionGraphics) {
+        setMotionGraphics(buildClientMotionGraphicsConfig(updated.motionGraphics));
+      }
+      if (updated.speechCleanup) {
+        const dur = Math.max(1, updated.endTime - updated.startTime);
+        setSpeechCleanup(buildClientSpeechCleanupConfig(dur, updated.speechCleanup));
+      }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
       onClipUpdated();
@@ -713,6 +790,79 @@ export function ClipEditorView({
       return null;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleApplySpeechCleanup = async () => {
+    if (!clip) return;
+    setApplyingCleanup(true);
+    setCleanupProgressPct(8);
+    setCleanupProgressMsg('Iniciando análise de fala...');
+    setError(null);
+    const unsubscribe = api.speechCleanup.subscribeProgress(clip.id, (ev) => {
+      setCleanupProgressPct(ev.progressPct);
+      setCleanupProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.speechCleanup.apply(clip.id, {
+        speechCleanup: {
+          ...speechCleanup,
+          enabled: true,
+        },
+      });
+      const dur = Math.max(1, res.clip.endTime - res.clip.startTime);
+      setClip(res.clip);
+      setSpeechCleanup(buildClientSpeechCleanupConfig(dur, res.speechCleanup));
+      if (res.clip.talkingEdit) {
+        setTalkingEdit(res.clip.talkingEdit);
+      }
+      setCleanupTranscriptText(res.transcriptText);
+      setPreviewMode('live');
+      setCompareView('after');
+      setCleanupProgressPct(100);
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao aplicar limpeza de fala.'
+      );
+    } finally {
+      unsubscribe();
+      setApplyingCleanup(false);
+    }
+  };
+
+  const handleSpeechCleanupAction = async (
+    action: SpeechCleanupAction,
+    changeIds?: string[]
+  ) => {
+    if (!clip) return;
+    setLoadingCleanupAction(true);
+    setError(null);
+    try {
+      const res = await api.speechCleanup.performAction(clip.id, {
+        action,
+        changeIds,
+      });
+      const dur = Math.max(1, res.clip.endTime - res.clip.startTime);
+      setClip(res.clip);
+      setSpeechCleanup(buildClientSpeechCleanupConfig(dur, res.speechCleanup));
+      if (res.clip.talkingEdit) {
+        setTalkingEdit(res.clip.talkingEdit);
+      }
+      setCleanupTranscriptText(res.transcriptText);
+      setPreviewMode('live');
+      if (action === 'restore_original' || action === 'reject_all') {
+        setCompareView('before');
+      } else if (res.speechCleanup.changes.some((c) => c.status === 'approved')) {
+        setCompareView('after');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar revisão da limpeza de fala.'
+      );
+    } finally {
+      setLoadingCleanupAction(false);
     }
   };
 
@@ -1043,6 +1193,56 @@ export function ClipEditorView({
     return talkingEdit.hooks.suggestions[talkingEdit.hooks.selectedIndex] ?? null;
   }, [autoHook.enabled, compareView, talkingEdit?.hooks, relPlayheadSec]);
 
+  const computedCleanupTexts = useMemo(() => {
+    if (cleanupTranscriptText) return cleanupTranscriptText;
+    const originalText = clipSegments
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+      .join(' ');
+    const approvedCuts = speechCleanup.changes.filter((c) => c.status === 'approved');
+    if (approvedCuts.length === 0) {
+      return { originalText, cleanedText: originalText };
+    }
+    const cleanedWords: string[] = [];
+    for (const seg of clipSegments) {
+      const relS = Math.max(0, seg.start - startTime);
+      const relE = Math.min(endTime - startTime, seg.end - startTime);
+      const coveredByBadTake = approvedCuts.some(
+        (c) =>
+          c.type === 'bad_take' &&
+          relS >= c.originalStartSec - 0.08 &&
+          relE <= c.originalEndSec + 0.08
+      );
+      if (coveredByBadTake) continue;
+      const words =
+        seg.words && seg.words.length > 0
+          ? seg.words
+          : seg.text
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((word, idx, arr) => {
+                const span = (seg.end - seg.start) / Math.max(1, arr.length);
+                return {
+                  word,
+                  start: seg.start + idx * span,
+                  end: seg.start + (idx + 1) * span,
+                };
+              });
+      for (const w of words) {
+        const relMid = (w.start + w.end) / 2 - startTime;
+        const cutHere = approvedCuts.some(
+          (c) =>
+            c.type !== 'pause' &&
+            relMid >= c.originalStartSec - 0.02 &&
+            relMid <= c.originalEndSec + 0.02
+        );
+        if (!cutHere) cleanedWords.push(w.word);
+      }
+    }
+    return { originalText, cleanedText: cleanedWords.join(' ').trim() };
+  }, [cleanupTranscriptText, clipSegments, speechCleanup.changes, startTime, endTime]);
+
   if (loading) {
     return (
       <div className="flex h-[calc(100vh-56px)] items-center justify-center">
@@ -1099,7 +1299,8 @@ export function ClipEditorView({
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {talkingEdit && previewMode === 'live' && (
+          {(talkingEdit || speechCleanup.changes.some((c) => c.status === 'approved')) &&
+            previewMode === 'live' && (
             <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
               <button
                 type="button"
@@ -1441,7 +1642,7 @@ export function ClipEditorView({
                   )}
 
                   {/* Live Smart Graphics Overlay */}
-                  {!activeOpeningHook && activeGraphicItem && (
+                  {!motionGraphics.enabled && !activeOpeningHook && activeGraphicItem && (
                     <div
                       className="pointer-events-none absolute left-4 right-4 flex justify-center text-center"
                       style={{ top: `${Math.round(activeGraphicItem.y * 100)}%` }}
@@ -1577,7 +1778,7 @@ export function ClipEditorView({
                   )}
 
                   {/* Live Smart Graphics Overlay */}
-                  {!activeOpeningHook && activeGraphicItem && (
+                  {!motionGraphics.enabled && !activeOpeningHook && activeGraphicItem && (
                     <div
                       className="pointer-events-none absolute left-4 right-4 flex justify-center text-center"
                       style={{ top: `${Math.round(activeGraphicItem.y * 100)}%` }}
@@ -1698,6 +1899,34 @@ export function ClipEditorView({
                           ...nextPos,
                           autoFaceAvoidance: false,
                         },
+                      }))
+                    }
+                  />
+                )}
+
+              {/* Interactive AI Motion Graphics Live Preview Overlay */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                motionGraphics.enabled && (
+                  <MotionGraphicsPreviewOverlay
+                    config={motionGraphics}
+                    aspectRatio={aspectRatio}
+                    relPlayheadSec={relPlayheadSec}
+                    selectedElementId={selectedMotionId}
+                    interactive={inspectorTab === 'motion'}
+                    onSelectElement={(id) => {
+                      setSelectedMotionId(id);
+                      setInspectorTab('motion');
+                    }}
+                    onUpdateElementPosition={(id, nextPos) =>
+                      setMotionGraphics((prev) => ({
+                        ...prev,
+                        elements: prev.elements.map((el) =>
+                          el.id === id
+                            ? { ...el, position: { ...el.position, ...nextPos } }
+                            : el
+                        ),
                       }))
                     }
                   />
@@ -1987,6 +2216,77 @@ export function ClipEditorView({
                 </div>
               </div>
             )}
+
+            {speechCleanup.changes.length > 0 && (
+              <div className="space-y-1.5 border-t border-zinc-800/80 pt-3">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab('cleanup')}
+                    className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white"
+                  >
+                    <AudioLines className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>Speech Cleanup</span>
+                  </button>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    -{speechCleanup.stats.savedSec.toFixed(1)}s ·{' '}
+                    {speechCleanup.stats.removedPausesCount +
+                      speechCleanup.stats.removedFillersCount +
+                      speechCleanup.stats.removedBadTakesCount}{' '}
+                    cortes
+                  </span>
+                </div>
+                <div className="relative h-5 w-full overflow-hidden rounded border border-zinc-800/80 bg-[#09090B]">
+                  {speechCleanup.changes.map((c) => {
+                    const left = (c.originalStartSec / clipDuration) * 100;
+                    const width = Math.max(
+                      0.9,
+                      ((c.originalEndSec - c.originalStartSec) / clipDuration) * 100
+                    );
+                    const tone =
+                      c.status === 'approved'
+                        ? 'bg-red-500/70 hover:bg-red-400'
+                        : c.status === 'pending'
+                          ? 'bg-amber-500/75 hover:bg-amber-400'
+                          : 'bg-emerald-500/55 hover:bg-emerald-400';
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          seekToAbsolute(startTime + c.originalStartSec);
+                          setInspectorTab('cleanup');
+                        }}
+                        title={`${c.reason} (${c.originalStartSec.toFixed(1)}s–${c.originalEndSec.toFixed(1)}s)`}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        className={`absolute top-1 bottom-1 rounded-sm ${tone}`}
+                      />
+                    );
+                  })}
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                    style={{ left: `${relPlayhead}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <MotionGraphicsTimeline
+              config={motionGraphics}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedElementId={selectedMotionId}
+              onChange={(next) => {
+                setMotionGraphics(next);
+                setPreviewMode('live');
+                setCompareView('after');
+              }}
+              onSelectElement={(id) => {
+                setSelectedMotionId(id);
+                if (id) setInspectorTab('motion');
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+            />
           </div>
         </div>
 
@@ -1998,15 +2298,13 @@ export function ClipEditorView({
             className="hidden"
           />
           <div className="border-b border-zinc-800 p-3">
-            <div
-              className={`grid gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1 ${
-                talkingEdit ? 'grid-cols-5' : 'grid-cols-4'
-              }`}
-            >
+            <div className="flex items-center gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-[#09090B] p-1">
               {(
                 [
                   { id: 'trim', label: 'Recorte' },
                   { id: 'autohook', label: 'Auto Hook' },
+                  { id: 'motion', label: 'Motion' },
+                  { id: 'cleanup', label: 'Limpeza' },
                   ...(talkingEdit
                     ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
                     : []),
@@ -2018,7 +2316,7 @@ export function ClipEditorView({
                   key={tab.id}
                   type="button"
                   onClick={() => setInspectorTab(tab.id)}
-                  className={`rounded-md py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     inspectorTab === tab.id
                       ? 'bg-zinc-800 text-zinc-100'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -2615,6 +2913,100 @@ export function ClipEditorView({
                     Arraste a headline diretamente no vídeo acima para reposicionar ou ajuste pela barra lateral da caixa para redimensionar. Clique em Salvar ou Renderizar MP4 para aplicar no vídeo final.
                   </p>
                 )}
+              </div>
+            )}
+
+            {inspectorTab === 'motion' && (
+              <MotionGraphicsPanel
+                value={motionGraphics}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                selectedElementId={selectedMotionId}
+                analyzing={analyzingMotion}
+                onChange={(next) => {
+                  setMotionGraphics(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onSelectElement={setSelectedMotionId}
+                onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+                onAnalyzeWithAI={() => {
+                  if (!clip) return;
+                  setAnalyzingMotion(true);
+                  setError(null);
+                  void api.motionGraphics
+                    .analyzeClip(clip.id, { motionGraphics, preserveManual: true })
+                    .then((res) => {
+                      setClip(res.clip);
+                      const nextCfg = buildClientMotionGraphicsConfig(res.motionGraphics);
+                      setMotionGraphics(nextCfg);
+                      setSelectedMotionId(nextCfg.elements[0]?.id ?? null);
+                      setPreviewMode('live');
+                      setCompareView('after');
+                      onClipUpdated();
+                    })
+                    .catch((err) =>
+                      setError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Erro ao analisar conteúdo para Motion Graphics.'
+                      )
+                    )
+                    .finally(() => setAnalyzingMotion(false));
+                }}
+              />
+            )}
+
+            {inspectorTab === 'cleanup' && (
+              <div className="space-y-5">
+                <SpeechCleanupPanel
+                  value={speechCleanup}
+                  hasAudio={Boolean(media.hasAudio)}
+                  applying={applyingCleanup}
+                  progressPct={cleanupProgressPct}
+                  progressMessage={cleanupProgressMsg}
+                  onChange={(next) => {
+                    setSpeechCleanup(next);
+                    setPreviewMode('live');
+                  }}
+                  onApplyCleanup={() => void handleApplySpeechCleanup()}
+                />
+
+                <SpeechCleanupReviewEditor
+                  config={speechCleanup}
+                  originalText={computedCleanupTexts.originalText}
+                  cleanedText={computedCleanupTexts.cleanedText}
+                  loadingAction={loadingCleanupAction}
+                  onPerformAction={(action, changeIds) =>
+                    void handleSpeechCleanupAction(action, changeIds)
+                  }
+                  onPlayOriginalAt={(relSec) => {
+                    setPreviewMode('live');
+                    setCompareView('before');
+                    seekToAbsolute(startTime + relSec);
+                    void videoRef.current?.play().catch(() => undefined);
+                    if (
+                      bottomVideoRef.current &&
+                      (framingMode === 'split_screen' || framingMode === 'smart_layout')
+                    ) {
+                      bottomVideoRef.current.currentTime = startTime + relSec;
+                      void bottomVideoRef.current.play().catch(() => undefined);
+                    }
+                  }}
+                  onPlayCleanedAt={(relSec) => {
+                    setPreviewMode('live');
+                    setCompareView('after');
+                    seekToAbsolute(startTime + relSec);
+                    void videoRef.current?.play().catch(() => undefined);
+                    if (
+                      bottomVideoRef.current &&
+                      (framingMode === 'split_screen' || framingMode === 'smart_layout')
+                    ) {
+                      bottomVideoRef.current.currentTime = startTime + relSec;
+                      void bottomVideoRef.current.play().catch(() => undefined);
+                    }
+                  }}
+                />
               </div>
             )}
 
@@ -3966,9 +4358,27 @@ export function ClipEditorView({
 
             {inspectorTab === 'transcript' && (
               <div className="space-y-3">
-                <p className="text-xs text-zinc-400">
-                  Corrija qualquer palavra abaixo e clique em Renderizar MP4 para atualizar as legendas do corte.
-                </p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-zinc-400">
+                    Corrija qualquer palavra abaixo e clique em Renderizar MP4 para atualizar as legendas do corte.
+                  </p>
+                  {speechCleanup.changes.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 whitespace-nowrap shrink-0 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={speechCleanup.hideChangesInTranscript}
+                        onChange={(e) =>
+                          setSpeechCleanup((prev) => ({
+                            ...prev,
+                            hideChangesInTranscript: e.target.checked,
+                          }))
+                        }
+                        className="h-3.5 w-3.5 accent-indigo-500"
+                      />
+                      <span>Ocultar alterações</span>
+                    </label>
+                  )}
+                </div>
 
                 {clipSegments.length === 0 ? (
                   <p className="text-xs text-zinc-500 py-4">
@@ -3976,35 +4386,97 @@ export function ClipEditorView({
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {clipSegments.map((seg) => (
-                      <div
-                        key={seg.id}
-                        className="rounded-lg border border-zinc-800 bg-[#09090B] p-3 space-y-1.5"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => seekToAbsolute(seg.start)}
-                          className="font-mono text-[11px] text-indigo-400 hover:text-indigo-300 tabular-nums"
+                    {clipSegments.map((seg) => {
+                      const relSegStart = Math.max(0, seg.start - startTime);
+                      const relSegEnd = Math.min(clipDuration, seg.end - startTime);
+                      const segChanges =
+                        !speechCleanup.hideChangesInTranscript &&
+                        speechCleanup.changes.length > 0
+                          ? speechCleanup.changes.filter(
+                              (c) =>
+                                c.originalEndSec >= relSegStart - 0.1 &&
+                                c.originalStartSec <= relSegEnd + 0.1
+                            )
+                          : [];
+                      return (
+                        <div
+                          key={seg.id}
+                          className="rounded-lg border border-zinc-800 bg-[#09090B] p-3 space-y-2"
                         >
-                          {formatTimecode(seg.start)} – {formatTimecode(seg.end)}
-                        </button>
-                        <textarea
-                          rows={2}
-                          value={seg.text}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSegments((prev) =>
-                              prev.map((item) =>
-                                item.id === seg.id
-                                  ? { ...item, text: val }
-                                  : item
-                              )
-                            );
-                          }}
-                          className="w-full rounded bg-transparent text-xs text-zinc-200 focus:outline-none resize-none"
-                        />
-                      </div>
-                    ))}
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => seekToAbsolute(seg.start)}
+                              className="font-mono text-[11px] text-indigo-400 hover:text-indigo-300 tabular-nums"
+                            >
+                              {formatTimecode(seg.start)} – {formatTimecode(seg.end)}
+                            </button>
+                            {segChanges.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setInspectorTab('cleanup')}
+                                className="text-[10px] font-medium text-zinc-400 hover:text-zinc-200 tabular-nums"
+                              >
+                                {segChanges.length} alteração(ões) de fala
+                              </button>
+                            )}
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={seg.text}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setSegments((prev) =>
+                                prev.map((item) =>
+                                  item.id === seg.id
+                                    ? { ...item, text: val }
+                                    : item
+                                )
+                              );
+                            }}
+                            className="w-full rounded bg-transparent text-xs text-zinc-200 focus:outline-none resize-none"
+                          />
+                          {segChanges.length > 0 && (
+                            <div className="space-y-1 border-t border-zinc-800/80 pt-2">
+                              {segChanges.map((ch) => (
+                                <div
+                                  key={ch.id}
+                                  className="flex items-center justify-between gap-2 rounded border border-zinc-800 bg-[#141416] px-2 py-1 text-[11px]"
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {ch.status === 'approved' ? (
+                                      <Trash2 className="h-3 w-3 shrink-0 text-red-400" />
+                                    ) : ch.status === 'pending' ? (
+                                      <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
+                                    ) : (
+                                      <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-400" />
+                                    )}
+                                    <span
+                                      className={`truncate ${
+                                        ch.status === 'approved'
+                                          ? 'line-through text-zinc-400'
+                                          : 'text-zinc-200'
+                                      }`}
+                                    >
+                                      {ch.originalText || ch.reason}
+                                    </span>
+                                  </div>
+                                  <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                                    {ch.status === 'approved'
+                                      ? 'Removido'
+                                      : ch.status === 'pending'
+                                        ? 'Pendente'
+                                        : ch.status === 'restored'
+                                          ? 'Restaurado'
+                                          : 'Preservado'}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

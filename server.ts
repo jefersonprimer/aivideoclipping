@@ -36,6 +36,7 @@ import type {
   LongVideoDurationPreset,
   LongVideoMomentCategory,
   MediaFile,
+  MotionGraphicsConfig,
   ProcessOptions,
   Project,
   SmartCropMode,
@@ -80,6 +81,27 @@ import {
   computeHookPreviewPlan,
   extractHookIntroFrame,
 } from './server/autohook/HookPreviewRenderer.ts';
+import {
+  MOTION_TEMPLATES,
+  sanitizeMotionGraphicsConfig,
+} from './server/motiongraphics/MotionTemplateEngine.ts';
+import {
+  computeMotionPreviewPlan,
+  prepareMotionGraphicsForClip,
+} from './server/motiongraphics/MotionGraphicsRenderer.ts';
+import {
+  analyzeSpeechCleanupForClip,
+  type SpeechCleanupProgressEvent,
+} from './server/speechcleanup/SpeechCleanupAnalyzer.ts';
+import {
+  applySpeechCleanupAction,
+  buildTrackedTranscriptText,
+  createDefaultSpeechCleanupConfig,
+  syncTalkingEditFromSpeechCleanup,
+  type SpeechCleanupActionType,
+} from './server/speechcleanup/TranscriptChangeTracker.ts';
+import { transcribeMediaRangeWithCache } from './server/core/AudioTranscriptionService.ts';
+import type { SpeechCleanupConfig } from './server/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -946,6 +968,43 @@ async function bootstrap() {
       : undefined;
 
     const rawEnhancements = body.enhancements;
+    const rawSpeechCleanup = body.speechCleanup;
+    const speechCleanup: SpeechCleanupConfig | undefined =
+      rawSpeechCleanup || rawEnhancements?.speechCleanup
+        ? createDefaultSpeechCleanupConfig(Math.max(1, sourceEndTime - sourceStartTime), {
+            ...(rawSpeechCleanup ?? {}),
+            enabled:
+              typeof rawSpeechCleanup?.enabled === 'boolean'
+                ? rawSpeechCleanup.enabled
+                : Boolean(rawEnhancements?.speechCleanup),
+            shortenPauses:
+              typeof rawSpeechCleanup?.shortenPauses === 'boolean'
+                ? rawSpeechCleanup.shortenPauses
+                : rawEnhancements?.speechCleanupMode !== 'noise_only',
+            audioNoiseCleanup:
+              typeof rawSpeechCleanup?.audioNoiseCleanup === 'boolean'
+                ? rawSpeechCleanup.audioNoiseCleanup
+                : Boolean(rawEnhancements?.speechCleanup),
+            audioNoiseMode:
+              rawSpeechCleanup?.audioNoiseMode ??
+              (rawEnhancements?.speechCleanupMode === 'noise_only'
+                ? 'noise_only'
+                : 'pauses_and_noise'),
+          })
+        : undefined;
+
+    const rawMotion = body.motionGraphics;
+    const motionGraphics: MotionGraphicsConfig | undefined =
+      rawMotion || rawEnhancements?.motionGraphics
+        ? sanitizeMotionGraphicsConfig({
+            ...(rawMotion ?? {}),
+            enabled:
+              typeof rawMotion?.enabled === 'boolean'
+                ? rawMotion.enabled
+                : Boolean(rawEnhancements?.motionGraphics),
+          })
+        : undefined;
+
     const allowedTranslateLangs = new Set(['en-US', 'es-ES', 'pt-BR', 'fr-FR', 'de-DE', 'it-IT']);
     const dubLang =
       typeof rawEnhancements?.voiceDubbingLanguage === 'string' &&
@@ -958,31 +1017,37 @@ async function bootstrap() {
         ? rawEnhancements.captionTranslationLanguage
         : 'en-US';
 
-    const enhancements: EnhancementOptions | undefined = rawEnhancements
-      ? {
-          motionGraphics: Boolean(rawEnhancements.motionGraphics),
-          aiEmojis: Boolean(rawEnhancements.aiEmojis),
-          autoBroll: Boolean(rawEnhancements.autoBroll),
-          autoBrollMode:
-            rawEnhancements.autoBrollMode === 'ambient_frame'
-              ? ('ambient_frame' as AutoBrollMode)
-              : ('dynamic_cutaway' as AutoBrollMode),
-          speechCleanup: Boolean(rawEnhancements.speechCleanup),
-          speechCleanupMode:
-            rawEnhancements.speechCleanupMode === 'noise_only'
-              ? ('noise_only' as SpeechCleanupMode)
-              : ('pauses_and_noise' as SpeechCleanupMode),
-          enhanceAudio: Boolean(rawEnhancements.enhanceAudio),
-          autoSfx: Boolean(rawEnhancements.autoSfx),
-          autoZoom: Boolean(rawEnhancements.autoZoom),
-          autoTransitions: Boolean(rawEnhancements.autoTransitions),
-          autoColorCorrection: Boolean(rawEnhancements.autoColorCorrection),
-          voiceDubbing: Boolean(rawEnhancements.voiceDubbing && dubLang),
-          voiceDubbingLanguage: dubLang,
-          captionTranslation: Boolean(rawEnhancements.captionTranslation),
-          captionTranslationLanguage: capLang,
-        }
-      : undefined;
+    const enhancements: EnhancementOptions | undefined =
+      rawEnhancements || motionGraphics?.enabled || speechCleanup?.enabled
+        ? {
+            motionGraphics: Boolean(
+              rawEnhancements?.motionGraphics || motionGraphics?.enabled
+            ),
+            aiEmojis: Boolean(rawEnhancements?.aiEmojis),
+            autoBroll: Boolean(rawEnhancements?.autoBroll),
+            autoBrollMode:
+              rawEnhancements?.autoBrollMode === 'ambient_frame'
+                ? ('ambient_frame' as AutoBrollMode)
+                : ('dynamic_cutaway' as AutoBrollMode),
+            speechCleanup: Boolean(
+              rawEnhancements?.speechCleanup || speechCleanup?.enabled
+            ),
+            speechCleanupMode:
+              rawEnhancements?.speechCleanupMode === 'noise_only' ||
+              speechCleanup?.audioNoiseMode === 'noise_only'
+                ? ('noise_only' as SpeechCleanupMode)
+                : ('pauses_and_noise' as SpeechCleanupMode),
+            enhanceAudio: Boolean(rawEnhancements?.enhanceAudio),
+            autoSfx: Boolean(rawEnhancements?.autoSfx),
+            autoZoom: Boolean(rawEnhancements?.autoZoom),
+            autoTransitions: Boolean(rawEnhancements?.autoTransitions),
+            autoColorCorrection: Boolean(rawEnhancements?.autoColorCorrection),
+            voiceDubbing: Boolean(rawEnhancements?.voiceDubbing && dubLang),
+            voiceDubbingLanguage: dubLang,
+            captionTranslation: Boolean(rawEnhancements?.captionTranslation),
+            captionTranslationLanguage: capLang,
+          }
+        : undefined;
 
     const rawGaming = body.gaming;
     const allowedGamingCats = new Set<GamingMomentCategory>([
@@ -1317,6 +1382,8 @@ async function bootstrap() {
       longVideo,
       talkingEdit,
       autoHook,
+      motionGraphics,
+      speechCleanup,
       enhancements,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
@@ -1498,6 +1565,8 @@ async function bootstrap() {
       smartLayout?: SmartLayoutConfig;
       subtitleStyle?: Partial<SubtitleStyle>;
       autoHook?: Partial<AutoHookConfig>;
+      motionGraphics?: Partial<MotionGraphicsConfig>;
+      speechCleanup?: Partial<SpeechCleanupConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -1972,6 +2041,37 @@ async function bootstrap() {
       }
     }
 
+    if (body.motionGraphics && typeof body.motionGraphics === 'object') {
+      clip.motionGraphics = sanitizeMotionGraphicsConfig(
+        body.motionGraphics,
+        clip.motionGraphics
+      );
+      if (clip.enhancements) {
+        clip.enhancements.motionGraphics = clip.motionGraphics.enabled;
+      }
+    }
+
+    if (body.speechCleanup && typeof body.speechCleanup === 'object') {
+      const dur = Math.max(0.5, clip.endTime - clip.startTime);
+      clip.speechCleanup = createDefaultSpeechCleanupConfig(dur, {
+        ...(clip.speechCleanup ?? {}),
+        ...body.speechCleanup,
+        // Preserve existing change history if caller only updated UI toggles/settings
+        changes: Array.isArray(body.speechCleanup.changes)
+          ? body.speechCleanup.changes
+          : clip.speechCleanup?.changes ?? [],
+        undoStack: Array.isArray(body.speechCleanup.undoStack)
+          ? body.speechCleanup.undoStack
+          : clip.speechCleanup?.undoStack ?? [],
+        redoStack: Array.isArray(body.speechCleanup.redoStack)
+          ? body.speechCleanup.redoStack
+          : clip.speechCleanup?.redoStack ?? [],
+      });
+      if (clip.talkingEdit) {
+        syncTalkingEditFromSpeechCleanup(clip);
+      }
+    }
+
     clip.updatedAt = new Date().toISOString();
     db.commit();
     res.json({ clip });
@@ -2231,6 +2331,320 @@ async function bootstrap() {
             : 'Falha ao gerar pré-visualização instantânea do Auto Hook.',
       });
     }
+  });
+
+  app.get('/api/v1/motiongraphics/templates', (_req, res) => {
+    res.json({ templates: Object.values(MOTION_TEMPLATES) });
+  });
+
+  app.post('/api/v1/clips/:id/motiongraphics/analyze', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    try {
+      const transcript = state.transcripts.find(
+        (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+      );
+      const body = (req.body ?? {}) as {
+        motionGraphics?: Partial<MotionGraphicsConfig>;
+        preserveManual?: boolean;
+      };
+      const existing = clip.motionGraphics;
+      const mergedBase: Partial<MotionGraphicsConfig> = {
+        ...(existing ?? {}),
+        ...(body.motionGraphics ?? {}),
+        enabled: true,
+      };
+      const preserveManualElements =
+        body.preserveManual !== false && existing?.elements
+          ? existing.elements.filter((e) => e.position.manualOverride)
+          : [];
+
+      const prepared = prepareMotionGraphicsForClip({
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+        segments: transcript?.segments ?? [],
+        aspectRatio: clip.aspectRatio,
+        framingMode: clip.framingMode,
+        subtitleStyle: clip.subtitleStyle,
+        autoHook: clip.autoHook,
+        gamingMetadata: clip.gaming,
+        longVideoMetadata: clip.longVideo,
+        talkingMetadata: clip.talkingEdit,
+        baseConfig: mergedBase,
+        preserveManualElements,
+      });
+
+      clip.motionGraphics = prepared;
+      if (clip.enhancements) {
+        clip.enhancements.motionGraphics = prepared.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, motionGraphics: prepared });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao analisar conteúdo para Motion Graphics.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/motiongraphics/preview', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { motionGraphics?: Partial<MotionGraphicsConfig> };
+    const effective = sanitizeMotionGraphicsConfig(
+      body.motionGraphics ?? clip.motionGraphics ?? {},
+      clip.motionGraphics
+    );
+    const plan = computeMotionPreviewPlan({
+      motionGraphics: effective,
+      aspectRatio: clip.aspectRatio,
+      framingMode: clip.framingMode,
+      subtitlePosition: clip.subtitleStyle.position,
+    });
+    res.json({ plan });
+  });
+
+  // Speech Cleanup API: real-time progress SSE, AI apply cleanup & review actions (Accept/Reject/Undo/Redo/Restore)
+  const speechCleanupListeners = new Map<
+    string,
+    Set<(ev: SpeechCleanupProgressEvent & { clipId: string }) => void>
+  >();
+  const speechCleanupLatestProgress = new Map<
+    string,
+    SpeechCleanupProgressEvent & { clipId: string }
+  >();
+
+  const emitSpeechCleanupProgress = (
+    clipId: string,
+    ev: SpeechCleanupProgressEvent
+  ) => {
+    const payload = { ...ev, clipId };
+    speechCleanupLatestProgress.set(clipId, payload);
+    const subs = speechCleanupListeners.get(clipId);
+    if (subs) {
+      subs.forEach((cb) => cb(payload));
+    }
+  };
+
+  app.get('/api/v1/clips/:id/speechcleanup/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const latest = speechCleanupLatestProgress.get(clipId);
+    if (latest) {
+      res.write(`data: ${JSON.stringify(latest)}\n\n`);
+    }
+
+    let listeners = speechCleanupListeners.get(clipId);
+    if (!listeners) {
+      listeners = new Set();
+      speechCleanupListeners.set(clipId, listeners);
+    }
+    const handler = (ev: SpeechCleanupProgressEvent & { clipId: string }) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    };
+    listeners.add(handler);
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      listeners?.delete(handler);
+      if (listeners && listeners.size === 0) {
+        speechCleanupListeners.delete(clipId);
+      }
+    });
+  });
+
+  app.post('/api/v1/clips/:id/speechcleanup/apply', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const project = state.projects.find((p) => p.id === clip.projectId);
+
+    try {
+      const body = (req.body ?? {}) as { speechCleanup?: Partial<SpeechCleanupConfig> };
+      const originalPath = storage.getFilePath(media.relativePath);
+      const lang = project?.language || 'pt-BR';
+
+      emitSpeechCleanupProgress(clip.id, {
+        progressPct: 5,
+        stage: 'audio',
+        message: 'Verificando transcrição e preparando análise de fala...',
+      });
+
+      let transcript = state.transcripts.find(
+        (t) => t.projectId === clip.projectId && t.mediaId === media.id
+      );
+      const hasSegmentsInRange = Boolean(
+        transcript?.segments.some(
+          (s) => s.end > clip.startTime && s.start < clip.endTime
+        )
+      );
+
+      if (!hasSegmentsInRange && media.hasAudio && fs.existsSync(originalPath)) {
+        const ensured = await transcribeMediaRangeWithCache({
+          projectId: clip.projectId,
+          mediaId: media.id,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+          language: lang,
+          startTime: clip.startTime,
+          endTime: clip.endTime,
+        });
+        transcript = ensured.transcript;
+      }
+
+      const mergedSettings: Partial<SpeechCleanupConfig> = {
+        ...(clip.speechCleanup ?? {}),
+        ...(body.speechCleanup ?? {}),
+        enabled: true,
+      };
+
+      const analyzed = await analyzeSpeechCleanupForClip({
+        mediaPath: originalPath,
+        hasAudio: media.hasAudio,
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+        language: lang,
+        segments: transcript?.segments ?? [],
+        config: mergedSettings,
+        onProgress: (ev) => emitSpeechCleanupProgress(clip.id, ev),
+      });
+
+      clip.speechCleanup = analyzed;
+      if (clip.talkingEdit) {
+        syncTalkingEditFromSpeechCleanup(clip);
+      }
+      if (clip.enhancements) {
+        clip.enhancements.speechCleanup = analyzed.enabled;
+        clip.enhancements.speechCleanupMode = analyzed.audioNoiseMode;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      const transcriptText = buildTrackedTranscriptText({
+        segments: transcript?.segments ?? [],
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+        speechCleanup: analyzed,
+      });
+
+      res.json({
+        clip,
+        speechCleanup: analyzed,
+        transcriptText,
+      });
+    } catch (err) {
+      emitSpeechCleanupProgress(clip.id, {
+        progressPct: 0,
+        stage: 'done',
+        message: err instanceof Error ? err.message : 'Falha ao aplicar Speech Cleanup.',
+      });
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao analisar e aplicar limpeza de fala.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/speechcleanup/actions', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      action?: SpeechCleanupActionType;
+      changeIds?: string[];
+    };
+    const allowedActions = new Set<SpeechCleanupActionType>([
+      'approve',
+      'reject',
+      'restore',
+      'accept_all',
+      'reject_all',
+      'accept_selected',
+      'restore_original',
+      'undo',
+      'redo',
+    ]);
+    if (!body.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ error: 'Ação de limpeza de fala inválida.' });
+      return;
+    }
+
+    const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+    const current =
+      clip.speechCleanup ?? createDefaultSpeechCleanupConfig(clipDur, { enabled: false });
+
+    const updated = applySpeechCleanupAction({
+      config: current,
+      clipDurationSec: clipDur,
+      action: body.action,
+      changeIds: Array.isArray(body.changeIds) ? body.changeIds.map(String) : [],
+    });
+
+    clip.speechCleanup = updated;
+    if (clip.talkingEdit) {
+      syncTalkingEditFromSpeechCleanup(clip);
+    }
+    if (clip.enhancements) {
+      clip.enhancements.speechCleanup = updated.enabled;
+    }
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    const transcriptText = buildTrackedTranscriptText({
+      segments: transcript?.segments ?? [],
+      clipStart: clip.startTime,
+      clipEnd: clip.endTime,
+      speechCleanup: updated,
+    });
+
+    res.json({
+      clip,
+      speechCleanup: updated,
+      transcriptText,
+    });
   });
 
   app.post('/api/v1/clips/:id/detect-split-screen', async (req, res) => {

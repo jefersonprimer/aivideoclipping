@@ -188,8 +188,16 @@ export function detectFillersAndRepetitions(params: {
           !hasCommaOrPauseAround
       );
 
-      // Avoid chopping ultra-short mid-word articles like "é" unless isolated/hesitant
+      // Avoid chopping ultra-short mid-word articles like PT "é" or "um" unless isolated/hesitant
       if (norm === 'é' && !hasCommaOrPauseAround && words.length > 2) {
+        continue;
+      }
+      if (
+        norm === 'um' &&
+        !language.toLowerCase().startsWith('en') &&
+        !hasCommaOrPauseAround &&
+        words.length > 2
+      ) {
         continue;
       }
 

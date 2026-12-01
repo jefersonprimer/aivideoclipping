@@ -12,12 +12,15 @@ import type {
   GamingConfig,
   LongVideoConfig,
   MediaFile,
+  MotionGraphicsConfig,
+  MotionTemplateId,
   MusicLibraryTrack,
   ProcessingJob,
   Project,
   SmartCropMode,
   SplitScreenConfig,
   SmartLayoutConfig,
+  SpeechCleanupConfig,
   SubtitleStyle,
   TalkingEditClipMetadata,
   TalkingEditConfig,
@@ -144,6 +147,8 @@ export const api = {
         longVideo?: LongVideoConfig;
         talkingEdit?: TalkingEditConfig;
         autoHook?: AutoHookConfig;
+        motionGraphics?: MotionGraphicsConfig;
+        speechCleanup?: SpeechCleanupConfig;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
@@ -264,6 +269,8 @@ export const api = {
         smartLayout?: SmartLayoutConfig;
         subtitleStyle?: Partial<SubtitleStyle>;
         autoHook?: Partial<AutoHookConfig>;
+        motionGraphics?: Partial<MotionGraphicsConfig>;
+        speechCleanup?: Partial<SpeechCleanupConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -425,6 +432,111 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
+      }),
+  },
+
+  motionGraphics: {
+    listTemplates: () =>
+      request<{
+        templates: Array<{
+          id: MotionTemplateId;
+          name: string;
+          description: string;
+          primaryColor: string;
+          accentColor: string;
+        }>;
+      }>('/api/v1/motiongraphics/templates'),
+    analyzeClip: (
+      clipId: string,
+      payload?: { motionGraphics?: Partial<MotionGraphicsConfig>; preserveManual?: boolean }
+    ) =>
+      request<{ clip: Clip; motionGraphics: MotionGraphicsConfig }>(
+        `/api/v1/clips/${clipId}/motiongraphics/analyze`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload ?? {}),
+        }
+      ),
+    previewClip: (clipId: string, payload?: { motionGraphics?: Partial<MotionGraphicsConfig> }) =>
+      request<{
+        plan: {
+          enabled: boolean;
+          templateId: MotionTemplateId;
+          aspectRatio: AspectRatio;
+          activeCount: number;
+          elements: MotionGraphicsConfig['elements'];
+        };
+      }>(`/api/v1/clips/${clipId}/motiongraphics/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+  },
+
+  speechCleanup: {
+    subscribeProgress: (
+      clipId: string,
+      onProgress: (ev: {
+        progressPct: number;
+        stage: string;
+        message: string;
+        clipId: string;
+      }) => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/speechcleanup/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as {
+            progressPct: number;
+            stage: string;
+            message: string;
+            clipId: string;
+          };
+          onProgress(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      return () => source.close();
+    },
+    apply: (
+      clipId: string,
+      payload?: { speechCleanup?: Partial<SpeechCleanupConfig> }
+    ) =>
+      request<{
+        clip: Clip;
+        speechCleanup: SpeechCleanupConfig;
+        transcriptText: { originalText: string; cleanedText: string };
+      }>(`/api/v1/clips/${clipId}/speechcleanup/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'approve'
+          | 'reject'
+          | 'restore'
+          | 'accept_all'
+          | 'reject_all'
+          | 'accept_selected'
+          | 'restore_original'
+          | 'undo'
+          | 'redo';
+        changeIds?: string[];
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        speechCleanup: SpeechCleanupConfig;
+        transcriptText: { originalText: string; cleanedText: string };
+      }>(`/api/v1/clips/${clipId}/speechcleanup/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       }),
   },
 };

@@ -36,6 +36,14 @@ import { buildTalkingEditAssContent } from './talking/CaptionEngine.ts';
 import { renderTalkingEditVideo, resolveExportDimensions } from './talking/TalkingVideoRenderer.ts';
 import { prepareAutoHookForClip } from './autohook/AutoHookCompositionService.ts';
 import { sanitizeAutoHookConfig } from './autohook/HookTemplateEngine.ts';
+import { prepareMotionGraphicsForClip } from './motiongraphics/MotionGraphicsRenderer.ts';
+import { sanitizeMotionGraphicsConfig } from './motiongraphics/MotionTemplateEngine.ts';
+import { analyzeSpeechCleanupForClip } from './speechcleanup/SpeechCleanupAnalyzer.ts';
+import { remapTranscriptWithSpeechCleanup } from './speechcleanup/SpeechEditTimeline.ts';
+import {
+  createDefaultSpeechCleanupConfig,
+  syncTalkingEditFromSpeechCleanup,
+} from './speechcleanup/TranscriptChangeTracker.ts';
 import { db, storage } from './storage.ts';
 import type {
   AspectRatio,
@@ -49,6 +57,7 @@ import type {
   Project,
   SmartCropMode,
   SmartLayoutConfig,
+  SpeechCleanupConfig,
   SplitScreenConfig,
   TalkingEditClipMetadata,
   Transcript,
@@ -637,7 +646,77 @@ async function runPipeline(
         }
       }
 
-      createdClips.push({
+      const shouldPrepareMotion = Boolean(
+        options.motionGraphics?.enabled || options.enhancements?.motionGraphics
+      );
+      let preparedMotion = options.motionGraphics
+        ? sanitizeMotionGraphicsConfig(options.motionGraphics)
+        : undefined;
+      if (shouldPrepareMotion) {
+        try {
+          preparedMotion = prepareMotionGraphicsForClip({
+            clipStart: cand.start,
+            clipEnd: cand.end,
+            segments: transcript?.segments ?? [],
+            aspectRatio,
+            framingMode,
+            subtitleStyle: options.subtitleStyle,
+            autoHook: preparedAutoHook,
+            gamingMetadata: cand.gaming,
+            longVideoMetadata: cand.longVideo,
+            talkingMetadata: cand.talkingEdit,
+            baseConfig: {
+              ...(preparedMotion ?? {}),
+              enabled: true,
+            },
+          });
+        } catch (mgErr) {
+          console.warn(
+            'Preparação automática de Motion Graphics ignorada:',
+            mgErr instanceof Error ? mgErr.message : mgErr
+          );
+        }
+      }
+
+      let preparedSpeechCleanup: SpeechCleanupConfig | undefined = options.speechCleanup
+        ? createDefaultSpeechCleanupConfig(Math.max(0.5, cand.end - cand.start), options.speechCleanup)
+        : undefined;
+      const shouldPrepareSpeechCleanup = Boolean(
+        options.speechCleanup?.enabled || options.enhancements?.speechCleanup
+      );
+      if (shouldPrepareSpeechCleanup) {
+        try {
+          preparedSpeechCleanup = await analyzeSpeechCleanupForClip({
+            mediaPath: originalPath,
+            hasAudio: media.hasAudio,
+            clipStart: cand.start,
+            clipEnd: cand.end,
+            language: project.language || 'pt-BR',
+            segments: transcript?.segments ?? [],
+            config: {
+              ...(preparedSpeechCleanup ?? {}),
+              enabled: true,
+              shortenPauses:
+                options.speechCleanup?.shortenPauses ??
+                options.enhancements?.speechCleanupMode !== 'noise_only',
+              audioNoiseCleanup:
+                options.speechCleanup?.audioNoiseCleanup ??
+                Boolean(options.enhancements?.speechCleanup),
+              audioNoiseMode:
+                options.speechCleanup?.audioNoiseMode ??
+                options.enhancements?.speechCleanupMode ??
+                'pauses_and_noise',
+            },
+          });
+        } catch (scErr) {
+          console.warn(
+            'Preparação automática do Speech Cleanup ignorada:',
+            scErr instanceof Error ? scErr.message : scErr
+          );
+        }
+      }
+
+      const nextClip: Clip = {
         id,
         projectId: project.id,
         mediaId: media.id,
@@ -656,12 +735,18 @@ async function runPipeline(
         longVideo: cand.longVideo,
         talkingEdit: cand.talkingEdit,
         autoHook: preparedAutoHook,
+        motionGraphics: preparedMotion,
+        speechCleanup: preparedSpeechCleanup,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
         createdAt: now,
         updatedAt: now,
-      });
+      };
+      if (nextClip.talkingEdit && nextClip.speechCleanup) {
+        syncTalkingEditFromSpeechCleanup(nextClip);
+      }
+      createdClips.push(nextClip);
     }
 
     state.clips.push(...createdClips);
@@ -874,6 +959,7 @@ export async function renderClipAsset(
         graphics: clip.talkingEdit.graphics.items,
         keptIntervals,
         aiEmojis: clip.enhancements?.aiEmojis,
+        motionGraphics: clip.motionGraphics,
         widthOverride: exportDims.width,
         heightOverride: exportDims.height,
       });
@@ -897,10 +983,14 @@ export async function renderClipAsset(
         cropOffsetX: clip.cropOffsetX,
         splitScreen: clip.splitScreen,
         smartLayout: clip.smartLayout,
-        subtitleEnabled: clip.subtitleStyle.enabled || Boolean(hookConfigForRender?.enabled),
+        subtitleEnabled:
+          clip.subtitleStyle.enabled ||
+          Boolean(hookConfigForRender?.enabled) ||
+          Boolean(clip.motionGraphics?.enabled),
         subtitlePosition: clip.subtitleStyle.position,
         autoHook: hookConfigForRender,
         hookTitle: hookTextForRender,
+        motionGraphics: clip.motionGraphics,
         talkingEdit: clip.talkingEdit,
       });
 
@@ -922,15 +1012,31 @@ export async function renderClipAsset(
     }
 
     const effectiveHookTitle = clip.autoHook?.headlineText?.trim() || clip.title;
+    const scRemap = remapTranscriptWithSpeechCleanup({
+      segments: renderSegments,
+      clipStart: clip.startTime,
+      clipEnd: clip.endTime,
+      speechCleanup: clip.speechCleanup,
+    });
+    const effectiveEndTimeForAss = clip.startTime + scRemap.editedDuration;
+
     const assContent = generateAssContent(
-      renderSegments,
+      scRemap.segments,
       clip.subtitleStyle,
       clip.aspectRatio,
       clip.startTime,
-      clip.endTime,
+      effectiveEndTimeForAss,
       clip.autoHook,
       effectiveHookTitle,
-      clip.enhancements?.aiEmojis
+      clip.enhancements?.aiEmojis,
+      {
+        motionGraphics: clip.motionGraphics,
+        motionKeptIntervals:
+          clip.speechCleanup?.enabled &&
+          clip.speechCleanup.changes.some((c) => c.status === 'approved')
+            ? scRemap.keptIntervals
+            : undefined,
+      }
     );
     await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
 
@@ -983,10 +1089,16 @@ export async function renderClipAsset(
         splitScreen: clip.splitScreen,
         smartLayout: clip.smartLayout,
         adaptiveFraming,
-        subtitleEnabled: clip.subtitleStyle.enabled || Boolean(clip.autoHook?.enabled),
+        subtitleEnabled:
+          clip.subtitleStyle.enabled ||
+          Boolean(clip.autoHook?.enabled) ||
+          Boolean(clip.motionGraphics?.enabled),
         subtitlePosition: clip.subtitleStyle.position,
         autoHook: clip.autoHook,
         hookTitle: effectiveHookTitle,
+        motionGraphics: clip.motionGraphics,
+        speechCleanup: clip.speechCleanup,
+        speechKeptIntervals: scRemap.keptIntervals,
         enhancements: clip.enhancements,
         dubAudioPath,
       });
@@ -998,7 +1110,7 @@ export async function renderClipAsset(
 
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
     const thumbAbsPath = storage.getFilePath(thumbRelPath);
-    const midPoint = Math.max(0.2, (clip.endTime - clip.startTime) * 0.25);
+    const midPoint = Math.max(0.2, scRemap.editedDuration * 0.25);
     await extractThumbnail(clipAbsPath, thumbAbsPath, midPoint).catch(() => undefined);
 
     clip.relativeSubtitlePath = subRelPath;

@@ -2,6 +2,7 @@ import { generateAssContent, getTargetDimensions } from '../ffmpeg.ts';
 import type {
   AspectRatio,
   AutoHookConfig,
+  MotionGraphicsConfig,
   SubtitleStyle,
   TalkingGraphicElement,
   TranscriptSegment,
@@ -41,6 +42,7 @@ export function buildTalkingEditAssContent(params: {
   graphics?: TalkingGraphicElement[];
   keptIntervals: KeptIntervalMap[];
   aiEmojis?: boolean;
+  motionGraphics?: MotionGraphicsConfig;
   widthOverride?: number;
   heightOverride?: number;
 }): string {
@@ -54,6 +56,7 @@ export function buildTalkingEditAssContent(params: {
     graphics = [],
     keptIntervals,
     aiEmojis,
+    motionGraphics,
     widthOverride,
     heightOverride,
   } = params;
@@ -71,6 +74,8 @@ export function buildTalkingEditAssContent(params: {
       omitAutoHook: autoHook?.mode === 'visual_intro',
       widthOverride,
       heightOverride,
+      motionGraphics,
+      motionKeptIntervals: keptIntervals,
     }
   );
 

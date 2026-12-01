@@ -513,8 +513,254 @@ export interface AutoHookConfig {
   analysisSummary?: AutoHookAnalysisSummary;
 }
 
+export type MotionTemplateId =
+  | 'minimal'
+  | 'modern'
+  | 'bold'
+  | 'cinematic'
+  | 'podcast'
+  | 'tech'
+  | 'social_media';
+
+export type MotionIntensity = 'low' | 'medium' | 'high';
+
+export type MotionElementCategory =
+  | 'animated_text'
+  | 'dynamic_number'
+  | 'animated_icon'
+  | 'highlight'
+  | 'infographic';
+
+export type MotionAnimationType =
+  | 'fade_in'
+  | 'fade_out'
+  | 'slide_up'
+  | 'slide_down'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'scale_pop'
+  | 'bounce'
+  | 'typewriter'
+  | 'word_reveal'
+  | 'smooth_reveal'
+  | 'glitch';
+
+export type MotionIconId =
+  | 'money'
+  | 'tech'
+  | 'ai'
+  | 'speed'
+  | 'location'
+  | 'time'
+  | 'health'
+  | 'education'
+  | 'security'
+  | 'internet'
+  | 'energy'
+  | 'transport'
+  | 'growth'
+  | 'decline'
+  | 'question'
+  | 'alert'
+  | 'trophy'
+  | 'star'
+  | 'check';
+
+export type MotionHighlightShape =
+  | 'arrow'
+  | 'circle'
+  | 'rectangle'
+  | 'line'
+  | 'marker'
+  | 'underline'
+  | 'highlight_box'
+  | 'frame'
+  | 'pointer'
+  | 'glow';
+
+export type MotionInfographicType =
+  | 'bar_chart'
+  | 'percentage_chart'
+  | 'comparison'
+  | 'numeric_kpi'
+  | 'progress_bar'
+  | 'timeline'
+  | 'ranking'
+  | 'numbered_list'
+  | 'flow_diagram';
+
+export interface MotionGraphicsElementContent {
+  text: string;
+  secondaryText?: string;
+  numericStart?: number;
+  numericTarget?: number;
+  numericUnit?: string;
+  numericPrefix?: string;
+  numericSuffix?: string;
+  numericDecimals?: number;
+  progressPct?: number;
+  iconId?: MotionIconId;
+  highlightShape?: MotionHighlightShape;
+  infographicType?: MotionInfographicType;
+  bars?: Array<{ label: string; value: number; displayValue?: string }>;
+  listItems?: Array<{ label: string; value?: string }>;
+  comparisonLeft?: { label: string; value: string };
+  comparisonRight?: { label: string; value: string };
+}
+
+export interface MotionGraphicsElementPosition {
+  x: number;
+  y: number;
+  widthPct: number;
+  scale: number;
+  anchor?: 'center' | 'top' | 'bottom' | 'left' | 'right';
+  manualOverride?: boolean;
+  zoneReason?: string;
+}
+
+export interface MotionGraphicsElementAnimation {
+  entry: MotionAnimationType;
+  exit: MotionAnimationType;
+  speed: 'slow' | 'normal' | 'fast';
+  intensity: number;
+  entryMs: number;
+  exitMs: number;
+}
+
+export interface MotionGraphicsElementStyle {
+  templateId: MotionTemplateId;
+  primaryColor: string;
+  accentColor: string;
+  bgColor: string;
+  bgOpacity: number;
+  borderRadius: number;
+  fontSize: number;
+}
+
+export interface MotionGraphicsElement {
+  id: string;
+  category: MotionElementCategory;
+  subType: string;
+  contextTopic: string;
+  reason: string;
+  startSec: number;
+  endSec: number;
+  layer: number;
+  enabled: boolean;
+  content: MotionGraphicsElementContent;
+  position: MotionGraphicsElementPosition;
+  animation: MotionGraphicsElementAnimation;
+  style: MotionGraphicsElementStyle;
+}
+
+export interface MotionGraphicsAnalysisSummary {
+  mainTopics: string[];
+  detectedNumbersCount: number;
+  detectedEntitiesCount: number;
+  contentType: string;
+}
+
+export interface MotionGraphicsConfig {
+  enabled: boolean;
+  templateId: MotionTemplateId;
+  autoSelectTemplate?: boolean;
+  intensity: MotionIntensity;
+  enabledCategories: Record<MotionElementCategory, boolean>;
+  smartTiming: {
+    avoidOverlap: boolean;
+    maxConcurrent: number;
+  };
+  smartPlacement: {
+    avoidFaces: boolean;
+    avoidSubtitles: boolean;
+    preferredZone: 'auto' | 'top' | 'middle' | 'bottom' | 'sides';
+  };
+  elements: MotionGraphicsElement[];
+  analysisSummary?: MotionGraphicsAnalysisSummary;
+}
+
 export type AutoBrollMode = 'dynamic_cutaway' | 'ambient_frame';
 export type SpeechCleanupMode = 'pauses_and_noise' | 'noise_only';
+export type SpeechCleanupPauseMode = 'off' | 'light' | 'balanced' | 'aggressive';
+export type SpeechCleanupChangeType = 'pause' | 'filler' | 'bad_take';
+export type SpeechCleanupChangeStatus = 'approved' | 'rejected' | 'pending' | 'restored';
+
+export interface SpeechCleanupFillerCategories {
+  hesitations: boolean;
+  discourseMarkers: boolean;
+  repetitions: boolean;
+  falseStarts: boolean;
+}
+
+export interface SpeechCleanupChange {
+  id: string;
+  type: SpeechCleanupChangeType;
+  subType: string;
+  originalStartSec: number;
+  originalEndSec: number;
+  durationSec: number;
+  originalText: string;
+  resultingText: string;
+  reason: string;
+  confidence: number;
+  status: SpeechCleanupChangeStatus;
+  needsUserApproval: boolean;
+  protectedReason?: string;
+  segmentId?: string;
+  speaker?: string;
+  language?: string;
+}
+
+export interface SpeechCleanupSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  statuses: Record<string, SpeechCleanupChangeStatus>;
+}
+
+export interface SpeechKeptInterval {
+  sourceStart: number;
+  sourceEnd: number;
+  editedStart: number;
+  editedEnd: number;
+}
+
+export interface SpeechCleanupStats {
+  totalOriginalSec: number;
+  totalCleanedSec: number;
+  savedSec: number;
+  removedPausesCount: number;
+  removedFillersCount: number;
+  removedBadTakesCount: number;
+  pendingApprovalCount: number;
+  preservedCount: number;
+  overlapProtectedCount: number;
+  noisyAudioDetected: boolean;
+  audioBaselineDb?: number;
+}
+
+export interface SpeechCleanupConfig {
+  enabled: boolean;
+  shortenPauses: boolean;
+  pauseMode: SpeechCleanupPauseMode;
+  minSilenceSec: number;
+  softTransitions: boolean;
+  cleanFillerWords: boolean;
+  fillerCategories: SpeechCleanupFillerCategories;
+  removeBadTakes: boolean;
+  hideChangesInTranscript: boolean;
+  audioNoiseCleanup: boolean;
+  audioNoiseMode: SpeechCleanupMode;
+  changes: SpeechCleanupChange[];
+  keptIntervals: SpeechKeptInterval[];
+  stats: SpeechCleanupStats;
+  undoStack: SpeechCleanupSnapshot[];
+  redoStack: SpeechCleanupSnapshot[];
+  status: 'idle' | 'analyzing' | 'ready' | 'error';
+  progressPct?: number;
+  progressMessage?: string;
+  lastAppliedAt?: string;
+}
 
 export interface EnhancementOptions {
   motionGraphics: boolean;
@@ -640,6 +886,8 @@ export interface Clip {
   longVideo?: LongVideoClipMetadata;
   talkingEdit?: TalkingEditClipMetadata;
   autoHook?: AutoHookConfig;
+  motionGraphics?: MotionGraphicsConfig;
+  speechCleanup?: SpeechCleanupConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

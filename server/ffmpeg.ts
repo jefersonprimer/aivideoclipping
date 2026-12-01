@@ -12,6 +12,7 @@ import type {
   AutoHookConfig,
   EnhancementOptions,
   FramingMode,
+  MotionGraphicsConfig,
   SplitScreenConfig,
   SmartLayoutConfig,
   SubtitlePosition,
@@ -23,6 +24,15 @@ import {
   buildAutoHookVideoFilters,
   prependVisualIntroIfNeeded,
 } from './autohook/AutoHookCompositionService.ts';
+import { buildMotionGraphicsAssLayer } from './motiongraphics/MotionGraphicsRenderer.ts';
+import {
+  buildNonDestructiveCutConcatFilters,
+  buildSpeechCleanupAudioFilters,
+  resolveEffectiveKeptIntervals,
+} from './speechcleanup/SpeechCleanupRenderer.ts';
+import { mapSourceTimeToEditedTime } from './talking/SmartCutEngine.ts';
+import type { KeptIntervalMap } from './talking/SmartCutEngine.ts';
+import type { SpeechCleanupConfig, SpeechKeptInterval } from './types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -286,7 +296,13 @@ export function generateAssContent(
   autoHook?: AutoHookConfig,
   hookTitle?: string,
   aiEmojis?: boolean,
-  options?: { omitAutoHook?: boolean; widthOverride?: number; heightOverride?: number }
+  options?: {
+    omitAutoHook?: boolean;
+    widthOverride?: number;
+    heightOverride?: number;
+    motionGraphics?: MotionGraphicsConfig;
+    motionKeptIntervals?: KeptIntervalMap[];
+  }
 ): string {
   const baseDims = getTargetDimensions(aspectRatio);
   const width = options?.widthOverride ?? baseDims.width;
@@ -344,6 +360,19 @@ export function generateAssContent(
     subtitleEnabled: style.enabled,
   });
 
+  const motionLayer = buildMotionGraphicsAssLayer({
+    motionGraphics: options?.motionGraphics,
+    frameWidth: width,
+    frameHeight: height,
+    clipDurationSec: clipDuration,
+    fontFamily: style.fontFamily || 'DejaVu Sans',
+    keptIntervals: options?.motionKeptIntervals,
+  });
+
+  const extraStyles = [hookLayer.styleLine, ...motionLayer.styleLines]
+    .filter(Boolean)
+    .join('\n');
+
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${width}
@@ -354,13 +383,13 @@ WrapStyle: 2
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,${letterSpacing},0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
-${hookLayer.styleLine}
+${extraStyles}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
 
-  const lines: string[] = [...hookLayer.dialogues];
+  const lines: string[] = [...hookLayer.dialogues, ...motionLayer.dialogues];
 
   const animMode = style.animation ?? 'pop';
   const animTag =
@@ -472,13 +501,21 @@ export interface RenderClipParams {
   subtitlePosition?: SubtitlePosition;
   autoHook?: AutoHookConfig;
   hookTitle?: string;
+  motionGraphics?: MotionGraphicsConfig;
+  speechCleanup?: SpeechCleanupConfig;
+  speechKeptIntervals?: SpeechKeptInterval[];
   enhancements?: EnhancementOptions;
   dubAudioPath?: string;
 }
 
-function getAudioFilterList(enhancements?: EnhancementOptions): string[] {
+function getAudioFilterList(
+  enhancements?: EnhancementOptions,
+  speechCleanup?: SpeechCleanupConfig
+): string[] {
   const filters: string[] = [];
-  if (enhancements?.speechCleanup) {
+  if (speechCleanup?.enabled && speechCleanup.audioNoiseCleanup) {
+    filters.push(...buildSpeechCleanupAudioFilters(speechCleanup));
+  } else if (enhancements?.speechCleanup) {
     filters.push(
       enhancements.speechCleanupMode === 'noise_only'
         ? 'highpass=f=80,afftdn=nf=-18'
@@ -487,11 +524,17 @@ function getAudioFilterList(enhancements?: EnhancementOptions): string[] {
   }
   if (enhancements?.enhanceAudio) {
     filters.push('equalizer=f=200:t=q:w=1.2:g=2,equalizer=f=3200:t=q:w=1.4:g=3');
-    if (!enhancements?.speechCleanup || enhancements.speechCleanupMode === 'noise_only') {
+    if (
+      !speechCleanup?.audioNoiseCleanup &&
+      (!enhancements?.speechCleanup || enhancements.speechCleanupMode === 'noise_only')
+    ) {
       filters.push('acompressor=threshold=-18dB:ratio=2.5:attack=10:release=80');
     }
   }
-  if (enhancements?.speechCleanup || enhancements?.enhanceAudio) {
+  if (
+    !(speechCleanup?.enabled && speechCleanup.audioNoiseCleanup) &&
+    (enhancements?.speechCleanup || enhancements?.enhanceAudio)
+  ) {
     filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
   }
   return filters;
@@ -500,14 +543,17 @@ function getAudioFilterList(enhancements?: EnhancementOptions): string[] {
 function buildAudioGraphAndArgs(
   hasAudio: boolean,
   enhancements?: EnhancementOptions,
-  dubAudioPath?: string
+  dubAudioPath?: string,
+  speechCleanup?: SpeechCleanupConfig,
+  audioInLabel: string = '[0:a]'
 ): { extraInputArgs: string[]; extraFilterGraph: string[]; audioOutputArgs: string[] } {
   const hasDub = Boolean(dubAudioPath && fs.existsSync(dubAudioPath));
   if (!hasAudio && !hasDub) {
     return { extraInputArgs: [], extraFilterGraph: [], audioOutputArgs: ['-an'] };
   }
   const extraInputArgs = hasDub ? ['-i', dubAudioPath!] : [];
-  const audioFilters = getAudioFilterList(enhancements);
+  const audioFilters = getAudioFilterList(enhancements, speechCleanup);
+  const usingCustomLabel = audioInLabel !== '[0:a]';
 
   if (hasDub) {
     const extraFilterGraph: string[] = [];
@@ -515,8 +561,8 @@ function buildAudioGraphAndArgs(
     extraFilterGraph.push(`[1:a]aresample=44100,aformat=channel_layouts=stereo[dub_voice]`);
     if (hasAudio) {
       const origChain = audioFilters.length
-        ? `[0:a]${audioFilters.join(',')},volume=0.15[orig_bg]`
-        : `[0:a]volume=0.15[orig_bg]`;
+        ? `${audioInLabel}${audioFilters.join(',')},volume=0.15[orig_bg]`
+        : `${audioInLabel}volume=0.15[orig_bg]`;
       extraFilterGraph.push(origChain);
       extraFilterGraph.push(
         `[orig_bg][dub_voice]amix=inputs=2:duration=first:normalize=0[adub]`
@@ -541,14 +587,25 @@ function buildAudioGraphAndArgs(
 
   if (enhancements?.autoSfx) {
     const baseChain = audioFilters.length
-      ? `[0:a]${audioFilters.join(',')}[abase]`
-      : `[0:a]anull[abase]`;
+      ? `${audioInLabel}${audioFilters.join(',')}[abase]`
+      : `${audioInLabel}anull[abase]`;
     const extraFilterGraph = [
       baseChain,
       `aevalsrc='0.10*sin(2*PI*520*t)*exp(-4.5*t)+0.06*sin(2*PI*780*t)*exp(-6*t)':d=0.6:s=44100[sfx_raw]`,
       `[sfx_raw]afade=t=in:st=0:d=0.04,afade=t=out:st=0.25:d=0.35[sfx]`,
       `[abase][sfx]amix=inputs=2:duration=first:normalize=0[aout]`,
     ];
+    return {
+      extraInputArgs: [],
+      extraFilterGraph,
+      audioOutputArgs: ['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-shortest'],
+    };
+  }
+
+  if (usingCustomLabel) {
+    const extraFilterGraph = audioFilters.length
+      ? [`${audioInLabel}${audioFilters.join(',')}[aout]`]
+      : [`${audioInLabel}anull[aout]`];
     return {
       extraInputArgs: [],
       extraFilterGraph,
@@ -670,23 +727,45 @@ function buildPostVideoEffectsChain(
 
 async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveFraming: AdaptiveFramingPlan }): Promise<void> {
   const { originalPath, outClipPath, assPath, startTime, endTime, srcWidth, srcHeight, hasAudio, adaptiveFraming } = params;
-  const duration = Math.max(0.5, endTime - startTime);
-  const hasSubtitles = Boolean(params.subtitleEnabled && assPath && fs.existsSync(assPath));
-  const intervals = adaptiveFraming.intervals.length
+  const sourceDuration = Math.max(0.5, endTime - startTime);
+  const keptIntervals =
+    params.speechKeptIntervals && params.speechKeptIntervals.length > 0
+      ? params.speechKeptIntervals
+      : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const cutPlan = buildNonDestructiveCutConcatFilters({
+    hasAudio,
+    keptIntervals,
+    softTransitions: params.speechCleanup?.softTransitions ?? true,
+  });
+  const effectiveDuration = cutPlan.appliedCuts ? cutPlan.editedDurationSec : sourceDuration;
+  const vSourceLabel = cutPlan.appliedCuts ? '[vsc_cut]' : '[0:v]';
+  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : '[0:a]';
+
+  const hasSubtitles = Boolean(
+    (params.subtitleEnabled || params.motionGraphics?.enabled) && assPath && fs.existsSync(assPath)
+  );
+  const rawIntervals = adaptiveFraming.intervals.length
     ? adaptiveFraming.intervals
-    : [{ start: 0, end: duration, speakers: [] }];
-  const scenes = intervals.map((interval) => {
+    : [{ start: 0, end: sourceDuration, speakers: [] }];
+  const mappedIntervals = cutPlan.appliedCuts
+    ? rawIntervals.map((item) => ({
+        start: mapSourceTimeToEditedTime(item.start, keptIntervals),
+        end: mapSourceTimeToEditedTime(item.end, keptIntervals),
+        speakers: item.speakers,
+      }))
+    : rawIntervals;
+  const scenes = mappedIntervals.map((interval) => {
     const people = [...new Set(interval.speakers
       .map((speaker) => adaptiveFraming.speakerToPerson[speaker])
       .filter((personId): personId is string => Boolean(personId && adaptiveFraming.people[personId])))];
-    return { start: Math.max(0, interval.start), end: Math.min(duration, interval.end), people };
+    return { start: Math.max(0, interval.start), end: Math.min(effectiveDuration, interval.end), people };
   }).filter((scene) => scene.end - scene.start >= 0.04);
   if (!scenes.length) throw new Error('Não foi possível montar a linha do tempo de enquadramento por falante.');
 
   const branches = scenes.reduce((count, scene) => count + Math.max(1, scene.people.length), 0);
-  const filters: string[] = [];
+  const filters: string[] = [...cutPlan.filters];
   const sourceLabels = Array.from({ length: branches }, (_, index) => `[src${index}]`).join('');
-  filters.push(branches === 1 ? `[0:v]null${sourceLabels}` : `[0:v]split=${branches}${sourceLabels}`);
+  filters.push(branches === 1 ? `${vSourceLabel}null${sourceLabels}` : `${vSourceLabel}split=${branches}${sourceLabels}`);
   let branchIndex = 0;
   const sceneLabels: string[] = [];
 
@@ -732,7 +811,7 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       '[vout]',
       1080,
       1920,
-      duration,
+      effectiveDuration,
       assPath,
       hasSubtitles,
       params.enhancements,
@@ -745,10 +824,16 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       }
     )
   );
-  const audioPlan = buildAudioGraphAndArgs(hasAudio, params.enhancements, params.dubAudioPath);
+  const audioPlan = buildAudioGraphAndArgs(
+    hasAudio,
+    params.enhancements,
+    params.dubAudioPath,
+    params.speechCleanup,
+    aSourceLabel
+  );
   filters.push(...audioPlan.extraFilterGraph);
   const args = [
-    '-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+    '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
     ...audioPlan.extraInputArgs,
     '-filter_complex', filters.join(';'), '-map', '[vout]',
     ...audioPlan.audioOutputArgs,
@@ -778,8 +863,23 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   } = params;
 
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
-  const duration = Math.max(0.5, endTime - startTime);
-  const hasSubtitles = Boolean(subtitleEnabled && assPath && fs.existsSync(assPath));
+  const sourceDuration = Math.max(0.5, endTime - startTime);
+  const keptIntervals =
+    params.speechKeptIntervals && params.speechKeptIntervals.length > 0
+      ? params.speechKeptIntervals
+      : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const cutPlan = buildNonDestructiveCutConcatFilters({
+    hasAudio,
+    keptIntervals,
+    softTransitions: params.speechCleanup?.softTransitions ?? true,
+  });
+  const effectiveDuration = cutPlan.appliedCuts ? cutPlan.editedDurationSec : sourceDuration;
+  const vSourceLabel = cutPlan.appliedCuts ? '[vsc_cut]' : '[0:v]';
+  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : '[0:a]';
+
+  const hasSubtitles = Boolean(
+    (subtitleEnabled || params.motionGraphics?.enabled) && assPath && fs.existsSync(assPath)
+  );
 
   const hookCtx = {
     autoHook: params.autoHook,
@@ -798,8 +898,12 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     const config = params.smartLayout;
     if (!config?.intervals.length) throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
     const scenes = config.intervals.map((item) => ({
-      start: Math.max(0, item.start),
-      end: Math.min(duration, item.end),
+      start: cutPlan.appliedCuts
+        ? mapSourceTimeToEditedTime(Math.max(0, item.start), keptIntervals)
+        : Math.max(0, item.start),
+      end: cutPlan.appliedCuts
+        ? mapSourceTimeToEditedTime(Math.min(sourceDuration, item.end), keptIntervals)
+        : Math.min(sourceDuration, item.end),
       mode: item.mode,
       focus: item.focus,
     })).filter((item) => item.end - item.start >= 0.08).sort((a, b) => a.start - b.start);
@@ -817,7 +921,10 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     };
     const branches = scenes.reduce((sum, scene) => sum + (scene.mode === 'stacked' ? 2 : 1), 0);
     const labels = Array.from({ length: branches }, (_, i) => `[sl${i}]`).join('');
-    const filters: string[] = [branches === 1 ? `[0:v]null${labels}` : `[0:v]split=${branches}${labels}`];
+    const filters: string[] = [
+      ...cutPlan.filters,
+      branches === 1 ? `${vSourceLabel}null${labels}` : `${vSourceLabel}split=${branches}${labels}`,
+    ];
     const sceneLabels: string[] = [];
     let branch = 0;
     scenes.forEach((scene, index) => {
@@ -851,7 +958,6 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         const crop = cameraCrop(1080 / 720);
         filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:720:flags=lanczos,${trim},setsar=1${camLabel}`);
         const contentLabel = `[slcontent${index}]`;
-        // A broad 9:10 crop keeps more gameplay/context visible in the lower panel, centered around detected action focus.
         const contentW = Math.max(2, Math.min(srcWidth - (srcWidth % 2), Math.floor(Math.min(srcWidth, srcHeight * 0.9) / 2) * 2));
         const contentH = Math.max(2, Math.min(srcHeight - (srcHeight % 2), Math.floor(contentW / 0.9 / 2) * 2));
         const fx = Math.max(0, Math.min(1, scene.focus?.x ?? 0.5));
@@ -866,12 +972,12 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     });
     filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[slconcat]`);
     filters.push(
-      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' })
+      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' })
     );
-    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
     filters.push(...audioPlan.extraFilterGraph);
     const args = [
-      '-y', '-ss', String(Math.max(0, startTime)), '-t', String(duration), '-i', originalPath,
+      '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
       ...audioPlan.extraInputArgs,
       '-filter_complex', filters.join(';'), '-map', '[vout]',
       ...audioPlan.audioOutputArgs,
@@ -882,7 +988,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     renderedOutW = 1080;
     renderedOutH = 1920;
     if (params.adaptiveFraming) {
-      await renderAdaptiveSpeakerVideo({ ...params, adaptiveFraming: params.adaptiveFraming });
+      await renderAdaptiveSpeakerVideo({ ...params, adaptiveFraming: params.adaptiveFraming, speechKeptIntervals: keptIntervals });
     } else {
       const config = splitScreen ?? createDefaultSplitScreenConfig();
       const topPerson = config.swapPositions ? config.bottom : config.top;
@@ -891,13 +997,14 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
       const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
 
-      const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
+      const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
       const filterComplex = [
-        `[0:v]split=2[s_top][s_bot]`,
+        ...cutPlan.filters,
+        `${vSourceLabel}split=2[s_top][s_bot]`,
         `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
         `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
         `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
-        ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, duration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' }),
+        ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' }),
         ...audioPlan.extraFilterGraph,
       ].join(';');
 
@@ -906,7 +1013,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         '-ss',
         String(Math.max(0, startTime)),
         '-t',
-        String(duration),
+        String(sourceDuration),
         '-i',
         originalPath,
         ...audioPlan.extraInputArgs,
@@ -961,21 +1068,21 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       cropY = Math.round((srcHeight - cropH) / 2);
     }
 
-    const baseFilter = `[0:v]crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
-    const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, duration, assPath, hasSubtitles, enhancements, hookCtx);
-    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath);
+    const baseFilter = `${vSourceLabel}crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
+    const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, effectiveDuration, assPath, hasSubtitles, enhancements, hookCtx);
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
 
     const args = [
       '-y',
       '-ss',
       String(Math.max(0, startTime)),
       '-t',
-      String(duration),
+      String(sourceDuration),
       '-i',
       originalPath,
       ...audioPlan.extraInputArgs,
       '-filter_complex',
-      [baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
+      [...cutPlan.filters, baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
       '-map',
       '[vout]',
       ...audioPlan.audioOutputArgs,

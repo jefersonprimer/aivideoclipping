@@ -9,6 +9,7 @@ import type {
   AspectRatio,
   AutoHookConfig,
   FramingMode,
+  MotionGraphicsConfig,
   SmartLayoutConfig,
   SplitScreenConfig,
   SubtitlePosition,
@@ -84,6 +85,7 @@ export interface RenderTalkingClipParams {
   subtitlePosition?: SubtitlePosition;
   autoHook?: AutoHookConfig;
   hookTitle?: string;
+  motionGraphics?: MotionGraphicsConfig;
   talkingEdit: TalkingEditClipMetadata;
 }
 
@@ -404,7 +406,11 @@ export async function renderTalkingEditVideo(
     params.autoHook?.enabled && params.autoHook.mode !== 'visual_intro'
   );
   const hasAss = Boolean(
-    (subtitleEnabled || talkingEdit.graphics.enabled || talkingEdit.hooks.enabled || needsHookVideoBg) &&
+    (subtitleEnabled ||
+      talkingEdit.graphics.enabled ||
+      talkingEdit.hooks.enabled ||
+      Boolean(params.motionGraphics?.enabled) ||
+      needsHookVideoBg) &&
       assPath &&
       fs.existsSync(assPath)
   );
