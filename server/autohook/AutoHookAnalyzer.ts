@@ -258,7 +258,7 @@ export async function analyzeClipForAutoHook(params: {
       ? capitalizeFirst(keywords[0])
       : moduleHint === 'gaming'
         ? 'Momento decisivo de gameplay'
-        : understanding.summary.slice(0, 64) || 'Destaque principal do vídeo';
+        : 'Destaque principal do vídeo';
 
   const tone =
     moduleHint === 'gaming'
@@ -273,8 +273,9 @@ export async function analyzeClipForAutoHook(params: {
 
   const summary =
     topHook?.text.slice(0, 140) ||
-    understanding.summary ||
-    'Trecho selecionado pela combinação de fala, emoção vocal e dinamismo visual.';
+    (keywords.length
+      ? `Destaques sobre ${keywords.slice(0, 3).join(', ')}.`
+      : 'Trecho selecionado pela combinação de fala, emoção vocal e dinamismo visual.');
 
   return {
     mainTopic,

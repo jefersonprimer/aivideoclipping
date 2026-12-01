@@ -620,7 +620,7 @@ async function runPipeline(
             hasAudio: media.hasAudio,
             startTime: cand.start,
             endTime: cand.end,
-            segments: transcript.segments,
+            segments: transcript?.segments ?? [],
             aspectRatio,
             framingMode,
             subtitlePosition: options.subtitleStyle.position,
