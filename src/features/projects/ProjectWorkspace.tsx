@@ -67,7 +67,21 @@ import {
   createDefaultClientEnhanceAudioConfig,
   NOISE_INTENSITY_OPTIONS,
 } from '../enhanceaudio/enhanceAudioPresets';
-import type { EnhanceAudioNoiseIntensity } from '../../types/studio';
+import {
+  AUTO_SFX_STYLE_OPTIONS,
+  createDefaultClientAutoSfxConfig,
+} from '../autosfx/autoSfxPresets';
+import {
+  AUTO_ZOOM_INTENSITY_OPTIONS,
+  AUTO_ZOOM_STYLE_OPTIONS,
+  createDefaultClientAutoZoomConfig,
+} from '../autozoom/autoZoomPresets';
+import type {
+  AutoSfxStyle,
+  AutoZoomIntensity,
+  AutoZoomStyle,
+  EnhanceAudioNoiseIntensity,
+} from '../../types/studio';
 import { AutoHookPanel } from '../autohook/AutoHookPanel';
 import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
 import {
@@ -420,7 +434,15 @@ export function ProjectWorkspace({
   const [enhanceAudioNoiseIntensity, setEnhanceAudioNoiseIntensity] =
     useState<EnhanceAudioNoiseIntensity>('medium');
   const [autoSfx, setAutoSfx] = useState(false);
+  const [autoSfxStyle, setAutoSfxStyle] = useState<AutoSfxStyle>('balanced');
+  const [autoSfxIntensity, setAutoSfxIntensity] = useState(60);
   const [autoZoom, setAutoZoom] = useState(false);
+  const [autoZoomStyle, setAutoZoomStyle] = useState<AutoZoomStyle>('gentle');
+  const [autoZoomIntensity, setAutoZoomIntensity] =
+    useState<AutoZoomIntensity>('balanced');
+  const [autoZoomFaceTracking, setAutoZoomFaceTracking] = useState(true);
+  const [autoZoomSpeakerFocus, setAutoZoomSpeakerFocus] = useState(true);
+  const [autoZoomMinGapSec, setAutoZoomMinGapSec] = useState(3.2);
   const [autoTransitions, setAutoTransitions] = useState(false);
   const [autoColorCorrection, setAutoColorCorrection] = useState(false);
   const [voiceDubbing, setVoiceDubbing] = useState(false);
@@ -1022,6 +1044,24 @@ export function ProjectWorkspace({
                 noiseIntensity: enhanceAudioNoiseIntensity,
               })
             : undefined,
+        autoSfx:
+          autoSfx && Boolean(media?.hasAudio)
+            ? createDefaultClientAutoSfxConfig({
+                enabled: true,
+                style: autoSfxStyle,
+                intensity: autoSfxIntensity,
+              })
+            : undefined,
+        autoZoom: autoZoom
+          ? createDefaultClientAutoZoomConfig({
+              enabled: true,
+              style: autoZoomStyle,
+              intensity: autoZoomIntensity,
+              faceTracking: autoZoomFaceTracking,
+              smartSpeakerFocus: autoZoomSpeakerFocus,
+              minTimeBetweenZoomsSec: autoZoomMinGapSec,
+            })
+          : undefined,
         enhancements: {
           motionGraphics: motionGraphicsConfig.enabled,
           aiEmojis: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
@@ -4007,28 +4047,68 @@ export function ProjectWorkspace({
                     </div>
 
                     {/* Auto SFX */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            autoSfx && media.hasAudio
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <Wand2 className="h-4 w-4" />
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              autoSfx && media.hasAudio
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <Wand2 className="h-4 w-4" />
+                          </div>
+                          <span className="text-sm font-medium text-zinc-100">
+                            Auto SFX
+                          </span>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Auto SFX
-                        </span>
+
+                        <SwitchToggle
+                          checked={autoSfx && Boolean(media.hasAudio)}
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => setAutoSfx(next)}
+                          label="Ativar Auto SFX"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={autoSfx && Boolean(media.hasAudio)}
-                        disabled={isJobRunning || !media.hasAudio}
-                        onChange={(next) => setAutoSfx(next)}
-                        label="Ativar Auto SFX"
-                      />
+                      {autoSfx && media.hasAudio && (
+                        <div className="ml-11 space-y-2">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {AUTO_SFX_STYLE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => setAutoSfxStyle(opt.id)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  autoSfxStyle === opt.id
+                                    ? 'border-white bg-white text-zinc-950'
+                                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                            <span className="whitespace-nowrap">Intensidade</span>
+                            <input
+                              type="range"
+                              min={10}
+                              max={100}
+                              step={5}
+                              disabled={isJobRunning}
+                              value={autoSfxIntensity}
+                              onChange={(e) => setAutoSfxIntensity(Number(e.target.value))}
+                              className="flex-1 accent-white cursor-pointer"
+                            />
+                            <span className="font-mono text-zinc-200 tabular-nums w-8 text-right">
+                              {autoSfxIntensity}%
+                            </span>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -4037,28 +4117,115 @@ export function ProjectWorkspace({
                     <p className="text-xs font-medium text-zinc-400">Aparência</p>
 
                     {/* Auto Zoom */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            autoZoom
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <ZoomIn className="h-4 w-4" />
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              autoZoom
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <ZoomIn className="h-4 w-4" />
+                          </div>
+                          <div>
+                            <span className="text-sm font-medium text-zinc-100">
+                              Auto Zoom
+                            </span>
+                            <p className="text-[11px] text-zinc-400">
+                              Zoom inteligente com rastreamento facial e Ease-In-Out
+                            </p>
+                          </div>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Auto Zoom
-                        </span>
+
+                        <SwitchToggle
+                          checked={autoZoom}
+                          disabled={isJobRunning}
+                          onChange={(next) => setAutoZoom(next)}
+                          label="Ativar Auto Zoom"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={autoZoom}
-                        disabled={isJobRunning}
-                        onChange={(next) => setAutoZoom(next)}
-                        label="Ativar Auto Zoom"
-                      />
+                      {autoZoom && (
+                        <div className="ml-11 space-y-2.5">
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {AUTO_ZOOM_INTENSITY_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => setAutoZoomIntensity(opt.id)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  autoZoomIntensity === opt.id
+                                    ? 'border-white bg-white text-zinc-950'
+                                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                                }`}
+                              >
+                                {opt.label} ({opt.rangeLabel})
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {AUTO_ZOOM_STYLE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isJobRunning}
+                                onClick={() => setAutoZoomStyle(opt.id)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  autoZoomStyle === opt.id
+                                    ? 'border-white bg-white text-zinc-950'
+                                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                            <span className="whitespace-nowrap">Intervalo mínimo</span>
+                            <input
+                              type="range"
+                              min={1.5}
+                              max={8.0}
+                              step={0.1}
+                              disabled={isJobRunning}
+                              value={autoZoomMinGapSec}
+                              onChange={(e) => setAutoZoomMinGapSec(Number(e.target.value))}
+                              className="flex-1 accent-white cursor-pointer"
+                            />
+                            <span className="font-mono text-zinc-200 tabular-nums w-10 text-right">
+                              {autoZoomMinGapSec.toFixed(1)}s
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 text-[11px] text-zinc-300">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={autoZoomFaceTracking}
+                                disabled={isJobRunning}
+                                onChange={(e) => setAutoZoomFaceTracking(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-white"
+                              />
+                              <span>Rastreamento facial</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={autoZoomSpeakerFocus}
+                                disabled={isJobRunning}
+                                onChange={(e) => setAutoZoomSpeakerFocus(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-white"
+                              />
+                              <span>Foco no falante ativo</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Auto transitions */}

@@ -7,6 +7,17 @@ import type {
   AutoHookPlacement,
   AutoHookStyleId,
   AutoHookSuggestion,
+  AutoSfxConfig,
+  AutoSfxEvent,
+  AutoSfxProgressEvent,
+  AutoTransitionConfig,
+  AutoTransitionEvent,
+  AutoTransitionProgressEvent,
+  AutoTransitionType,
+  AutoZoomConfig,
+  AutoZoomKeyframe,
+  AutoZoomMovementType,
+  AutoZoomProgressEvent,
   Clip,
   EnhanceAudioConfig,
   EnhanceAudioProgressEvent,
@@ -21,6 +32,8 @@ import type {
   MusicLibraryTrack,
   ProcessingJob,
   Project,
+  SfxCategory,
+  SfxLibraryItem,
   SmartCropMode,
   SplitScreenConfig,
   SmartLayoutConfig,
@@ -31,6 +44,8 @@ import type {
   Transcript,
   TranscriptSegment,
 } from '../types/studio';
+
+export type SfxLibraryClientItem = SfxLibraryItem & { url: string };
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -155,6 +170,9 @@ export const api = {
         speechCleanup?: SpeechCleanupConfig;
         aiEmojiConfig?: Partial<AiEmojiConfig>;
         enhanceAudio?: Partial<EnhanceAudioConfig>;
+        autoSfx?: Partial<AutoSfxConfig>;
+        autoZoom?: Partial<AutoZoomConfig>;
+        autoTransitions?: Partial<AutoTransitionConfig>;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
@@ -279,6 +297,9 @@ export const api = {
         speechCleanup?: Partial<SpeechCleanupConfig>;
         aiEmojiConfig?: Partial<AiEmojiConfig>;
         enhanceAudio?: Partial<EnhanceAudioConfig>;
+        autoSfx?: Partial<AutoSfxConfig>;
+        autoZoom?: Partial<AutoZoomConfig>;
+        autoTransitions?: Partial<AutoTransitionConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -644,6 +665,301 @@ export const api = {
       }),
     getStreamUrl: (clipId: string, cacheHash?: string) =>
       `/api/v1/clips/${clipId}/enhance-audio/stream${cacheHash ? `?v=${encodeURIComponent(cacheHash)}` : ''}`,
+  },
+
+  sfx: {
+    listLibrary: (category?: SfxCategory) =>
+      request<{ items: SfxLibraryClientItem[] }>(
+        `/api/v1/sfx/library${category ? `?category=${encodeURIComponent(category)}` : ''}`
+      ),
+    upload: async (
+      file: File,
+      category: SfxCategory
+    ): Promise<{ item: SfxLibraryClientItem | null }> => {
+      const formData = new FormData();
+      formData.append('audio', file);
+      const res = await fetch(
+        `/api/v1/sfx/upload?category=${encodeURIComponent(category)}`,
+        {
+          method: 'POST',
+          body: formData,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        item?: SfxLibraryClientItem | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Erro ao enviar efeito sonoro (${res.status})`);
+      }
+      return { item: data.item ?? null };
+    },
+  },
+
+  autoSfx: {
+    subscribeProgress: (
+      clipId: string,
+      onUpdate: (event: AutoSfxProgressEvent) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/auto-sfx/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as AutoSfxProgressEvent;
+          onUpdate(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        autoSfx?: Partial<AutoSfxConfig>;
+        reuseAnalysis?: boolean;
+        applyImmediately?: boolean;
+        seed?: number;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoSfx: AutoSfxConfig;
+        reusedAnalysis?: boolean;
+        cancelled?: boolean;
+      }>(`/api/v1/clips/${clipId}/auto-sfx/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        autoSfx: AutoSfxConfig;
+      }>(`/api/v1/clips/${clipId}/auto-sfx/cancel`, {
+        method: 'POST',
+      }),
+    preview: (
+      clipId: string,
+      payload?: {
+        autoSfx?: Partial<AutoSfxConfig>;
+        events?: AutoSfxEvent[];
+      }
+    ) =>
+      request<{
+        cacheHash: string;
+        previewUrl: string;
+        eventCount: number;
+      }>(`/api/v1/clips/${clipId}/auto-sfx/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'update_event'
+          | 'delete_event'
+          | 'add_manual_event'
+          | 'remove_all'
+          | 'undo'
+          | 'redo';
+        eventId?: string;
+        eventPatch?: Partial<AutoSfxEvent>;
+        manualEvent?: {
+          sfxId: string;
+          startSec: number;
+          volume?: number;
+          durationSec?: number;
+        };
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoSfx: AutoSfxConfig;
+      }>(`/api/v1/clips/${clipId}/auto-sfx/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+  },
+
+  autoZoom: {
+    subscribeProgress: (
+      clipId: string,
+      onUpdate: (event: AutoZoomProgressEvent) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/auto-zoom/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as AutoZoomProgressEvent;
+          onUpdate(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        autoZoom?: Partial<AutoZoomConfig>;
+        reuseAnalysis?: boolean;
+        applyImmediately?: boolean;
+        seed?: number;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoZoom: AutoZoomConfig;
+        reusedAnalysis?: boolean;
+        cancelled?: boolean;
+      }>(`/api/v1/clips/${clipId}/auto-zoom/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        autoZoom: AutoZoomConfig;
+      }>(`/api/v1/clips/${clipId}/auto-zoom/cancel`, {
+        method: 'POST',
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'update_keyframe'
+          | 'delete_keyframe'
+          | 'add_manual_keyframe'
+          | 'remove_all'
+          | 'undo'
+          | 'redo';
+        keyframeId?: string;
+        keyframePatch?: Partial<AutoZoomKeyframe>;
+        manualKeyframe?: {
+          startSec: number;
+          endSec?: number;
+          peakZoom?: number;
+          focusX?: number;
+          focusY?: number;
+          movementType?: AutoZoomMovementType;
+          label?: string;
+        };
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoZoom: AutoZoomConfig;
+      }>(`/api/v1/clips/${clipId}/auto-zoom/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+  },
+
+  autoTransitions: {
+    subscribeProgress: (
+      clipId: string,
+      onProgress: (ev: AutoTransitionProgressEvent) => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/auto-transitions/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as AutoTransitionProgressEvent;
+          onProgress(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        autoTransitions?: Partial<AutoTransitionConfig>;
+        reuseAnalysis?: boolean;
+        applyImmediately?: boolean;
+        randomize?: boolean;
+        seed?: number;
+      }
+    ) =>
+      request<{
+        cancelled?: boolean;
+        clip: Clip;
+        autoTransitions: AutoTransitionConfig;
+        reusedAnalysis?: boolean;
+      }>(`/api/v1/clips/${clipId}/auto-transitions/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        autoTransitions: AutoTransitionConfig;
+      }>(`/api/v1/clips/${clipId}/auto-transitions/cancel`, {
+        method: 'POST',
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'update_event'
+          | 'delete_event'
+          | 'add_manual_event'
+          | 'remove_all'
+          | 'undo'
+          | 'redo';
+        eventId?: string;
+        patch?: Partial<AutoTransitionEvent>;
+        event?: Partial<AutoTransitionEvent> & { startSec: number; type: AutoTransitionType };
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        autoTransitions: AutoTransitionConfig;
+      }>(`/api/v1/clips/${clipId}/auto-transitions/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    applyToAllClips: (
+      projectId: string,
+      payload?: {
+        sourceClipId?: string;
+        autoTransitions?: Partial<AutoTransitionConfig>;
+        regenerate?: boolean;
+      }
+    ) =>
+      request<{
+        updatedCount: number;
+        clips: Clip[];
+      }>(`/api/v1/projects/${projectId}/auto-transitions/apply-all`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
   },
 };
 

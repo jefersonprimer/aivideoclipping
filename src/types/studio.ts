@@ -873,6 +873,410 @@ export interface EnhanceAudioProgressEvent {
   engine?: EnhanceAudioConfig['resolvedEngine'];
 }
 
+export type SfxCategory =
+  | 'comedy'
+  | 'transitions'
+  | 'impact'
+  | 'suspense'
+  | 'gaming'
+  | 'ambient';
+
+export type AutoSfxStyle = 'balanced' | 'comedy' | 'cinematic' | 'gaming';
+
+export type AutoSfxMomentKind =
+  | 'comedy'
+  | 'surprise'
+  | 'confusion'
+  | 'failure'
+  | 'transition'
+  | 'zoom'
+  | 'impact'
+  | 'explosion'
+  | 'fall'
+  | 'suspense'
+  | 'tension'
+  | 'gaming_action'
+  | 'victory'
+  | 'alert'
+  | 'pause_subtle'
+  | 'highlight';
+
+export type AutoSfxStage =
+  | 'idle'
+  | 'analyzing_visual'
+  | 'analyzing_audio'
+  | 'analyzing_context'
+  | 'selecting'
+  | 'rendering_preview'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface SfxLibraryItem {
+  id: string;
+  name: string;
+  category: SfxCategory;
+  subType: string;
+  tags: string[];
+  relativePath: string;
+  filename: string;
+  format: 'wav' | 'mp3';
+  durationSec: number;
+  defaultVolume: number;
+  energy: 'low' | 'medium' | 'high';
+  license: string;
+  source: 'builtin' | 'custom';
+}
+
+export interface AutoSfxAnalysisMoment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  kind: AutoSfxMomentKind;
+  signalSources: Array<
+    | 'transcript'
+    | 'audio_transient'
+    | 'audio_pause'
+    | 'visual_cut'
+    | 'visual_motion'
+    | 'zoom'
+    | 'motion_graphics'
+    | 'gaming_event'
+    | 'ai_context'
+  >;
+  score: number;
+  reason: string;
+  keywords?: string[];
+}
+
+export interface AutoSfxAnalysisCache {
+  clipStart: number;
+  clipEnd: number;
+  analyzedAt: string;
+  usedVisualScan: boolean;
+  usedAudioScan: boolean;
+  usedOllama: boolean;
+  speechActiveRanges: Array<{ startSec: number; endSec: number }>;
+  moments: AutoSfxAnalysisMoment[];
+}
+
+export interface AutoSfxEvent {
+  id: string;
+  sfxId: string;
+  name: string;
+  category: SfxCategory;
+  startSec: number;
+  durationSec: number;
+  trimStartSec: number;
+  volume: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  reason: string;
+  confidence: number;
+  momentKind?: AutoSfxMomentKind;
+  source: 'ai' | 'manual';
+}
+
+export interface AutoSfxSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  events: AutoSfxEvent[];
+}
+
+export interface AutoSfxConfig {
+  enabled: boolean;
+  style: AutoSfxStyle;
+  intensity: number;
+  masterVolume: number;
+  duckDuringSpeech: boolean;
+  events: AutoSfxEvent[];
+  draftEvents?: AutoSfxEvent[];
+  hasPendingDraft?: boolean;
+  undoStack: AutoSfxSnapshot[];
+  redoStack: AutoSfxSnapshot[];
+  analysisCache?: AutoSfxAnalysisCache;
+  previewCacheHash?: string;
+  previewRelativePath?: string;
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: AutoSfxStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  error?: string;
+}
+
+export interface AutoSfxProgressEvent {
+  clipId: string;
+  status: AutoSfxConfig['status'];
+  stage: AutoSfxStage;
+  progressPct: number;
+  message: string;
+}
+
+export type AutoZoomIntensity = 'subtle' | 'balanced' | 'dynamic';
+export type AutoZoomStyle = 'gentle' | 'dynamic' | 'reaction' | 'cinematic';
+export type AutoZoomMovementType = 'gentle' | 'dynamic' | 'reaction' | 'slow' | 'zoom_out';
+export type AutoZoomMomentKind =
+  | 'speech_start'
+  | 'facial_reaction'
+  | 'funny_expression'
+  | 'vocal_intensity'
+  | 'topic_change'
+  | 'suspense'
+  | 'gameplay_highlight'
+  | 'static_camera'
+  | 'manual';
+export type AutoZoomStage =
+  | 'idle'
+  | 'tracking_faces'
+  | 'analyzing_moments'
+  | 'generating_keyframes'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface AutoZoomTrackSample {
+  t: number;
+  faceDetected: boolean;
+  focusX: number;
+  focusY: number;
+  headTopY: number;
+  faceHeight: number;
+  activity: number;
+  speaker?: string;
+  trackId?: string;
+}
+
+export interface AutoZoomKeyframe {
+  id: string;
+  startSec: number;
+  endSec: number;
+  rampInSec: number;
+  holdSec: number;
+  rampOutSec: number;
+  startZoom: number;
+  peakZoom: number;
+  endZoom: number;
+  focusX: number;
+  focusY: number;
+  headTopY?: number;
+  faceHeight?: number;
+  movementType: AutoZoomMovementType;
+  easing: 'ease_in_out';
+  momentKind: AutoZoomMomentKind;
+  reason: string;
+  label: string;
+  confidence: number;
+  enabled: boolean;
+  source: 'ai' | 'manual';
+  speaker?: string;
+}
+
+export interface AutoZoomAnalysisMoment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  kind: AutoZoomMomentKind;
+  score: number;
+  focusX: number;
+  focusY: number;
+  headTopY?: number;
+  faceHeight?: number;
+  faceDetected: boolean;
+  speaker?: string;
+  signalSources: Array<
+    | 'visual_face'
+    | 'visual_motion'
+    | 'visual_static'
+    | 'audio_peak'
+    | 'transcript'
+    | 'speaker_turn'
+    | 'gaming_event'
+  >;
+  reason: string;
+  recommendedMovement: AutoZoomMovementType;
+}
+
+export interface AutoZoomAnalysisCache {
+  clipStart: number;
+  clipEnd: number;
+  analyzedAt: string;
+  srcWidth: number;
+  srcHeight: number;
+  avgMotionScore: number;
+  staticRatio: number;
+  facesDetectedCount: number;
+  trackSamples: AutoZoomTrackSample[];
+  moments: AutoZoomAnalysisMoment[];
+}
+
+export interface AutoZoomSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  keyframes: AutoZoomKeyframe[];
+}
+
+export interface AutoZoomConfig {
+  enabled: boolean;
+  intensity: AutoZoomIntensity;
+  style: AutoZoomStyle;
+  faceTracking: boolean;
+  smartSpeakerFocus: boolean;
+  minTimeBetweenZoomsSec: number;
+  defaultRampInSec: number;
+  defaultHoldSec: number;
+  defaultRampOutSec: number;
+  includeZoomOut: boolean;
+  keyframes: AutoZoomKeyframe[];
+  draftKeyframes?: AutoZoomKeyframe[];
+  hasPendingDraft?: boolean;
+  undoStack: AutoZoomSnapshot[];
+  redoStack: AutoZoomSnapshot[];
+  analysisCache?: AutoZoomAnalysisCache;
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: AutoZoomStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  error?: string;
+}
+
+export interface AutoZoomProgressEvent {
+  clipId: string;
+  status: AutoZoomConfig['status'];
+  stage: AutoZoomStage;
+  progressPct: number;
+  message: string;
+}
+
+export type AutoTransitionCategory = 'basic' | 'motion' | 'dynamic' | 'cinematic';
+
+export type AutoTransitionType =
+  | 'cross_dissolve'
+  | 'fade_in'
+  | 'fade_out'
+  | 'dip_to_black'
+  | 'dip_to_white'
+  | 'smooth_zoom_in'
+  | 'smooth_zoom_out'
+  | 'swipe_left'
+  | 'swipe_right'
+  | 'slide_up'
+  | 'slide_down'
+  | 'zoom_blur'
+  | 'motion_blur'
+  | 'whip_pan'
+  | 'push_transition'
+  | 'film_dissolve'
+  | 'soft_blur'
+  | 'light_leak';
+
+export type AutoTransitionDirection = 'auto' | 'left' | 'right' | 'up' | 'down' | 'in' | 'out';
+
+export type AutoTransitionStyle = 'cinematic' | 'modern' | 'minimal' | 'dynamic';
+
+export type AutoTransitionIntensity = 'subtle' | 'balanced' | 'dynamic';
+
+export type AutoTransitionMomentKind =
+  | 'clip_start'
+  | 'clip_end'
+  | 'scene_change'
+  | 'camera_shift'
+  | 'environment_change'
+  | 'topic_change'
+  | 'gameplay_switch'
+  | 'story_beat'
+  | 'time_passage'
+  | 'speech_cut'
+  | 'manual';
+
+export type AutoTransitionStage =
+  | 'queued'
+  | 'analyzing_scenes'
+  | 'analyzing_transcript'
+  | 'selecting_transitions'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface AutoTransitionEvent {
+  id: string;
+  clipId: string;
+  startSec: number;
+  durationSec: number;
+  type: AutoTransitionType;
+  category: AutoTransitionCategory;
+  direction: AutoTransitionDirection;
+  intensity: AutoTransitionIntensity;
+  momentKind: AutoTransitionMomentKind;
+  reason: string;
+  confidence: number;
+  enabled: boolean;
+  isManual?: boolean;
+}
+
+export interface AutoTransitionAnalysisMoment {
+  id: string;
+  timeSec: number;
+  kind: AutoTransitionMomentKind;
+  confidence: number;
+  visualDelta: number;
+  colorShift: number;
+  isFastCut: boolean;
+  hasActiveZoomNearby: boolean;
+  label: string;
+  reason: string;
+}
+
+export interface AutoTransitionAnalysisCache {
+  clipStart: number;
+  clipEnd: number;
+  analyzedAt: string;
+  sceneCutRatePerMin: number;
+  isFastPaced: boolean;
+  detectedChangesCount: number;
+  dryCutsPreservedCount: number;
+  moments: AutoTransitionAnalysisMoment[];
+}
+
+export interface AutoTransitionSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  events: AutoTransitionEvent[];
+}
+
+export interface AutoTransitionConfig {
+  enabled: boolean;
+  style: AutoTransitionStyle;
+  defaultDurationSec: number;
+  intensity: AutoTransitionIntensity;
+  smartSelection: boolean;
+  events: AutoTransitionEvent[];
+  draftEvents?: AutoTransitionEvent[];
+  hasPendingDraft?: boolean;
+  undoStack: AutoTransitionSnapshot[];
+  redoStack: AutoTransitionSnapshot[];
+  analysisCache?: AutoTransitionAnalysisCache;
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: AutoTransitionStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  lastSeed?: number;
+  error?: string;
+}
+
+export interface AutoTransitionProgressEvent {
+  clipId: string;
+  status: AutoTransitionConfig['status'];
+  stage: AutoTransitionStage;
+  progressPct: number;
+  message: string;
+}
+
 export interface EnhancementOptions {
   motionGraphics: boolean;
   aiEmojis: boolean;
@@ -1002,6 +1406,9 @@ export interface Clip {
   speechCleanup?: SpeechCleanupConfig;
   aiEmojiConfig?: AiEmojiConfig;
   enhanceAudio?: EnhanceAudioConfig;
+  autoSfx?: AutoSfxConfig;
+  autoZoom?: AutoZoomConfig;
+  autoTransitions?: AutoTransitionConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

@@ -8,7 +8,7 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --import tsx --test server/providers.test.ts server/talking/talking.test.ts server/autohook/autohook.test.ts server/motiongraphics/motiongraphics.test.ts server/speechcleanup/speechcleanup.test.ts server/aiemoji/aiemoji.test.ts server/audioenhance/enhanceaudio.test.ts",
+    "test": "node --import tsx --test server/providers.test.ts server/talking/talking.test.ts server/autohook/autohook.test.ts server/motiongraphics/motiongraphics.test.ts server/speechcleanup/speechcleanup.test.ts server/aiemoji/aiemoji.test.ts server/audioenhance/enhanceaudio.test.ts server/autosfx/autosfx.test.ts server/autozoom/autozoom.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

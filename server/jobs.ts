@@ -49,10 +49,33 @@ import { createDefaultAiEmojiConfig } from './aiemoji/EmojiCategoryCatalog.ts';
 import type { EmojiOverlayPlacement } from './aiemoji/EmojiOverlayPlanner.ts';
 import { createDefaultEnhanceAudioConfig } from './audioenhance/AudioAnalyzer.ts';
 import { ensureEnhancedAudioForClip } from './audioenhance/EnhanceAudioService.ts';
+import { analyzeVideoForAutoSfx } from './autosfx/AutoSfxAnalyzer.ts';
+import {
+  createDefaultAutoSfxConfig,
+  selectAutoSfxEvents,
+} from './autosfx/AutoSfxSelectionService.ts';
+import { listSfxLibrary } from './autosfx/SfxLibraryService.ts';
+import { analyzeClipForAutoZoom } from './autozoom/AutoZoomAnalyzer.ts';
+import {
+  createDefaultAutoZoomConfig,
+  generateAutoZoomKeyframes,
+} from './autozoom/AutoZoomKeyframeService.ts';
+import {
+  buildAdaptiveFramingFromUnifiedTracking,
+  type UnifiedTrackingResult,
+} from './autozoom/UnifiedTrackingService.ts';
+import { analyzeClipForAutoTransitions } from './autotransitions/AutoTransitionsAnalyzer.ts';
+import {
+  createDefaultAutoTransitionConfig,
+  selectAutoTransitions,
+} from './autotransitions/AutoTransitionsSelectionService.ts';
 import { db, storage } from './storage.ts';
 import type {
   AiEmojiConfig,
   AspectRatio,
+  AutoSfxConfig,
+  AutoTransitionConfig,
+  AutoZoomConfig,
   Clip,
   EnhanceAudioConfig,
   FramingMode,
@@ -766,6 +789,42 @@ async function runPipeline(
             })
           : undefined;
 
+      const shouldEnableAutoSfx = Boolean(
+        options.autoSfx?.enabled || options.enhancements?.autoSfx
+      );
+      const baseAutoSfx: AutoSfxConfig | undefined =
+        options.autoSfx || shouldEnableAutoSfx
+          ? createDefaultAutoSfxConfig({
+              ...(options.autoSfx ?? {}),
+              enabled: shouldEnableAutoSfx,
+              style:
+                options.autoSfx?.style ??
+                (options.gaming?.enabled ? 'gaming' : 'balanced'),
+            })
+          : undefined;
+
+      const shouldEnableAutoZoom = Boolean(
+        options.autoZoom?.enabled || options.enhancements?.autoZoom
+      );
+      const baseAutoZoom: AutoZoomConfig | undefined =
+        options.autoZoom || shouldEnableAutoZoom
+          ? createDefaultAutoZoomConfig({
+              ...(options.autoZoom ?? {}),
+              enabled: shouldEnableAutoZoom,
+            })
+          : undefined;
+
+      const shouldEnableAutoTransitions = Boolean(
+        options.autoTransitions?.enabled || options.enhancements?.autoTransitions
+      );
+      const baseAutoTransitions: AutoTransitionConfig | undefined =
+        options.autoTransitions || shouldEnableAutoTransitions
+          ? createDefaultAutoTransitionConfig({
+              ...(options.autoTransitions ?? {}),
+              enabled: shouldEnableAutoTransitions,
+            })
+          : undefined;
+
       const nextClip: Clip = {
         id,
         projectId: project.id,
@@ -789,6 +848,9 @@ async function runPipeline(
         speechCleanup: preparedSpeechCleanup,
         aiEmojiConfig: preparedAiEmojiConfig,
         enhanceAudio: preparedEnhanceAudio,
+        autoSfx: baseAutoSfx,
+        autoZoom: baseAutoZoom,
+        autoTransitions: baseAutoTransitions,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
@@ -797,6 +859,126 @@ async function runPipeline(
       };
       if (nextClip.talkingEdit && nextClip.speechCleanup) {
         syncTalkingEditFromSpeechCleanup(nextClip);
+      }
+      if (shouldEnableAutoZoom && nextClip.autoZoom) {
+        try {
+          const { analysis } = await analyzeClipForAutoZoom({
+            clip: nextClip,
+            mediaPath: originalPath,
+            srcWidth: media.width,
+            srcHeight: media.height,
+            hasAudio: media.hasAudio,
+            segments: transcript?.segments ?? [],
+          });
+          const zoomKeyframes = generateAutoZoomKeyframes({
+            analysis,
+            clipDuration: Math.max(0.5, nextClip.endTime - nextClip.startTime),
+            aspectRatio: nextClip.aspectRatio,
+            framingMode: nextClip.framingMode,
+            config: nextClip.autoZoom,
+            seed: idx,
+          });
+          nextClip.autoZoom = {
+            ...nextClip.autoZoom,
+            enabled: zoomKeyframes.length > 0,
+            analysisCache: analysis,
+            keyframes: zoomKeyframes,
+            status: 'ready',
+            progressStage: 'done',
+            progressPct: 100,
+            progressMessage: `${zoomKeyframes.length} zooms inteligentes aplicados.`,
+            lastGeneratedAt: new Date().toISOString(),
+          };
+          if (nextClip.talkingEdit) {
+            nextClip.talkingEdit.zoom = {
+              ...nextClip.talkingEdit.zoom,
+              enabled: zoomKeyframes.length > 0,
+              keyframes: zoomKeyframes.map((kf) => ({
+                id: kf.id,
+                start: kf.startSec,
+                end: kf.endSec,
+                peakZoom: kf.peakZoom,
+                focusX: kf.focusX,
+                focusY: kf.focusY,
+                label: kf.label,
+                reason: kf.reason,
+                enabled: kf.enabled,
+              })),
+            };
+          }
+        } catch (zoomErr) {
+          console.warn(
+            'Preparação automática do Auto Zoom ignorada:',
+            zoomErr instanceof Error ? zoomErr.message : zoomErr
+          );
+        }
+      }
+      if (shouldEnableAutoTransitions && nextClip.autoTransitions) {
+        try {
+          const analysisCache = await analyzeClipForAutoTransitions({
+            clip: nextClip,
+            mediaPath: originalPath,
+            transcriptSegments: transcript?.segments ?? [],
+          });
+          const selection = selectAutoTransitions({
+            clipId: nextClip.id,
+            durationSec: Math.max(0.5, nextClip.endTime - nextClip.startTime),
+            analysis: analysisCache,
+            config: nextClip.autoTransitions,
+            activeZoomKeyframes: nextClip.autoZoom?.enabled ? nextClip.autoZoom.keyframes : undefined,
+          });
+          nextClip.autoTransitions = {
+            ...nextClip.autoTransitions,
+            enabled: selection.events.length > 0,
+            analysisCache: selection.analysisCache,
+            events: selection.events,
+            status: 'ready',
+            progressStage: 'completed',
+            progressPct: 100,
+            progressMessage: `${selection.events.length} transições inteligentes aplicadas.`,
+            lastGeneratedAt: new Date().toISOString(),
+          };
+        } catch (trErr) {
+          console.warn(
+            'Preparação automática do Auto Transitions ignorada:',
+            trErr instanceof Error ? trErr.message : trErr
+          );
+        }
+      }
+      if (shouldEnableAutoSfx && nextClip.autoSfx) {
+        try {
+          const sfxLibrary = await listSfxLibrary();
+          const analysisCache = await analyzeVideoForAutoSfx({
+            clip: nextClip,
+            mediaPath: originalPath,
+            hasAudio: media.hasAudio,
+            segments: transcript?.segments ?? [],
+          });
+          const selectedEvents = selectAutoSfxEvents({
+            analysis: analysisCache,
+            library: sfxLibrary,
+            clipDuration: Math.max(0.5, nextClip.endTime - nextClip.startTime),
+            style: nextClip.autoSfx.style,
+            intensity: nextClip.autoSfx.intensity,
+            duckDuringSpeech: nextClip.autoSfx.duckDuringSpeech,
+          });
+          nextClip.autoSfx = {
+            ...nextClip.autoSfx,
+            enabled: true,
+            analysisCache,
+            events: selectedEvents,
+            status: 'ready',
+            progressStage: 'done',
+            progressPct: 100,
+            progressMessage: `${selectedEvents.length} efeitos sonoros sincronizados.`,
+            lastGeneratedAt: new Date().toISOString(),
+          };
+        } catch (sfxErr) {
+          console.warn(
+            'Preparação automática do Auto SFX ignorada:',
+            sfxErr instanceof Error ? sfxErr.message : sfxErr
+          );
+        }
       }
       createdClips.push(nextClip);
     }
@@ -913,9 +1095,51 @@ export async function renderClipAsset(
       }
     }
 
+    let sharedTracking: UnifiedTrackingResult | undefined;
+    if ((clip.autoZoom?.enabled || clip.enhancements?.autoZoom) && !clip.autoZoom?.analysisCache) {
+      try {
+        const res = await analyzeClipForAutoZoom({
+          clip,
+          mediaPath: originalPath,
+          srcWidth: media.width,
+          srcHeight: media.height,
+          hasAudio: media.hasAudio,
+          segments: transcript?.segments ?? [],
+          speakerTurns,
+        });
+        sharedTracking = res.tracking;
+        const baseCfg = clip.autoZoom ?? createDefaultAutoZoomConfig({ enabled: true });
+        const generated =
+          baseCfg.keyframes.length > 0
+            ? baseCfg.keyframes
+            : generateAutoZoomKeyframes({
+                analysis: res.analysis,
+                clipDuration: Math.max(0.5, clip.endTime - clip.startTime),
+                aspectRatio: clip.aspectRatio,
+                framingMode: clip.framingMode,
+                config: baseCfg,
+              });
+        clip.autoZoom = {
+          ...baseCfg,
+          analysisCache: res.analysis,
+          keyframes: generated,
+          status: 'ready',
+          progressStage: 'done',
+          progressPct: 100,
+          lastGeneratedAt: new Date().toISOString(),
+        };
+        db.commit();
+      } catch (zoomErr) {
+        console.warn('Auto Zoom sob demanda ignorado:', zoomErr instanceof Error ? zoomErr.message : zoomErr);
+      }
+    }
+
     if (clip.framingMode === 'split_screen') {
       clip.aspectRatio = '9:16';
-      if (transcript?.segments.some((segment) => segment.speaker || segment.speakers?.length)) {
+      if (sharedTracking) {
+        adaptiveFraming = buildAdaptiveFramingFromUnifiedTracking(sharedTracking);
+      }
+      if (!adaptiveFraming && transcript?.segments.some((segment) => segment.speaker || segment.speakers?.length)) {
         try {
           adaptiveFraming = await analyzeAdaptiveFraming(
             originalPath,
@@ -1074,6 +1298,9 @@ export async function renderClipAsset(
         hookTitle: hookTextForRender,
         motionGraphics: clip.motionGraphics,
         talkingEdit: clip.talkingEdit,
+        autoSfx: clip.autoSfx,
+        autoZoom: clip.autoZoom,
+        autoTransitions: clip.autoTransitions,
         enhancedAudioPath,
         emojiOverlays,
       });
@@ -1188,6 +1415,9 @@ export async function renderClipAsset(
         speechCleanup: clip.speechCleanup,
         speechKeptIntervals: scRemap.keptIntervals,
         enhancements: clip.enhancements,
+        autoSfx: clip.autoSfx,
+        autoZoom: clip.autoZoom,
+        autoTransitions: clip.autoTransitions,
         dubAudioPath,
         enhancedAudioPath,
         emojiOverlays,

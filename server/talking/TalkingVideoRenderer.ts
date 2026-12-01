@@ -8,6 +8,9 @@ import { storage } from '../storage.ts';
 import type {
   AspectRatio,
   AutoHookConfig,
+  AutoSfxConfig,
+  AutoTransitionConfig,
+  AutoZoomConfig,
   FramingMode,
   MotionGraphicsConfig,
   SmartLayoutConfig,
@@ -17,6 +20,11 @@ import type {
   TalkingExportCodec,
   TalkingExportResolution,
 } from '../types.ts';
+import {
+  buildAutoSfxFilterGraph,
+  resolveEffectiveAutoSfxEvents,
+} from '../autosfx/AutoSfxMixerService.ts';
+import { listSfxLibrary } from '../autosfx/SfxLibraryService.ts';
 import {
   buildFfmpegEmojiOverlayPlan,
   type EmojiOverlayPlacement,
@@ -37,6 +45,11 @@ import {
   type KeptIntervalMap,
 } from './SmartCutEngine.ts';
 import { buildZoomFactorExpression } from './SmartZoomEngine.ts';
+import {
+  buildAutoZoomVideoFilters,
+  resolveEffectiveAutoZoomKeyframes,
+} from '../autozoom/AutoZoomRenderer.ts';
+import { buildAutoTransitionsVideoFilters } from '../autotransitions/AutoTransitionsRenderer.ts';
 import { buildVideoEnhancementFilters } from './VideoEnhancementService.ts';
 
 const execFileAsync = promisify(execFile);
@@ -91,6 +104,9 @@ export interface RenderTalkingClipParams {
   hookTitle?: string;
   motionGraphics?: MotionGraphicsConfig;
   talkingEdit: TalkingEditClipMetadata;
+  autoSfx?: AutoSfxConfig;
+  autoZoom?: AutoZoomConfig;
+  autoTransitions?: AutoTransitionConfig;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
 }
@@ -373,29 +389,47 @@ export async function renderTalkingEditVideo(
     })
   );
 
-  // 3. Smart Zoom centered around detected face -> [vzoom]
+  // 3. Auto Zoom (or legacy Talking Smart Zoom) centered around detected face/speaker -> [vzoom]
   let currentVLabel = '[vframed]';
-  const remappedZoomKeyframes = talkingEdit.zoom.enabled
-    ? talkingEdit.zoom.keyframes.map((k) => {
-        const s = mapSourceTimeToEditedTime(k.start, keptIntervals);
-        const e = Math.max(s + 0.4, mapSourceTimeToEditedTime(k.end, keptIntervals));
-        return { ...k, start: s, end: Math.min(editedDuration, e) };
-      })
-    : [];
+  const hasExplicitAutoZoom = resolveEffectiveAutoZoomKeyframes(params.autoZoom).length > 0;
+  if (hasExplicitAutoZoom) {
+    const azPlan = buildAutoZoomVideoFilters({
+      inLabel: currentVLabel,
+      outLabel: '[vzoom]',
+      outW,
+      outH,
+      autoZoom: params.autoZoom,
+      keptIntervals,
+      editedDurationSec: editedDuration,
+      framingMode,
+    });
+    if (azPlan.applied && azPlan.filters.length > 0) {
+      filters.push(...azPlan.filters);
+      currentVLabel = '[vzoom]';
+    }
+  } else {
+    const remappedZoomKeyframes = talkingEdit.zoom.enabled
+      ? talkingEdit.zoom.keyframes.map((k) => {
+          const s = mapSourceTimeToEditedTime(k.start, keptIntervals);
+          const e = Math.max(s + 0.4, mapSourceTimeToEditedTime(k.end, keptIntervals));
+          return { ...k, start: s, end: Math.min(editedDuration, e) };
+        })
+      : [];
 
-  if (remappedZoomKeyframes.some((k) => k.enabled && k.peakZoom > 1.005)) {
-    const zExpr = buildZoomFactorExpression(remappedZoomKeyframes);
-    const avgFocusX =
-      remappedZoomKeyframes.reduce((sum, k) => sum + k.focusX, 0) /
-      remappedZoomKeyframes.length;
-    const avgFocusY =
-      remappedZoomKeyframes.reduce((sum, k) => sum + k.focusY, 0) /
-      remappedZoomKeyframes.length;
-    filters.push(
-      `${currentVLabel}scale=w='trunc(iw*(${zExpr})/2)*2':h='trunc(ih*(${zExpr})/2)*2':eval=frame:flags=bilinear,` +
-        `crop=${outW}:${outH}:x='max(0,min(iw-${outW},(iw-${outW})*${avgFocusX.toFixed(3)}))':y='max(0,min(ih-${outH},(ih-${outH})*${avgFocusY.toFixed(3)}))'[vzoom]`
-    );
-    currentVLabel = '[vzoom]';
+    if (remappedZoomKeyframes.some((k) => k.enabled && k.peakZoom > 1.005)) {
+      const zExpr = buildZoomFactorExpression(remappedZoomKeyframes);
+      const avgFocusX =
+        remappedZoomKeyframes.reduce((sum, k) => sum + k.focusX, 0) /
+        remappedZoomKeyframes.length;
+      const avgFocusY =
+        remappedZoomKeyframes.reduce((sum, k) => sum + k.focusY, 0) /
+        remappedZoomKeyframes.length;
+      filters.push(
+        `${currentVLabel}scale=w='trunc(iw*(${zExpr})/2)*2':h='trunc(ih*(${zExpr})/2)*2':eval=frame:flags=bilinear,` +
+          `crop=${outW}:${outH}:x='max(0,min(iw-${outW},(iw-${outW})*${avgFocusX.toFixed(3)}))':y='max(0,min(ih-${outH},(ih-${outH})*${avgFocusY.toFixed(3)}))'[vzoom]`
+      );
+      currentVLabel = '[vzoom]';
+    }
   }
 
   // 4. B-Roll cutaways overlay -> [vbroll]
@@ -410,6 +444,21 @@ export async function renderTalkingEditVideo(
     );
     currentVLabel = brNext;
   });
+
+  // 4b. Auto Transitions -> [vtr_talk]
+  const talkTrPlan = buildAutoTransitionsVideoFilters({
+    inLabel: currentVLabel,
+    outLabel: '[vtr_talk]',
+    outW,
+    outH,
+    durationSec: editedDuration,
+    autoTransitions: params.autoTransitions,
+    keptIntervals,
+  });
+  if (talkTrPlan.applied && talkTrPlan.filters.length > 0) {
+    filters.push(...talkTrPlan.filters);
+    currentVLabel = '[vtr_talk]';
+  }
 
   // 5. Video Color/Light Enhancement + Auto Hook Smart Background + Subtitles/Graphics ASS
   const postVideoFilters = [
@@ -467,6 +516,80 @@ export async function renderTalkingEditVideo(
     }
   }
 
+  // 6. Audio Enhancement + Optional Background Music Auto-Ducking + Auto SFX
+  const activeSfxEvents = resolveEffectiveAutoSfxEvents(params.autoSfx);
+  const sfxLibrary = activeSfxEvents.length > 0 ? await listSfxLibrary() : [];
+  let audioBaseForSfx: string | null = null;
+  let audioOutputArgs: string[] = ['-an'];
+
+  if (!hasAudio) {
+    if (activeSfxEvents.length > 0) {
+      const nullIdx = nextInputIdx++;
+      inputArgs.push(
+        '-f',
+        'lavfi',
+        '-i',
+        `anullsrc=r=44100:cl=stereo:d=${editedDuration.toFixed(3)}`
+      );
+      audioBaseForSfx = `[${nullIdx}:a]`;
+    }
+  } else if (musicInputIdx !== null) {
+    const outVoiceMusicLabel = activeSfxEvents.length > 0 ? '[avm_pre_sfx]' : '[aout]';
+    filters.push(
+      ...buildSpeechPlusMusicGraph({
+        voiceInLabel: '[acut]',
+        musicInputIdx,
+        outLabel: outVoiceMusicLabel,
+        durationSec: editedDuration,
+        audioConfig: talkingEdit.audioEnhancement,
+        musicConfig: talkingEdit.backgroundMusic,
+        skipVoiceFilters: enhancedAudioIdx !== null,
+      })
+    );
+    if (activeSfxEvents.length > 0) {
+      audioBaseForSfx = outVoiceMusicLabel;
+    } else {
+      audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    }
+  } else {
+    const voiceFilters =
+      enhancedAudioIdx !== null ? [] : buildVoiceEnhancementFilters(talkingEdit.audioEnhancement);
+    if (voiceFilters.length) {
+      const vLabel = activeSfxEvents.length > 0 ? '[av_pre_sfx]' : '[aout]';
+      filters.push(`[acut]${voiceFilters.join(',')}${vLabel}`);
+      if (activeSfxEvents.length > 0) {
+        audioBaseForSfx = vLabel;
+      } else {
+        audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+      }
+    } else if (activeSfxEvents.length > 0) {
+      audioBaseForSfx = '[acut]';
+    } else {
+      audioOutputArgs = ['-map', '[acut]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    }
+  }
+
+  if (audioBaseForSfx && activeSfxEvents.length > 0) {
+    const sfxPlan = buildAutoSfxFilterGraph({
+      baseAudioLabel: audioBaseForSfx,
+      outLabel: '[aout]',
+      events: activeSfxEvents,
+      library: sfxLibrary,
+      firstInputIndex: nextInputIdx,
+      masterVolume: params.autoSfx?.masterVolume ?? 0.85,
+      clipDurationSec: editedDuration,
+      keptIntervals,
+    });
+    if (sfxPlan.appliedCount > 0) {
+      inputArgs.push(...sfxPlan.inputArgs);
+      filters.push(...sfxPlan.filterGraph);
+      nextInputIdx += sfxPlan.extraInputCount;
+      audioOutputArgs = ['-map', sfxPlan.outputLabel, '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    } else if (hasAudio) {
+      audioOutputArgs = ['-map', audioBaseForSfx, '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    }
+  }
+
   const emojiPlan = await buildFfmpegEmojiOverlayPlan({
     placements: params.emojiOverlays ?? [],
     inVideoLabel: preEmojiLabel,
@@ -475,34 +598,6 @@ export async function renderTalkingEditVideo(
   });
   inputArgs.push(...emojiPlan.inputArgs);
   filters.push(...emojiPlan.filterChain);
-
-  // 6. Audio Enhancement + Optional Background Music Auto-Ducking
-  let audioOutputArgs: string[];
-  if (!hasAudio) {
-    audioOutputArgs = ['-an'];
-  } else if (musicInputIdx !== null) {
-    filters.push(
-      ...buildSpeechPlusMusicGraph({
-        voiceInLabel: '[acut]',
-        musicInputIdx,
-        outLabel: '[aout]',
-        durationSec: editedDuration,
-        audioConfig: talkingEdit.audioEnhancement,
-        musicConfig: talkingEdit.backgroundMusic,
-        skipVoiceFilters: enhancedAudioIdx !== null,
-      })
-    );
-    audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
-  } else {
-    const voiceFilters =
-      enhancedAudioIdx !== null ? [] : buildVoiceEnhancementFilters(talkingEdit.audioEnhancement);
-    if (voiceFilters.length) {
-      filters.push(`[acut]${voiceFilters.join(',')}[aout]`);
-      audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
-    } else {
-      audioOutputArgs = ['-map', '[acut]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
-    }
-  }
 
   const codecArgs = resolveCodecArgs(talkingEdit.exportSettings?.codec ?? 'h264');
   const ffmpegArgs = [

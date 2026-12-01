@@ -53,6 +53,10 @@ const STORAGE_CATEGORIES = [
   'music_library',
   'audio_enhanced',
   'broll_assets',
+  'sfx_library',
+  'sfx_cache',
+  'zoom_cache',
+  'transition_cache',
   'job_checkpoints',
 ] as const;
 

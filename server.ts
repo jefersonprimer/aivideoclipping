@@ -108,7 +108,13 @@ import {
   type SpeechCleanupActionType,
 } from './server/speechcleanup/TranscriptChangeTracker.ts';
 import { transcribeMediaRangeWithCache } from './server/core/AudioTranscriptionService.ts';
-import type { EnhanceAudioConfig, SpeechCleanupConfig } from './server/types.ts';
+import type {
+  AutoSfxConfig,
+  AutoSfxEvent,
+  EnhanceAudioConfig,
+  SfxCategory,
+  SpeechCleanupConfig,
+} from './server/types.ts';
 import {
   createDefaultEnhanceAudioConfig,
   EnhanceAudioCancelledError,
@@ -124,6 +130,70 @@ import {
   restoreOriginalAudioForClip,
   subscribeEnhanceAudioProgress,
 } from './server/audioenhance/EnhanceAudioService.ts';
+import {
+  analyzeVideoForAutoSfx,
+  AutoSfxCancelledError,
+  cancelAutoSfxTask,
+  emitAutoSfxProgress,
+  finishAutoSfxTask,
+  isAutoSfxProcessing,
+  registerAutoSfxTask,
+  subscribeAutoSfxProgress,
+} from './server/autosfx/AutoSfxAnalyzer.ts';
+import {
+  renderAutoSfxMixPreviewAudio,
+  resolveEffectiveAutoSfxEvents,
+} from './server/autosfx/AutoSfxMixerService.ts';
+import {
+  applyAutoSfxAction,
+  createDefaultAutoSfxConfig,
+  sanitizeAutoSfxConfig,
+  selectAutoSfxEvents,
+  type AutoSfxActionType,
+} from './server/autosfx/AutoSfxSelectionService.ts';
+import {
+  ensureBuiltinSfxLibrary,
+  listSfxLibrary,
+  resolveSafeSfxFileByCategoryAndName,
+  sanitizeSfxCategory,
+  sanitizeSfxFilename,
+} from './server/autosfx/SfxLibraryService.ts';
+import type { AutoZoomConfig, AutoZoomKeyframe, AutoZoomMovementType } from './server/types.ts';
+import { analyzeClipForAutoZoom } from './server/autozoom/AutoZoomAnalyzer.ts';
+import {
+  applyAutoZoomAction,
+  createDefaultAutoZoomConfig,
+  generateAutoZoomKeyframes,
+  sanitizeAutoZoomConfig,
+  type AutoZoomActionType,
+} from './server/autozoom/AutoZoomKeyframeService.ts';
+import {
+  AutoZoomCancelledError,
+  cancelAutoZoomTask,
+  emitAutoZoomProgress,
+  finishAutoZoomTask,
+  isAutoZoomProcessing,
+  registerAutoZoomTask,
+  subscribeAutoZoomProgress,
+} from './server/autozoom/UnifiedTrackingService.ts';
+import type { AutoTransitionConfig } from './server/types.ts';
+import {
+  analyzeClipForAutoTransitions,
+  AutoTransitionsCancelledError,
+  cancelAutoTransitionsTask,
+  emitAutoTransitionsProgress,
+  finishAutoTransitionsTask,
+  isAutoTransitionsProcessing,
+  registerAutoTransitionsTask,
+  subscribeAutoTransitionsProgress,
+} from './server/autotransitions/AutoTransitionsAnalyzer.ts';
+import {
+  applyAutoTransitionsAction,
+  createDefaultAutoTransitionConfig,
+  sanitizeAutoTransitionConfig,
+  selectAutoTransitions,
+  type AutoTransitionsActionPayload,
+} from './server/autotransitions/AutoTransitionsSelectionService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -287,7 +357,41 @@ const brollUpload = multer({
   },
 });
 
+const sfxUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const cat = sanitizeSfxCategory(
+        typeof req.query.category === 'string'
+          ? req.query.category
+          : typeof req.body?.category === 'string'
+            ? req.body.category
+            : undefined
+      );
+      const dir = storage.resolveSafePath(path.join('sfx_library', cat));
+      fs.mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase() === '.mp3' ? '.mp3' : '.wav';
+      const stem = sanitizeSfxFilename(path.basename(file.originalname, path.extname(file.originalname)));
+      cb(null, `${stem}-${Date.now().toString(36)}${ext}`);
+    },
+  }),
+  limits: { fileSize: 1024 * 1024 * 15 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ext === '.wav' || ext === '.mp3') {
+      cb(null, true);
+    } else {
+      cb(new Error('Envie um arquivo de efeito sonoro WAV ou MP3.'));
+    }
+  },
+});
+
 async function bootstrap() {
+  await ensureBuiltinSfxLibrary().catch((err) => {
+    console.warn('Falha ao inicializar biblioteca Auto SFX padrão:', err);
+  });
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
@@ -1074,12 +1178,57 @@ async function bootstrap() {
           })
         : undefined;
 
+    const rawAutoSfx = body.autoSfx as Partial<AutoSfxConfig> | undefined;
+    const autoSfxEnabled = Boolean(
+      typeof rawAutoSfx?.enabled === 'boolean'
+        ? rawAutoSfx.enabled
+        : rawEnhancements?.autoSfx
+    );
+    const autoSfxConfig: AutoSfxConfig | undefined =
+      rawAutoSfx || autoSfxEnabled
+        ? createDefaultAutoSfxConfig({
+            ...(rawAutoSfx ?? {}),
+            enabled: autoSfxEnabled,
+          })
+        : undefined;
+
+    const rawAutoZoom = body.autoZoom as Partial<AutoZoomConfig> | undefined;
+    const autoZoomEnabled = Boolean(
+      typeof rawAutoZoom?.enabled === 'boolean'
+        ? rawAutoZoom.enabled
+        : rawEnhancements?.autoZoom
+    );
+    const autoZoomConfig: AutoZoomConfig | undefined =
+      rawAutoZoom || autoZoomEnabled
+        ? createDefaultAutoZoomConfig({
+            ...(rawAutoZoom ?? {}),
+            enabled: autoZoomEnabled,
+          })
+        : undefined;
+
+    const rawAutoTransitions = body.autoTransitions as Partial<AutoTransitionConfig> | undefined;
+    const autoTransitionsEnabled = Boolean(
+      typeof rawAutoTransitions?.enabled === 'boolean'
+        ? rawAutoTransitions.enabled
+        : rawEnhancements?.autoTransitions
+    );
+    const autoTransitionsConfig: AutoTransitionConfig | undefined =
+      rawAutoTransitions || autoTransitionsEnabled
+        ? createDefaultAutoTransitionConfig({
+            ...(rawAutoTransitions ?? {}),
+            enabled: autoTransitionsEnabled,
+          })
+        : undefined;
+
     const enhancements: EnhancementOptions | undefined =
       rawEnhancements ||
       motionGraphics?.enabled ||
       speechCleanup?.enabled ||
       aiEmojiConfig?.enabled ||
-      enhanceAudioConfig?.enabled
+      enhanceAudioConfig?.enabled ||
+      autoSfxConfig?.enabled ||
+      autoZoomConfig?.enabled ||
+      autoTransitionsConfig?.enabled
         ? {
             motionGraphics: Boolean(
               rawEnhancements?.motionGraphics || motionGraphics?.enabled
@@ -1101,9 +1250,11 @@ async function bootstrap() {
             enhanceAudio: Boolean(
               rawEnhancements?.enhanceAudio || enhanceAudioConfig?.enabled
             ),
-            autoSfx: Boolean(rawEnhancements?.autoSfx),
-            autoZoom: Boolean(rawEnhancements?.autoZoom),
-            autoTransitions: Boolean(rawEnhancements?.autoTransitions),
+            autoSfx: Boolean(rawEnhancements?.autoSfx || autoSfxConfig?.enabled),
+            autoZoom: Boolean(rawEnhancements?.autoZoom || autoZoomConfig?.enabled),
+            autoTransitions: Boolean(
+              rawEnhancements?.autoTransitions || autoTransitionsConfig?.enabled
+            ),
             autoColorCorrection: Boolean(rawEnhancements?.autoColorCorrection),
             voiceDubbing: Boolean(rawEnhancements?.voiceDubbing && dubLang),
             voiceDubbingLanguage: dubLang,
@@ -1449,6 +1600,9 @@ async function bootstrap() {
       speechCleanup,
       aiEmojiConfig,
       enhanceAudio: enhanceAudioConfig,
+      autoSfx: autoSfxConfig,
+      autoZoom: autoZoomConfig,
+      autoTransitions: autoTransitionsConfig,
       enhancements,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
@@ -1636,6 +1790,9 @@ async function bootstrap() {
       speechCleanup?: Partial<SpeechCleanupConfig>;
       aiEmojiConfig?: Partial<AiEmojiConfig>;
       enhanceAudio?: Partial<EnhanceAudioConfig>;
+      autoSfx?: Partial<AutoSfxConfig>;
+      autoZoom?: Partial<AutoZoomConfig>;
+      autoTransitions?: Partial<AutoTransitionConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -2212,6 +2369,133 @@ async function bootstrap() {
         cacheHash: undefined,
         cachedRelativePath: undefined,
         status: clip.enhanceAudio.enabled ? 'idle' : clip.enhanceAudio.status,
+      };
+    }
+
+    if (body.autoSfx && typeof body.autoSfx === 'object') {
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      clip.autoSfx = sanitizeAutoSfxConfig(
+        body.autoSfx,
+        clip.autoSfx ?? createDefaultAutoSfxConfig({ enabled: Boolean(clip.enhancements?.autoSfx) }),
+        clipDur
+      );
+      if (clip.enhancements) {
+        clip.enhancements.autoSfx = clip.autoSfx.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: Boolean(clip.enhanceAudio?.enabled),
+          autoSfx: clip.autoSfx.enabled,
+          autoZoom: false,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.autoSfx
+    ) {
+      clip.autoSfx = {
+        ...clip.autoSfx,
+        analysisCache: undefined,
+        previewCacheHash: undefined,
+        previewRelativePath: undefined,
+      };
+    }
+
+    if (body.autoZoom && typeof body.autoZoom === 'object') {
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      clip.autoZoom = sanitizeAutoZoomConfig(
+        body.autoZoom,
+        clip.autoZoom ?? createDefaultAutoZoomConfig({ enabled: Boolean(clip.enhancements?.autoZoom) }),
+        clipDur
+      );
+      if (clip.enhancements) {
+        clip.enhancements.autoZoom = clip.autoZoom.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: Boolean(clip.enhanceAudio?.enabled),
+          autoSfx: Boolean(clip.autoSfx?.enabled),
+          autoZoom: clip.autoZoom.enabled,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+      if (clip.talkingEdit) {
+        clip.talkingEdit.zoom.enabled = clip.autoZoom.enabled;
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.autoZoom
+    ) {
+      clip.autoZoom = {
+        ...clip.autoZoom,
+        analysisCache: undefined,
+      };
+    }
+
+    if (body.autoTransitions && typeof body.autoTransitions === 'object') {
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      clip.autoTransitions = sanitizeAutoTransitionConfig(
+        {
+          ...(clip.autoTransitions ?? createDefaultAutoTransitionConfig()),
+          ...body.autoTransitions,
+        },
+        clipDur
+      );
+      if (clip.enhancements) {
+        clip.enhancements.autoTransitions = clip.autoTransitions.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: Boolean(clip.enhanceAudio?.enabled),
+          autoSfx: Boolean(clip.autoSfx?.enabled),
+          autoZoom: Boolean(clip.autoZoom?.enabled),
+          autoTransitions: clip.autoTransitions.enabled,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.autoTransitions
+    ) {
+      clip.autoTransitions = {
+        ...clip.autoTransitions,
+        analysisCache: undefined,
       };
     }
 
@@ -3100,6 +3384,1061 @@ async function bootstrap() {
     }
     res.setHeader('Cache-Control', 'no-store');
     streamVideoWithRange(req, res, wavPath);
+  });
+
+  // Auto SFX Library & Clip Endpoints
+  app.get('/api/v1/sfx/library', async (req, res) => {
+    try {
+      const catParam = typeof req.query.category === 'string' ? req.query.category : undefined;
+      const categoryFilter = catParam ? sanitizeSfxCategory(catParam) : undefined;
+      const items = await listSfxLibrary(categoryFilter);
+      res.json({
+        items: items.map((item) => ({
+          ...item,
+          url: `/api/v1/sfx/file/${item.category}/${encodeURIComponent(item.filename)}`,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao carregar biblioteca de efeitos.',
+      });
+    }
+  });
+
+  app.get('/api/v1/sfx/file/:category/:filename', async (req, res) => {
+    await ensureBuiltinSfxLibrary().catch(() => undefined);
+    const absPath = resolveSafeSfxFileByCategoryAndName(
+      req.params.category,
+      req.params.filename
+    );
+    if (!absPath) {
+      res.status(404).json({ error: 'Efeito sonoro não encontrado.' });
+      return;
+    }
+    streamVideoWithRange(req, res, absPath);
+  });
+
+  app.post('/api/v1/sfx/upload', (req, res) => {
+    sfxUpload.single('audio')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr.message || 'Erro no upload do efeito sonoro.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo WAV ou MP3 enviado.' });
+        return;
+      }
+      try {
+        const items = await listSfxLibrary();
+        const filename = path.basename(req.file.path);
+        const created = items.find((i) => i.filename === filename);
+        res.status(201).json({
+          item: created
+            ? {
+                ...created,
+                url: `/api/v1/sfx/file/${created.category}/${encodeURIComponent(created.filename)}`,
+              }
+            : null,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha ao catalogar efeito enviado.',
+        });
+      }
+    });
+  });
+
+  app.get('/api/v1/clips/:id/auto-sfx/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeAutoSfxProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-sfx/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+
+    const body = (req.body ?? {}) as {
+      autoSfx?: Partial<AutoSfxConfig>;
+      reuseAnalysis?: boolean;
+      applyImmediately?: boolean;
+      seed?: number;
+    };
+
+    const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+    const mergedCfg = sanitizeAutoSfxConfig(
+      {
+        ...(body.autoSfx ?? {}),
+        enabled: body.autoSfx?.enabled ?? clip.autoSfx?.enabled ?? true,
+        status: 'processing',
+        error: undefined,
+      },
+      clip.autoSfx ?? createDefaultAutoSfxConfig({ enabled: true }),
+      clipDur
+    );
+
+    const controller = registerAutoSfxTask(clip.id);
+    const emit = (stage: Parameters<typeof emitAutoSfxProgress>[0]['stage'], pct: number, msg: string) => {
+      emitAutoSfxProgress({
+        clipId: clip.id,
+        status: stage === 'done' ? 'ready' : stage === 'cancelled' ? 'cancelled' : stage === 'error' ? 'error' : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const canReuse =
+        Boolean(body.reuseAnalysis) &&
+        Boolean(mergedCfg.analysisCache) &&
+        Math.abs((mergedCfg.analysisCache?.clipStart ?? -1) - clip.startTime) < 0.05 &&
+        Math.abs((mergedCfg.analysisCache?.clipEnd ?? -1) - clip.endTime) < 0.05;
+
+      let analysisCache = canReuse ? mergedCfg.analysisCache! : undefined;
+      if (!analysisCache) {
+        analysisCache = await analyzeVideoForAutoSfx({
+          clip,
+          mediaPath: storage.getFilePath(media.relativePath),
+          hasAudio: media.hasAudio,
+          segments: transcript?.segments ?? [],
+          signal: controller.signal,
+          onProgress: (stage, pct, message) => emit(stage, pct, message),
+        });
+      } else {
+        emit('selecting', 75, 'Reutilizando análise do vídeo para selecionar novos SFX...');
+      }
+
+      if (controller.signal.aborted) {
+        throw new AutoSfxCancelledError();
+      }
+
+      emit('selecting', 88, 'Sincronizando efeitos sonoros e ajustando intensidade...');
+      const library = await listSfxLibrary();
+      const generated = selectAutoSfxEvents({
+        analysis: analysisCache,
+        library,
+        clipDuration: clipDur,
+        style: mergedCfg.style,
+        intensity: mergedCfg.intensity,
+        duckDuringSpeech: mergedCfg.duckDuringSpeech,
+        seed: Number(body.seed) || 0,
+      });
+
+      const applyNow = Boolean(body.applyImmediately);
+      clip.autoSfx = {
+        ...mergedCfg,
+        enabled: applyNow ? generated.length > 0 : mergedCfg.enabled,
+        events: applyNow ? generated : mergedCfg.events,
+        draftEvents: applyNow ? undefined : generated,
+        hasPendingDraft: !applyNow,
+        analysisCache,
+        previewCacheHash: undefined,
+        previewRelativePath: undefined,
+        status: 'ready',
+        progressStage: 'done',
+        progressPct: 100,
+        progressMessage: `${generated.length} efeitos sonoros sugeridos.`,
+        lastGeneratedAt: new Date().toISOString(),
+        error: undefined,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      emit('done', 100, `${generated.length} efeitos sonoros prontos.`);
+      res.json({
+        clip,
+        autoSfx: clip.autoSfx,
+        reusedAnalysis: canReuse,
+      });
+    } catch (err) {
+      if (err instanceof AutoSfxCancelledError) {
+        clip.autoSfx = {
+          ...mergedCfg,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Análise de Auto SFX cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Análise de Auto SFX cancelada.');
+        res.json({ cancelled: true, clip, autoSfx: clip.autoSfx });
+        return;
+      }
+
+      const message = err instanceof Error ? err.message : 'Falha ao gerar Auto SFX.';
+      clip.autoSfx = {
+        ...mergedCfg,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, autoSfx: clip.autoSfx });
+    } finally {
+      finishAutoSfxTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/auto-sfx/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const hadActive = isAutoSfxProcessing(clip.id);
+    const cancelled = cancelAutoSfxTask(clip.id);
+    if (clip.autoSfx) {
+      clip.autoSfx = {
+        ...clip.autoSfx,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitAutoSfxProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled: cancelled || hadActive,
+      clip,
+      autoSfx: clip.autoSfx ?? createDefaultAutoSfxConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-sfx/preview', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as {
+        autoSfx?: Partial<AutoSfxConfig>;
+        events?: AutoSfxEvent[];
+      };
+      const base = clip.autoSfx ?? createDefaultAutoSfxConfig({ enabled: true });
+      const merged = body.autoSfx
+        ? sanitizeAutoSfxConfig(body.autoSfx, base, Math.max(0.5, clip.endTime - clip.startTime))
+        : base;
+      const previewEvents = Array.isArray(body.events)
+        ? body.events
+        : resolveEffectiveAutoSfxEvents(merged, { includeDraft: true });
+
+      const enhancedWav = resolveExistingEnhancedAudioPath(clip) ?? undefined;
+      const rendered = await renderAutoSfxMixPreviewAudio({
+        clip,
+        mediaPath: storage.getFilePath(media.relativePath),
+        hasAudio: media.hasAudio,
+        events: previewEvents,
+        masterVolume: merged.masterVolume,
+        enhancedAudioPath: enhancedWav,
+      });
+
+      clip.autoSfx = {
+        ...merged,
+        previewCacheHash: rendered.cacheHash,
+        previewRelativePath: rendered.relativePath,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      res.json({
+        cacheHash: rendered.cacheHash,
+        previewUrl: `/api/v1/clips/${clip.id}/auto-sfx/preview-stream?v=${rendered.cacheHash}`,
+        eventCount: previewEvents.length,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao gerar prévia de Auto SFX.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/auto-sfx/preview-stream', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip || !clip.autoSfx?.previewRelativePath) {
+      res.status(404).json({ error: 'Prévia de Auto SFX não gerada.' });
+      return;
+    }
+    if (!storage.fileExists(clip.autoSfx.previewRelativePath)) {
+      res.status(404).json({ error: 'Arquivo de prévia de Auto SFX não encontrado.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    streamVideoWithRange(req, res, storage.getFilePath(clip.autoSfx.previewRelativePath));
+  });
+
+  app.post('/api/v1/clips/:id/auto-sfx/actions', async (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      action?: AutoSfxActionType;
+      eventId?: string;
+      eventPatch?: Partial<AutoSfxEvent>;
+      manualEvent?: { sfxId: string; startSec: number; volume?: number; durationSec?: number };
+    };
+    const allowedActions = new Set<AutoSfxActionType>([
+      'apply_draft',
+      'discard_draft',
+      'update_event',
+      'delete_event',
+      'add_manual_event',
+      'remove_all',
+      'undo',
+      'redo',
+    ]);
+    if (!body.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ error: 'Ação de Auto SFX inválida.' });
+      return;
+    }
+
+    try {
+      const library = await listSfxLibrary();
+      const current = clip.autoSfx ?? createDefaultAutoSfxConfig();
+      const updated = applyAutoSfxAction({
+        config: current,
+        action: body.action,
+        clipDuration: Math.max(0.5, clip.endTime - clip.startTime),
+        library,
+        eventId: body.eventId,
+        eventPatch: body.eventPatch,
+        manualEvent: body.manualEvent,
+      });
+
+      clip.autoSfx = updated;
+      if (clip.enhancements) {
+        clip.enhancements.autoSfx = updated.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, autoSfx: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar efeitos sonoros.',
+      });
+    }
+  });
+
+  // Auto Zoom: Intelligent Multimodal AI Zoom API
+  app.get('/api/v1/clips/:id/auto-zoom/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeAutoZoomProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-zoom/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+
+    const body = (req.body ?? {}) as {
+      autoZoom?: Partial<AutoZoomConfig>;
+      reuseAnalysis?: boolean;
+      applyImmediately?: boolean;
+      seed?: number;
+    };
+
+    const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+    const mergedCfg = sanitizeAutoZoomConfig(
+      {
+        ...(body.autoZoom ?? {}),
+        enabled: body.autoZoom?.enabled ?? clip.autoZoom?.enabled ?? true,
+        status: 'processing',
+        error: undefined,
+      },
+      clip.autoZoom ?? createDefaultAutoZoomConfig({ enabled: true }),
+      clipDur
+    );
+
+    const controller = registerAutoZoomTask(clip.id);
+    const emit = (
+      stage: Parameters<typeof emitAutoZoomProgress>[0]['stage'],
+      pct: number,
+      msg: string
+    ) => {
+      emitAutoZoomProgress({
+        clipId: clip.id,
+        status:
+          stage === 'done'
+            ? 'ready'
+            : stage === 'cancelled'
+              ? 'cancelled'
+              : stage === 'error'
+                ? 'error'
+                : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const canReuse =
+        Boolean(body.reuseAnalysis) &&
+        Boolean(mergedCfg.analysisCache) &&
+        Math.abs((mergedCfg.analysisCache?.clipStart ?? -1) - clip.startTime) < 0.05 &&
+        Math.abs((mergedCfg.analysisCache?.clipEnd ?? -1) - clip.endTime) < 0.05;
+
+      let analysisCache = canReuse ? mergedCfg.analysisCache! : undefined;
+      if (!analysisCache) {
+        const analyzed = await analyzeClipForAutoZoom({
+          clip,
+          mediaPath: storage.getFilePath(media.relativePath),
+          srcWidth: media.width,
+          srcHeight: media.height,
+          hasAudio: media.hasAudio,
+          segments: transcript?.segments ?? [],
+          signal: controller.signal,
+          onProgress: (stage, pct, message) => emit(stage, pct, message),
+        });
+        analysisCache = analyzed.analysis;
+      } else {
+        emit('analyzing_moments', 74, 'Reutilizando análise multimodal para recalcular keyframes...');
+      }
+
+      if (controller.signal.aborted) {
+        throw new AutoZoomCancelledError();
+      }
+
+      emit('generating_keyframes', 88, 'Calculando curvas Ease-In-Out e proteção de headroom...');
+      const generated = generateAutoZoomKeyframes({
+        analysis: analysisCache,
+        clipDuration: clipDur,
+        aspectRatio: clip.aspectRatio,
+        framingMode: clip.framingMode,
+        config: mergedCfg,
+        seed: Number(body.seed) || 0,
+      });
+
+      const applyNow = Boolean(body.applyImmediately);
+      clip.autoZoom = {
+        ...mergedCfg,
+        enabled: applyNow ? generated.length > 0 : mergedCfg.enabled,
+        keyframes: applyNow ? generated : mergedCfg.keyframes,
+        draftKeyframes: applyNow ? undefined : generated,
+        hasPendingDraft: !applyNow,
+        analysisCache,
+        status: 'ready',
+        progressStage: 'done',
+        progressPct: 100,
+        progressMessage: `${generated.length} zooms inteligentes sugeridos.`,
+        lastGeneratedAt: new Date().toISOString(),
+        error: undefined,
+      };
+      if (applyNow && clip.enhancements) {
+        clip.enhancements.autoZoom = clip.autoZoom.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      emit('done', 100, `${generated.length} movimentos de Auto Zoom prontos.`);
+      res.json({
+        clip,
+        autoZoom: clip.autoZoom,
+        reusedAnalysis: canReuse,
+      });
+    } catch (err) {
+      if (err instanceof AutoZoomCancelledError) {
+        clip.autoZoom = {
+          ...mergedCfg,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Análise de Auto Zoom cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Análise de Auto Zoom cancelada.');
+        res.json({ cancelled: true, clip, autoZoom: clip.autoZoom });
+        return;
+      }
+
+      const message = err instanceof Error ? err.message : 'Falha ao gerar Auto Zoom.';
+      clip.autoZoom = {
+        ...mergedCfg,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, autoZoom: clip.autoZoom });
+    } finally {
+      finishAutoZoomTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/auto-zoom/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const hadActive = isAutoZoomProcessing(clip.id);
+    const cancelled = cancelAutoZoomTask(clip.id);
+    if (clip.autoZoom) {
+      clip.autoZoom = {
+        ...clip.autoZoom,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitAutoZoomProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled: cancelled || hadActive,
+      clip,
+      autoZoom: clip.autoZoom ?? createDefaultAutoZoomConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-zoom/actions', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      action?: AutoZoomActionType;
+      keyframeId?: string;
+      keyframePatch?: Partial<AutoZoomKeyframe>;
+      manualKeyframe?: {
+        startSec: number;
+        endSec?: number;
+        peakZoom?: number;
+        focusX?: number;
+        focusY?: number;
+        movementType?: AutoZoomMovementType;
+        label?: string;
+      };
+    };
+
+    const allowedActions = new Set<AutoZoomActionType>([
+      'apply_draft',
+      'discard_draft',
+      'update_keyframe',
+      'delete_keyframe',
+      'add_manual_keyframe',
+      'remove_all',
+      'undo',
+      'redo',
+    ]);
+
+    if (!body.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ error: 'Ação de Auto Zoom inválida.' });
+      return;
+    }
+
+    try {
+      const current = clip.autoZoom ?? createDefaultAutoZoomConfig();
+      const updated = applyAutoZoomAction({
+        config: current,
+        action: body.action,
+        clipDuration: Math.max(0.5, clip.endTime - clip.startTime),
+        keyframeId: body.keyframeId,
+        keyframePatch: body.keyframePatch,
+        manualKeyframe: body.manualKeyframe,
+      });
+
+      clip.autoZoom = updated;
+      if (clip.enhancements) {
+        clip.enhancements.autoZoom = updated.enabled;
+      }
+      if (clip.talkingEdit) {
+        clip.talkingEdit.zoom.enabled = updated.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, autoZoom: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar keyframes do Auto Zoom.',
+      });
+    }
+  });
+
+  // Auto Transitions: Intelligent Scene & Cut Transition AI API
+  app.get('/api/v1/clips/:id/auto-transitions/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeAutoTransitionsProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-transitions/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+
+    const body = (req.body ?? {}) as {
+      autoTransitions?: Partial<AutoTransitionConfig>;
+      reuseAnalysis?: boolean;
+      applyImmediately?: boolean;
+      randomize?: boolean;
+      seed?: number;
+    };
+
+    const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+    const mergedCfg = sanitizeAutoTransitionConfig(
+      {
+        ...(clip.autoTransitions ?? createDefaultAutoTransitionConfig({ enabled: true })),
+        ...(body.autoTransitions ?? {}),
+        enabled: body.autoTransitions?.enabled ?? clip.autoTransitions?.enabled ?? true,
+        status: 'processing',
+        error: undefined,
+      },
+      clipDur
+    );
+
+    const controller = registerAutoTransitionsTask(clip.id);
+    const emit = (
+      stage: Parameters<typeof emitAutoTransitionsProgress>[0]['stage'],
+      pct: number,
+      msg: string
+    ) => {
+      emitAutoTransitionsProgress({
+        clipId: clip.id,
+        status:
+          stage === 'completed'
+            ? 'ready'
+            : stage === 'cancelled'
+              ? 'cancelled'
+              : stage === 'error'
+                ? 'error'
+                : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const canReuse =
+        Boolean(body.reuseAnalysis) &&
+        Boolean(mergedCfg.analysisCache) &&
+        Math.abs((mergedCfg.analysisCache?.clipStart ?? -1) - clip.startTime) < 0.05 &&
+        Math.abs((mergedCfg.analysisCache?.clipEnd ?? -1) - clip.endTime) < 0.05;
+
+      let analysisCache = canReuse ? mergedCfg.analysisCache! : undefined;
+      if (!analysisCache) {
+        analysisCache = await analyzeClipForAutoTransitions({
+          clip,
+          mediaPath: storage.getFilePath(media.relativePath),
+          transcriptSegments: transcript?.segments ?? [],
+          signal: controller.signal,
+          onProgress: (ev) => emit(ev.stage, ev.progressPct, ev.message),
+        });
+      } else {
+        emit(
+          'selecting_transitions',
+          72,
+          'Reutilizando mapa de cortes para gerar nova combinação de transições...'
+        );
+      }
+
+      if (controller.signal.aborted) {
+        throw new AutoTransitionsCancelledError();
+      }
+
+      emit(
+        'selecting_transitions',
+        86,
+        'Selecionando transições compatíveis e preservando cortes secos...'
+      );
+
+      const usedSeed =
+        typeof body.seed === 'number' && Number.isFinite(body.seed)
+          ? body.seed
+          : body.randomize
+            ? ((mergedCfg.lastSeed ?? 100) + Date.now()) % 100000
+            : undefined;
+
+      const selection = selectAutoTransitions({
+        clipId: clip.id,
+        durationSec: clipDur,
+        analysis: analysisCache,
+        config: mergedCfg,
+        activeZoomKeyframes: clip.autoZoom?.enabled ? clip.autoZoom.keyframes : undefined,
+        seed: usedSeed,
+      });
+
+      const applyNow = Boolean(body.applyImmediately);
+      clip.autoTransitions = {
+        ...mergedCfg,
+        enabled: applyNow ? true : mergedCfg.enabled,
+        events: applyNow ? selection.events : mergedCfg.events,
+        draftEvents: applyNow ? undefined : selection.events,
+        hasPendingDraft: !applyNow,
+        analysisCache: selection.analysisCache,
+        status: 'ready',
+        progressStage: 'completed',
+        progressPct: 100,
+        progressMessage: `${selection.events.length} transições sugeridas (${selection.analysisCache.dryCutsPreservedCount} cortes secos preservados).`,
+        lastGeneratedAt: new Date().toISOString(),
+        lastSeed: usedSeed ?? mergedCfg.lastSeed,
+        error: undefined,
+      };
+      if (applyNow && clip.enhancements) {
+        clip.enhancements.autoTransitions = clip.autoTransitions.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      emit(
+        'completed',
+        100,
+        `${selection.events.length} transições inteligentes prontas para revisão.`
+      );
+      res.json({
+        clip,
+        autoTransitions: clip.autoTransitions,
+        reusedAnalysis: canReuse,
+      });
+    } catch (err) {
+      if (err instanceof AutoTransitionsCancelledError) {
+        clip.autoTransitions = {
+          ...mergedCfg,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Análise de Auto Transitions cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Análise cancelada.');
+        res.json({ cancelled: true, clip, autoTransitions: clip.autoTransitions });
+        return;
+      }
+
+      const message = err instanceof Error ? err.message : 'Falha ao gerar Auto Transitions.';
+      clip.autoTransitions = {
+        ...mergedCfg,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, autoTransitions: clip.autoTransitions });
+    } finally {
+      finishAutoTransitionsTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/auto-transitions/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const hadActive = isAutoTransitionsProcessing(clip.id);
+    const cancelled = cancelAutoTransitionsTask(clip.id);
+    if (clip.autoTransitions) {
+      clip.autoTransitions = {
+        ...clip.autoTransitions,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitAutoTransitionsProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled: cancelled || hadActive,
+      clip,
+      autoTransitions: clip.autoTransitions ?? createDefaultAutoTransitionConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/auto-transitions/actions', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as AutoTransitionsActionPayload;
+    const allowedActions = new Set([
+      'apply_draft',
+      'discard_draft',
+      'update_event',
+      'delete_event',
+      'add_manual_event',
+      'remove_all',
+      'undo',
+      'redo',
+    ]);
+
+    if (!body?.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ error: 'Ação de Auto Transitions inválida.' });
+      return;
+    }
+
+    try {
+      const current = clip.autoTransitions ?? createDefaultAutoTransitionConfig();
+      const updated = applyAutoTransitionsAction({
+        config: current,
+        clipId: clip.id,
+        clipDurationSec: Math.max(0.5, clip.endTime - clip.startTime),
+        payload: body,
+      });
+
+      clip.autoTransitions = updated;
+      if (clip.enhancements) {
+        clip.enhancements.autoTransitions = updated.enabled;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, autoTransitions: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar transições.',
+      });
+    }
+  });
+
+  app.post('/api/v1/projects/:id/auto-transitions/apply-all', async (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === project.mediaId);
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === project.id && (!media || t.mediaId === media.id)
+    );
+    const body = (req.body ?? {}) as {
+      sourceClipId?: string;
+      autoTransitions?: Partial<AutoTransitionConfig>;
+      regenerate?: boolean;
+    };
+
+    const projectClips = state.clips.filter((c) => c.projectId === project.id);
+    if (!projectClips.length) {
+      res.status(400).json({ error: 'Nenhum clipe compatível neste projeto.' });
+      return;
+    }
+
+    const sourceClip = body.sourceClipId
+      ? projectClips.find((c) => c.id === body.sourceClipId)
+      : undefined;
+    const baseCfg = sanitizeAutoTransitionConfig({
+      ...(sourceClip?.autoTransitions ?? createDefaultAutoTransitionConfig({ enabled: true })),
+      ...(body.autoTransitions ?? {}),
+      enabled: true,
+    });
+
+    const mediaPath = media ? storage.getFilePath(media.relativePath) : undefined;
+    let updatedCount = 0;
+
+    for (const target of projectClips) {
+      const targetDur = Math.max(0.5, target.endTime - target.startTime);
+      if (targetDur < 1.2) continue;
+
+      const mergedTarget = sanitizeAutoTransitionConfig(
+        {
+          ...baseCfg,
+          events:
+            target.id === sourceClip?.id
+              ? baseCfg.events
+              : target.autoTransitions?.events ?? [],
+          analysisCache: target.autoTransitions?.analysisCache,
+          draftEvents: undefined,
+          hasPendingDraft: false,
+        },
+        targetDur
+      );
+
+      if (body.regenerate !== false && target.id !== sourceClip?.id) {
+        try {
+          const analysis =
+            mergedTarget.analysisCache &&
+            Math.abs(mergedTarget.analysisCache.clipStart - target.startTime) < 0.05 &&
+            Math.abs(mergedTarget.analysisCache.clipEnd - target.endTime) < 0.05
+              ? mergedTarget.analysisCache
+              : await analyzeClipForAutoTransitions({
+                  clip: target,
+                  mediaPath,
+                  transcriptSegments: transcript?.segments ?? [],
+                });
+
+          const selected = selectAutoTransitions({
+            clipId: target.id,
+            durationSec: targetDur,
+            analysis,
+            config: mergedTarget,
+            activeZoomKeyframes: target.autoZoom?.enabled ? target.autoZoom.keyframes : undefined,
+          });
+          mergedTarget.events = selected.events;
+          mergedTarget.analysisCache = selected.analysisCache;
+          mergedTarget.status = 'ready';
+          mergedTarget.progressStage = 'completed';
+          mergedTarget.progressPct = 100;
+          mergedTarget.lastGeneratedAt = new Date().toISOString();
+          mergedTarget.progressMessage = `${selected.events.length} transições aplicadas em lote.`;
+        } catch {
+          // Fall back to keeping config preferences cleanly
+        }
+      }
+
+      target.autoTransitions = mergedTarget;
+      if (target.enhancements) {
+        target.enhancements.autoTransitions = mergedTarget.enabled;
+      }
+      target.updatedAt = new Date().toISOString();
+      updatedCount++;
+    }
+
+    db.commit();
+    res.json({
+      updatedCount,
+      clips: projectClips,
+    });
   });
 
   app.post('/api/v1/clips/:id/ai-emojis/clear', async (req, res) => {

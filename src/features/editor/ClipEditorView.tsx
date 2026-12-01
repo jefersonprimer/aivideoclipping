@@ -29,9 +29,10 @@ import {
   Trash2,
   Upload,
   Volume2,
+  Wand2,
   ZoomIn,
 } from 'lucide-react';
-import { api, formatTimecode } from '../../lib/api';
+import { api, formatTimecode, type SfxLibraryClientItem } from '../../lib/api';
 import { AutoHookPanel } from '../autohook/AutoHookPanel';
 import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
 import { buildClientAutoHookConfig } from '../autohook/autoHookPresets';
@@ -52,6 +53,16 @@ import {
 } from '../aiemoji/aiEmojiPresets';
 import { EnhanceAudioPanel } from '../enhanceaudio/EnhanceAudioPanel';
 import { createDefaultClientEnhanceAudioConfig } from '../enhanceaudio/enhanceAudioPresets';
+import { AutoSfxPanel } from '../autosfx/AutoSfxPanel';
+import { SfxTimelineTrack } from '../autosfx/SfxTimelineTrack';
+import { createDefaultClientAutoSfxConfig } from '../autosfx/autoSfxPresets';
+import { AutoZoomPanel } from '../autozoom/AutoZoomPanel';
+import { ZoomTimelineTrack } from '../autozoom/ZoomTimelineTrack';
+import {
+  createDefaultClientAutoZoomConfig,
+  evaluateClientAutoZoomAtTime,
+  resolveClientEffectiveKeyframes,
+} from '../autozoom/autoZoomPresets';
 import {
   AUDIO_PRESET_LABELS,
   COLOR_PRESET_LABELS,
@@ -65,6 +76,11 @@ import {
   type AspectRatio,
   type AudioEnhancementPreset,
   type AutoHookConfig,
+  type AutoSfxConfig,
+  type AutoSfxEvent,
+  type AutoZoomConfig,
+  type AutoZoomKeyframe,
+  type AutoZoomMovementType,
   type BRollSuggestionMode,
   type Clip,
   type ColorEnhancementPreset,
@@ -73,6 +89,7 @@ import {
   type MediaFile,
   type MotionGraphicsConfig,
   type MusicLibraryTrack,
+  type SfxCategory,
   type SmartCropMode,
   type SpeechCleanupConfig,
   type SplitPersonSettings,
@@ -346,15 +363,54 @@ export function ClipEditorView({
   const [previewingMusic, setPreviewingMusic] = useState(false);
   const [uploadingBrollId, setUploadingBrollId] = useState<string | null>(null);
   const [uploadingCustomMusic, setUploadingCustomMusic] = useState(false);
+  const [autoSfx, setAutoSfx] = useState<AutoSfxConfig>(() =>
+    createDefaultClientAutoSfxConfig()
+  );
+  const [sfxLibrary, setSfxLibrary] = useState<SfxLibraryClientItem[]>([]);
+  const [selectedSfxId, setSelectedSfxId] = useState<string | null>(null);
+  const [generatingAutoSfx, setGeneratingAutoSfx] = useState(false);
+  const [sfxProgressPct, setSfxProgressPct] = useState(0);
+  const [sfxProgressMsg, setSfxProgressMsg] = useState('');
+  const [sfxSeed, setSfxSeed] = useState(1);
+  const [renderingSfxPreview, setRenderingSfxPreview] = useState(false);
+  const [sfxPreviewActive, setSfxPreviewActive] = useState(false);
+  const [sfxPreviewUrl, setSfxPreviewUrl] = useState<string | null>(null);
+  const [playingSoloSfxId, setPlayingSoloSfxId] = useState<string | null>(null);
+  const [uploadingSfx, setUploadingSfx] = useState(false);
+  const [autoZoom, setAutoZoom] = useState<AutoZoomConfig>(() =>
+    createDefaultClientAutoZoomConfig()
+  );
+  const [selectedZoomId, setSelectedZoomId] = useState<string | null>(null);
+  const [generatingAutoZoom, setGeneratingAutoZoom] = useState(false);
+  const [zoomProgressPct, setZoomProgressPct] = useState(0);
+  const [zoomProgressMsg, setZoomProgressMsg] = useState('');
+  const [zoomSeed, setZoomSeed] = useState(1);
+  const [pickingZoomFocus, setPickingZoomFocus] = useState(false);
+  const [dragZoomFocus, setDragZoomFocus] = useState<{
+    keyframeId: string;
+    focusX: number;
+    focusY: number;
+  } | null>(null);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sfxMixAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sfxSoloAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
 
   // UI state
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
-    'trim' | 'autohook' | 'motion' | 'cleanup' | 'audio' | 'talking' | 'subtitles' | 'transcript'
+    | 'trim'
+    | 'autohook'
+    | 'motion'
+    | 'cleanup'
+    | 'audio'
+    | 'sfx'
+    | 'zoom'
+    | 'talking'
+    | 'subtitles'
+    | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [saving, setSaving] = useState(false);
@@ -454,6 +510,34 @@ export function ClipEditorView({
       setAbAudioMode(
         loadedEnhance.enabled && loadedEnhance.cachedRelativePath ? 'enhanced' : 'original'
       );
+      const loadedSfx = data.clip.autoSfx
+        ? createDefaultClientAutoSfxConfig(data.clip.autoSfx)
+        : createDefaultClientAutoSfxConfig({
+            enabled: Boolean(data.clip.enhancements?.autoSfx),
+          });
+      setAutoSfx(loadedSfx);
+      const initialSfxEvents =
+        loadedSfx.hasPendingDraft && loadedSfx.draftEvents?.length
+          ? loadedSfx.draftEvents
+          : loadedSfx.events;
+      setSelectedSfxId(initialSfxEvents[0]?.id ?? null);
+      setSfxPreviewActive(false);
+      setSfxPreviewUrl(
+        loadedSfx.previewCacheHash
+          ? `/api/v1/clips/${data.clip.id}/auto-sfx/preview-stream?v=${encodeURIComponent(loadedSfx.previewCacheHash)}`
+          : null
+      );
+      const loadedZoom = data.clip.autoZoom
+        ? createDefaultClientAutoZoomConfig(data.clip.autoZoom)
+        : createDefaultClientAutoZoomConfig({
+            enabled: Boolean(data.clip.enhancements?.autoZoom),
+          });
+      setAutoZoom(loadedZoom);
+      const initialZoomKeyframes =
+        loadedZoom.hasPendingDraft && loadedZoom.draftKeyframes?.length
+          ? loadedZoom.draftKeyframes
+          : loadedZoom.keyframes;
+      setSelectedZoomId(initialZoomKeyframes[0]?.id ?? null);
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -471,6 +555,10 @@ export function ClipEditorView({
       .listLibrary()
       .then((res) => setMusicTracks(res.tracks ?? []))
       .catch(() => undefined);
+    void api.sfx
+      .listLibrary()
+      .then((res) => setSfxLibrary(res.items ?? []))
+      .catch(() => undefined);
     void api.enhanceAudio
       .listBackends()
       .then((res) => {
@@ -484,6 +572,8 @@ export function ClipEditorView({
     return () => {
       audioPreviewRef.current?.pause();
       enhancedAudioRef.current?.pause();
+      sfxMixAudioRef.current?.pause();
+      sfxSoloAudioRef.current?.pause();
     };
   }, [loadData]);
 
@@ -568,6 +658,9 @@ export function ClipEditorView({
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
         }
+        if (sfxMixAudioRef.current) {
+          sfxMixAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
+        }
         setCurrentTime(jumpTo);
         return true;
       }
@@ -581,8 +674,13 @@ export function ClipEditorView({
     enhanceAudio.cachedRelativePath &&
     media?.hasAudio
   );
+  const sfxMixTrackActive =
+    previewMode === 'live' && sfxPreviewActive && Boolean(sfxPreviewUrl);
   const usingEnhancedAudioTrack =
-    previewMode === 'live' && hasCachedEnhancedAudio && abAudioMode === 'enhanced';
+    previewMode === 'live' &&
+    !sfxMixTrackActive &&
+    hasCachedEnhancedAudio &&
+    abAudioMode === 'enhanced';
   const enhancedAudioStreamUrl =
     clip && hasCachedEnhancedAudio
       ? api.enhanceAudio.getStreamUrl(clip.id, enhanceAudio.cacheHash)
@@ -604,6 +702,23 @@ export function ClipEditorView({
       ea.pause();
     }
   }, [usingEnhancedAudioTrack, startTime, enhancedAudioStreamUrl]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const sm = sfxMixAudioRef.current;
+    if (!video || !sm) return;
+    if (sfxMixTrackActive) {
+      const targetRel = Math.max(0, video.currentTime - startTime);
+      if (Math.abs(sm.currentTime - targetRel) > 0.06) {
+        sm.currentTime = targetRel;
+      }
+      if (!video.paused && sm.paused) {
+        void sm.play().catch(() => undefined);
+      }
+    } else if (!sm.paused) {
+      sm.pause();
+    }
+  }, [sfxMixTrackActive, startTime, sfxPreviewUrl]);
 
   // High-precision 35ms monitor so short filler cuts (<250ms) are skipped cleanly during live cleaned preview
   useEffect(() => {
@@ -639,6 +754,9 @@ export function ClipEditorView({
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = 0;
         }
+        if (sfxMixAudioRef.current) {
+          sfxMixAudioRef.current.currentTime = 0;
+        }
       } else if (
         bottomVideoRef.current &&
         (framingMode === 'split_screen' || framingMode === 'smart_layout') &&
@@ -658,9 +776,21 @@ export function ClipEditorView({
         }
       }
 
+      const sm = sfxMixAudioRef.current;
+      if (sm && sfxMixTrackActive) {
+        const expectedRel = Math.max(0, video.currentTime - startTime);
+        if (Math.abs(sm.currentTime - expectedRel) > 0.1) {
+          sm.currentTime = expectedRel;
+        }
+        if (!video.paused && sm.paused) {
+          void sm.play().catch(() => undefined);
+        }
+      }
+
       setCurrentTime(video.currentTime);
     } else {
       enhancedAudioRef.current?.pause();
+      sfxMixAudioRef.current?.pause();
       setCurrentTime(startTime + video.currentTime);
     }
   };
@@ -669,6 +799,7 @@ export function ClipEditorView({
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
     const ea = enhancedAudioRef.current;
+    const sm = sfxMixAudioRef.current;
     if (!video) return;
     if (video.paused) {
       if (previewMode === 'live' && (video.currentTime < startTime || video.currentTime >= endTime)) {
@@ -682,11 +813,16 @@ export function ClipEditorView({
         ea.currentTime = Math.max(0, video.currentTime - startTime);
         void ea.play().catch(() => undefined);
       }
+      if (sm && sfxMixTrackActive) {
+        sm.currentTime = Math.max(0, video.currentTime - startTime);
+        void sm.play().catch(() => undefined);
+      }
       void video.play().catch(() => undefined);
     } else {
       video.pause();
       bot?.pause();
       ea?.pause();
+      sm?.pause();
     }
   };
 
@@ -703,6 +839,9 @@ export function ClipEditorView({
     }
     if (enhancedAudioRef.current && previewMode === 'live') {
       enhancedAudioRef.current.currentTime = Math.max(0, clamped - startTime);
+    }
+    if (sfxMixAudioRef.current && previewMode === 'live') {
+      sfxMixAudioRef.current.currentTime = Math.max(0, clamped - startTime);
     }
   };
 
@@ -895,6 +1034,8 @@ export function ClipEditorView({
         speechCleanup,
         aiEmojiConfig,
         enhanceAudio,
+        autoSfx,
+        autoZoom,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -923,6 +1064,12 @@ export function ClipEditorView({
       }
       if (updated.enhanceAudio) {
         setEnhanceAudio(createDefaultClientEnhanceAudioConfig(updated.enhanceAudio));
+      }
+      if (updated.autoSfx) {
+        setAutoSfx(createDefaultClientAutoSfxConfig(updated.autoSfx));
+      }
+      if (updated.autoZoom) {
+        setAutoZoom(createDefaultClientAutoZoomConfig(updated.autoZoom));
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -1002,6 +1149,309 @@ export function ClipEditorView({
       setError(
         err instanceof Error ? err.message : 'Erro ao restaurar áudio original.'
       );
+    }
+  };
+
+  const handleGenerateAutoSfx = async (opts?: { reuseAnalysis?: boolean }) => {
+    if (!clip) return;
+    setGeneratingAutoSfx(true);
+    setSfxProgressPct(6);
+    setSfxProgressMsg('Iniciando análise inteligente de SFX...');
+    setSfxPreviewActive(false);
+    sfxMixAudioRef.current?.pause();
+    setError(null);
+    const nextSeed = opts?.reuseAnalysis ? sfxSeed + 1 : 0;
+    if (opts?.reuseAnalysis) {
+      setSfxSeed(nextSeed);
+    }
+    const unsubscribe = api.autoSfx.subscribeProgress(clip.id, (ev) => {
+      setSfxProgressPct(ev.progressPct);
+      setSfxProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.autoSfx.generate(clip.id, {
+        autoSfx: {
+          ...autoSfx,
+          enabled: true,
+        },
+        reuseAnalysis: Boolean(opts?.reuseAnalysis),
+        applyImmediately: false,
+        seed: nextSeed,
+      });
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoSfxConfig(res.autoSfx);
+      setAutoSfx(nextCfg);
+      const draftOrEvents =
+        nextCfg.hasPendingDraft && nextCfg.draftEvents
+          ? nextCfg.draftEvents
+          : nextCfg.events;
+      setSelectedSfxId(draftOrEvents[0]?.id ?? null);
+      if (!res.cancelled) {
+        setSfxProgressPct(100);
+        setPreviewMode('live');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao gerar efeitos sonoros automáticos.'
+      );
+    } finally {
+      unsubscribe();
+      setGeneratingAutoSfx(false);
+    }
+  };
+
+  const handleCancelAutoSfx = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.autoSfx.cancel(clip.id);
+      setClip(res.clip);
+      setAutoSfx(createDefaultClientAutoSfxConfig(res.autoSfx));
+      setGeneratingAutoSfx(false);
+      setSfxProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar análise de Auto SFX.'
+      );
+    }
+  };
+
+  const handleToggleSfxMixPreview = async () => {
+    if (!clip) return;
+    if (sfxPreviewActive) {
+      setSfxPreviewActive(false);
+      sfxMixAudioRef.current?.pause();
+      return;
+    }
+    setRenderingSfxPreview(true);
+    setError(null);
+    try {
+      const activeList =
+        autoSfx.hasPendingDraft && Array.isArray(autoSfx.draftEvents)
+          ? autoSfx.draftEvents
+          : autoSfx.events;
+      const res = await api.autoSfx.preview(clip.id, {
+        autoSfx,
+        events: activeList,
+      });
+      setSfxPreviewUrl(res.previewUrl);
+      setPreviewMode('live');
+      setSfxPreviewActive(true);
+      const video = videoRef.current;
+      if (video && video.paused) {
+        void video.play().catch(() => undefined);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao gerar prévia mixada de SFX.'
+      );
+    } finally {
+      setRenderingSfxPreview(false);
+    }
+  };
+
+  const handleAutoSfxAction = async (payload: {
+    action:
+      | 'apply_draft'
+      | 'discard_draft'
+      | 'update_event'
+      | 'delete_event'
+      | 'add_manual_event'
+      | 'remove_all'
+      | 'undo'
+      | 'redo';
+    eventId?: string;
+    eventPatch?: Partial<AutoSfxEvent>;
+    manualEvent?: { sfxId: string; startSec: number; volume?: number; durationSec?: number };
+  }) => {
+    if (!clip) return;
+    setError(null);
+    setSfxPreviewActive(false);
+    sfxMixAudioRef.current?.pause();
+    try {
+      const res = await api.autoSfx.performAction(clip.id, payload);
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoSfxConfig(res.autoSfx);
+      setAutoSfx(nextCfg);
+      const list =
+        nextCfg.hasPendingDraft && Array.isArray(nextCfg.draftEvents)
+          ? nextCfg.draftEvents
+          : nextCfg.events;
+      if (payload.action === 'delete_event' || payload.action === 'remove_all' || payload.action === 'discard_draft') {
+        setSelectedSfxId(list[0]?.id ?? null);
+      } else if (payload.action === 'add_manual_event' && list.length > 0) {
+        const added = [...list].sort((a, b) => Math.abs(a.startSec - (payload.manualEvent?.startSec ?? 0)) - Math.abs(b.startSec - (payload.manualEvent?.startSec ?? 0)))[0];
+        if (added) setSelectedSfxId(added.id);
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar trilha de efeitos sonoros.'
+      );
+    }
+  };
+
+  const handleGenerateAutoZoom = async (opts?: {
+    reuseAnalysis?: boolean;
+    applyImmediately?: boolean;
+  }) => {
+    if (!clip) return;
+    setGeneratingAutoZoom(true);
+    setZoomProgressPct(6);
+    setZoomProgressMsg('Iniciando rastreamento facial e análise multimodal...');
+    setError(null);
+    const nextSeed = opts?.reuseAnalysis ? zoomSeed + 1 : 0;
+    if (opts?.reuseAnalysis) {
+      setZoomSeed(nextSeed);
+    }
+    const unsubscribe = api.autoZoom.subscribeProgress(clip.id, (ev) => {
+      setZoomProgressPct(ev.progressPct);
+      setZoomProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.autoZoom.generate(clip.id, {
+        autoZoom: {
+          ...autoZoom,
+          enabled: true,
+        },
+        reuseAnalysis: Boolean(opts?.reuseAnalysis),
+        applyImmediately: Boolean(opts?.applyImmediately),
+        seed: nextSeed,
+      });
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoZoomConfig(res.autoZoom);
+      setAutoZoom(nextCfg);
+      const list =
+        nextCfg.hasPendingDraft && nextCfg.draftKeyframes
+          ? nextCfg.draftKeyframes
+          : nextCfg.keyframes;
+      setSelectedZoomId(list[0]?.id ?? null);
+      if (!res.cancelled) {
+        setZoomProgressPct(100);
+        setPreviewMode('live');
+        setCompareView('after');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao gerar keyframes de Auto Zoom.'
+      );
+    } finally {
+      unsubscribe();
+      setGeneratingAutoZoom(false);
+    }
+  };
+
+  const handleCancelAutoZoom = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.autoZoom.cancel(clip.id);
+      setClip(res.clip);
+      setAutoZoom(createDefaultClientAutoZoomConfig(res.autoZoom));
+      setGeneratingAutoZoom(false);
+      setZoomProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar análise de Auto Zoom.'
+      );
+    }
+  };
+
+  const handleAutoZoomAction = async (payload: {
+    action:
+      | 'apply_draft'
+      | 'discard_draft'
+      | 'update_keyframe'
+      | 'delete_keyframe'
+      | 'add_manual_keyframe'
+      | 'remove_all'
+      | 'undo'
+      | 'redo';
+    keyframeId?: string;
+    keyframePatch?: Partial<AutoZoomKeyframe>;
+    manualKeyframe?: {
+      startSec: number;
+      endSec?: number;
+      peakZoom?: number;
+      focusX?: number;
+      focusY?: number;
+      movementType?: AutoZoomMovementType;
+      label?: string;
+    };
+  }) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.autoZoom.performAction(clip.id, payload);
+      setClip(res.clip);
+      const nextCfg = createDefaultClientAutoZoomConfig(res.autoZoom);
+      setAutoZoom(nextCfg);
+      const list =
+        nextCfg.hasPendingDraft && Array.isArray(nextCfg.draftKeyframes)
+          ? nextCfg.draftKeyframes
+          : nextCfg.keyframes;
+      if (
+        payload.action === 'delete_keyframe' ||
+        payload.action === 'remove_all' ||
+        payload.action === 'discard_draft'
+      ) {
+        setSelectedZoomId(list[0]?.id ?? null);
+      } else if (payload.action === 'add_manual_keyframe' && list.length > 0) {
+        const added = [...list].sort(
+          (a, b) =>
+            Math.abs(a.startSec - (payload.manualKeyframe?.startSec ?? 0)) -
+            Math.abs(b.startSec - (payload.manualKeyframe?.startSec ?? 0))
+        )[0];
+        if (added) setSelectedZoomId(added.id);
+      }
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar trilha de Auto Zoom.'
+      );
+    }
+  };
+
+  const handlePlaySoloSfx = (item: SfxLibraryClientItem) => {
+    const audio = sfxSoloAudioRef.current;
+    if (!audio) return;
+    if (playingSoloSfxId === item.id) {
+      audio.pause();
+      setPlayingSoloSfxId(null);
+      return;
+    }
+    audio.src = item.url;
+    audio.volume = Math.min(1, item.defaultVolume * 1.1);
+    void audio
+      .play()
+      .then(() => setPlayingSoloSfxId(item.id))
+      .catch(() => setPlayingSoloSfxId(null));
+  };
+
+  const handleUploadSfx = async (file: File, category: SfxCategory) => {
+    setUploadingSfx(true);
+    setError(null);
+    try {
+      const res = await api.sfx.upload(file, category);
+      const listRes = await api.sfx.listLibrary();
+      setSfxLibrary(listRes.items ?? []);
+      if (res.item && clip) {
+        await handleAutoSfxAction({
+          action: 'add_manual_event',
+          manualEvent: {
+            sfxId: res.item.id,
+            startSec: Math.max(0, Math.min(clipDuration - 0.25, relPlayheadSec)),
+          },
+        });
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao importar efeito sonoro WAV/MP3.'
+      );
+    } finally {
+      setUploadingSfx(false);
     }
   };
 
@@ -1510,12 +1960,52 @@ export function ClipEditorView({
     }${hueRotate !== 0 ? ` hue-rotate(${hueRotate}deg)` : ''}`;
   }, [compareView, talkingEdit?.videoEnhancement]);
 
+  const effectiveAutoZoomKeyframes = useMemo(() => {
+    const base = resolveClientEffectiveKeyframes(autoZoom, true);
+    if (!dragZoomFocus) return base;
+    return base.map((kf) =>
+      kf.id === dragZoomFocus.keyframeId
+        ? { ...kf, focusX: dragZoomFocus.focusX, focusY: dragZoomFocus.focusY }
+        : kf
+    );
+  }, [autoZoom, dragZoomFocus]);
+
+  const selectedZoomKeyframe = useMemo(() => {
+    const list =
+      autoZoom.hasPendingDraft && Array.isArray(autoZoom.draftKeyframes)
+        ? autoZoom.draftKeyframes
+        : autoZoom.keyframes;
+    const found = list.find((k) => k.id === selectedZoomId) ?? null;
+    if (!found) return null;
+    if (dragZoomFocus && dragZoomFocus.keyframeId === found.id) {
+      return {
+        ...found,
+        focusX: dragZoomFocus.focusX,
+        focusY: dragZoomFocus.focusY,
+      };
+    }
+    return found;
+  }, [autoZoom.hasPendingDraft, autoZoom.draftKeyframes, autoZoom.keyframes, selectedZoomId, dragZoomFocus]);
+
   const liveZoomTransform = useMemo((): React.CSSProperties => {
-    if (
-      compareView === 'before' ||
-      !talkingEdit?.zoom.enabled ||
-      !talkingEdit.zoom.keyframes.length
-    ) {
+    if (compareView === 'before') {
+      return {};
+    }
+    if (effectiveAutoZoomKeyframes.length > 0) {
+      const evalState = evaluateClientAutoZoomAtTime(
+        effectiveAutoZoomKeyframes,
+        relPlayheadSec
+      );
+      if (evalState.scale <= 1.001) {
+        return { transition: 'transform 120ms ease-out' };
+      }
+      return {
+        transform: `scale(${evalState.scale.toFixed(4)})`,
+        transformOrigin: `${(evalState.focusX * 100).toFixed(2)}% ${(evalState.focusY * 100).toFixed(2)}%`,
+        willChange: 'transform',
+      };
+    }
+    if (!talkingEdit?.zoom.enabled || !talkingEdit.zoom.keyframes.length) {
       return {};
     }
     const active = talkingEdit.zoom.keyframes.find(
@@ -1532,7 +2022,7 @@ export function ClipEditorView({
       transformOrigin: `${Math.round(active.focusX * 100)}% ${Math.round(active.focusY * 100)}%`,
       transition: 'transform 180ms ease-out',
     };
-  }, [compareView, talkingEdit?.zoom, relPlayheadSec]);
+  }, [compareView, effectiveAutoZoomKeyframes, talkingEdit?.zoom, relPlayheadSec]);
 
   const activeBrollSlot = useMemo(() => {
     if (compareView === 'before' || !talkingEdit || talkingEdit.broll.mode === 'none') {
@@ -1801,7 +2291,7 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
-                    muted={usingEnhancedAudioTrack}
+                    muted={usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
                     onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                     onTimeUpdate={handleTimeUpdate}
@@ -1874,7 +2364,7 @@ export function ClipEditorView({
                         <div className="relative h-full w-full overflow-hidden bg-black">
                           <video
                             ref={videoRef}
-                            muted={usingEnhancedAudioTrack}
+                            muted={usingEnhancedAudioTrack || sfxMixTrackActive}
                             src={`/api/v1/media/${media.id}/stream`}
                             onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                             onPlay={() => setIsPlaying(true)}
@@ -1888,7 +2378,7 @@ export function ClipEditorView({
                           <div className={`relative w-full overflow-hidden bg-black ${fullCam ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
                             <video
                               ref={videoRef}
-                              muted={usingEnhancedAudioTrack}
+                              muted={usingEnhancedAudioTrack || sfxMixTrackActive}
                               src={`/api/v1/media/${media.id}/stream`}
                               onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                               onPlay={() => {
@@ -1923,12 +2413,13 @@ export function ClipEditorView({
                 <>
                   <div
                     className="flex h-full w-full flex-col cursor-pointer"
+                    style={liveZoomTransform}
                     onClick={togglePlay}
                   >
                     <div className="relative h-1/2 w-full overflow-hidden border-b border-zinc-800/70 bg-black">
                       <video
                         ref={videoRef}
-                        muted={usingEnhancedAudioTrack}
+                        muted={usingEnhancedAudioTrack || sfxMixTrackActive}
                         src={`/api/v1/media/${media.id}/stream`}
                         onPlay={() => {
                           setIsPlaying(true);
@@ -2048,7 +2539,7 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
-                    muted={usingEnhancedAudioTrack}
+                    muted={usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
                     onPlay={() => {
                       setIsPlaying(true);
@@ -2056,10 +2547,15 @@ export function ClipEditorView({
                         enhancedAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - startTime);
                         void enhancedAudioRef.current.play().catch(() => undefined);
                       }
+                      if (sfxMixTrackActive && sfxMixAudioRef.current && videoRef.current) {
+                        sfxMixAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - startTime);
+                        void sfxMixAudioRef.current.play().catch(() => undefined);
+                      }
                     }}
                     onPause={() => {
                       setIsPlaying(false);
                       enhancedAudioRef.current?.pause();
+                      sfxMixAudioRef.current?.pause();
                     }}
                     onTimeUpdate={handleTimeUpdate}
                     onClick={togglePlay}
@@ -2303,6 +2799,106 @@ export function ClipEditorView({
                       }))
                     }
                   />
+                )}
+
+              {/* Interactive Auto Zoom Focal Point Reticle Overlay */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                inspectorTab === 'zoom' &&
+                selectedZoomKeyframe && (
+                  <>
+                    {pickingZoomFocus && (
+                      <div
+                        className="absolute inset-0 z-30 cursor-crosshair bg-indigo-950/15"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const pt = pointerPosition(
+                            e as unknown as React.PointerEvent<HTMLDivElement>
+                          );
+                          const focusX = Number(Math.max(0.05, Math.min(0.95, pt.x)).toFixed(3));
+                          const focusY = Number(Math.max(0.05, Math.min(0.92, pt.y)).toFixed(3));
+                          setPickingZoomFocus(false);
+                          void handleAutoZoomAction({
+                            action: 'update_keyframe',
+                            keyframeId: selectedZoomKeyframe.id,
+                            keyframePatch: { focusX, focusY },
+                          });
+                        }}
+                      />
+                    )}
+                    <div className="absolute top-2.5 left-2.5 z-30 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPickingZoomFocus((prev) => !prev);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-medium shadow ${
+                          pickingZoomFocus
+                            ? 'border-indigo-400 bg-indigo-600 text-white'
+                            : 'border-zinc-700 bg-zinc-950/85 text-zinc-200 hover:bg-zinc-900'
+                        }`}
+                      >
+                        <Crosshair className="h-3 w-3" />
+                        {pickingZoomFocus ? 'Clique no vídeo...' : 'Focar no clique'}
+                      </button>
+                    </div>
+                    <div
+                      title="Arraste para reposicionar o ponto focal do Auto Zoom"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const parentEl = e.currentTarget.parentElement;
+                        if (!parentEl) return;
+                        const handleEl = e.currentTarget;
+                        handleEl.setPointerCapture(e.pointerId);
+                        const kfId = selectedZoomKeyframe.id;
+                        const updateFromPointer = (clientX: number, clientY: number) => {
+                          const rect = parentEl.getBoundingClientRect();
+                          const focusX = Number(
+                            Math.max(0.05, Math.min(0.95, (clientX - rect.left) / Math.max(1, rect.width))).toFixed(3)
+                          );
+                          const focusY = Number(
+                            Math.max(0.05, Math.min(0.92, (clientY - rect.top) / Math.max(1, rect.height))).toFixed(3)
+                          );
+                          return { focusX, focusY };
+                        };
+                        const onMove = (moveEvt: PointerEvent) => {
+                          const next = updateFromPointer(moveEvt.clientX, moveEvt.clientY);
+                          setDragZoomFocus({ keyframeId: kfId, ...next });
+                        };
+                        const onUp = (upEvt: PointerEvent) => {
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          window.removeEventListener('pointercancel', onUp);
+                          try {
+                            if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+                              handleEl.releasePointerCapture(upEvt.pointerId);
+                            }
+                          } catch {
+                            // ignore
+                          }
+                          const next = updateFromPointer(upEvt.clientX, upEvt.clientY);
+                          setDragZoomFocus(null);
+                          void handleAutoZoomAction({
+                            action: 'update_keyframe',
+                            keyframeId: kfId,
+                            keyframePatch: next,
+                          });
+                        };
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                        window.addEventListener('pointercancel', onUp);
+                      }}
+                      style={{
+                        left: `${Math.round(selectedZoomKeyframe.focusX * 100)}%`,
+                        top: `${Math.round(selectedZoomKeyframe.focusY * 100)}%`,
+                      }}
+                      className="absolute z-30 -translate-x-1/2 -translate-y-1/2 cursor-grab active:cursor-grabbing rounded-full border-2 border-indigo-400 bg-indigo-500/25 p-1.5 text-white shadow-lg"
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                    </div>
+                  </>
                 )}
             </div>
           </div>
@@ -2688,6 +3284,65 @@ export function ClipEditorView({
               }}
               onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
             />
+
+            <SfxTimelineTrack
+              config={autoSfx}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              library={sfxLibrary}
+              selectedEventId={selectedSfxId}
+              playingSoloSfxId={playingSoloSfxId}
+              onSelectEvent={(id) => {
+                setSelectedSfxId(id);
+                if (id) setInspectorTab('sfx');
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onUpdateEvent={(eventId, patch) =>
+                void handleAutoSfxAction({
+                  action: 'update_event',
+                  eventId,
+                  eventPatch: patch,
+                })
+              }
+              onDeleteEvent={(eventId) =>
+                void handleAutoSfxAction({ action: 'delete_event', eventId })
+              }
+              onUndo={() => void handleAutoSfxAction({ action: 'undo' })}
+              onRedo={() => void handleAutoSfxAction({ action: 'redo' })}
+              onPlaySoloSfx={handlePlaySoloSfx}
+              onOpenSfxTab={() => setInspectorTab('sfx')}
+            />
+
+            <ZoomTimelineTrack
+              config={autoZoom}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedKeyframeId={selectedZoomId}
+              onSelectKeyframe={(id) => {
+                setSelectedZoomId(id);
+                if (id) setInspectorTab('zoom');
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onUpdateKeyframe={(keyframeId, patch) =>
+                void handleAutoZoomAction({
+                  action: 'update_keyframe',
+                  keyframeId,
+                  keyframePatch: patch,
+                })
+              }
+              onDeleteKeyframe={(keyframeId) =>
+                void handleAutoZoomAction({ action: 'delete_keyframe', keyframeId })
+              }
+              onAddManualKeyframe={(sec) =>
+                void handleAutoZoomAction({
+                  action: 'add_manual_keyframe',
+                  manualKeyframe: { startSec: sec },
+                })
+              }
+              onUndo={() => void handleAutoZoomAction({ action: 'undo' })}
+              onRedo={() => void handleAutoZoomAction({ action: 'redo' })}
+              onOpenZoomTab={() => setInspectorTab('zoom')}
+            />
           </div>
         </div>
 
@@ -2698,6 +3353,20 @@ export function ClipEditorView({
             onEnded={() => setPreviewingMusic(false)}
             className="hidden"
           />
+          <audio
+            ref={sfxSoloAudioRef}
+            onEnded={() => setPlayingSoloSfxId(null)}
+            className="hidden"
+          />
+          {sfxPreviewUrl && (
+            <audio
+              ref={sfxMixAudioRef}
+              src={sfxPreviewUrl}
+              muted={!sfxMixTrackActive}
+              preload="auto"
+              className="hidden"
+            />
+          )}
           {enhancedAudioStreamUrl && (
             <audio
               ref={enhancedAudioRef}
@@ -2716,6 +3385,8 @@ export function ClipEditorView({
                   { id: 'motion', label: 'Motion' },
                   { id: 'cleanup', label: 'Limpeza' },
                   { id: 'audio', label: 'Áudio IA' },
+                  { id: 'sfx', label: 'Auto SFX' },
+                  { id: 'zoom', label: 'Auto Zoom' },
                   ...(talkingEdit
                     ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
                     : []),
@@ -3459,6 +4130,95 @@ export function ClipEditorView({
                   setPreviewMode('live');
                   setAbAudioMode(mode);
                 }}
+              />
+            )}
+
+            {inspectorTab === 'sfx' && (
+              <AutoSfxPanel
+                value={autoSfx}
+                hasAudio={Boolean(media.hasAudio)}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                library={sfxLibrary}
+                generating={generatingAutoSfx}
+                progressPct={sfxProgressPct}
+                progressMessage={sfxProgressMsg}
+                renderingPreview={renderingSfxPreview}
+                previewActive={sfxPreviewActive}
+                playingSoloSfxId={playingSoloSfxId}
+                uploadingSfx={uploadingSfx}
+                onChange={(next) => {
+                  setAutoSfx(next);
+                  setSfxPreviewActive(false);
+                }}
+                onGenerate={(opts) => void handleGenerateAutoSfx(opts)}
+                onCancel={() => void handleCancelAutoSfx()}
+                onToggleMixPreview={() => void handleToggleSfxMixPreview()}
+                onApplyDraft={() =>
+                  void handleAutoSfxAction({ action: 'apply_draft' })
+                }
+                onDiscardDraft={() =>
+                  void handleAutoSfxAction({ action: 'discard_draft' })
+                }
+                onRemoveAll={() =>
+                  void handleAutoSfxAction({ action: 'remove_all' })
+                }
+                onAddManualSfx={(sfxId, startSec) =>
+                  void handleAutoSfxAction({
+                    action: 'add_manual_event',
+                    manualEvent: { sfxId, startSec },
+                  })
+                }
+                onPlaySoloSfx={handlePlaySoloSfx}
+                onUploadSfx={(file, category) =>
+                  void handleUploadSfx(file, category)
+                }
+              />
+            )}
+
+            {inspectorTab === 'zoom' && (
+              <AutoZoomPanel
+                value={autoZoom}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                selectedKeyframeId={selectedZoomId}
+                generating={generatingAutoZoom}
+                progressPct={zoomProgressPct}
+                progressMessage={zoomProgressMsg}
+                onChange={(next) => {
+                  setAutoZoom(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onGenerate={(opts) => void handleGenerateAutoZoom(opts)}
+                onCancel={() => void handleCancelAutoZoom()}
+                onApplyDraft={() =>
+                  void handleAutoZoomAction({ action: 'apply_draft' })
+                }
+                onDiscardDraft={() =>
+                  void handleAutoZoomAction({ action: 'discard_draft' })
+                }
+                onRemoveAll={() =>
+                  void handleAutoZoomAction({ action: 'remove_all' })
+                }
+                onSelectKeyframe={(id) => setSelectedZoomId(id)}
+                onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+                onToggleKeyframeEnabled={(keyframeId, enabled) =>
+                  void handleAutoZoomAction({
+                    action: 'update_keyframe',
+                    keyframeId,
+                    keyframePatch: { enabled },
+                  })
+                }
+                onDeleteKeyframe={(keyframeId) =>
+                  void handleAutoZoomAction({ action: 'delete_keyframe', keyframeId })
+                }
+                onAddManualKeyframe={(sec) =>
+                  void handleAutoZoomAction({
+                    action: 'add_manual_keyframe',
+                    manualKeyframe: { startSec: sec },
+                  })
+                }
               />
             )}
 
