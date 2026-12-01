@@ -57,6 +57,7 @@ const STORAGE_CATEGORIES = [
   'sfx_cache',
   'zoom_cache',
   'transition_cache',
+  'dubbing_cache',
   'job_checkpoints',
 ] as const;
 

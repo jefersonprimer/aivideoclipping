@@ -23,7 +23,12 @@ import type {
   AutoZoomKeyframe,
   AutoZoomMovementType,
   AutoZoomProgressEvent,
+  CaptionTranslationConfig,
+  CaptionTranslationProgressEvent,
   Clip,
+  ClipLocalizedVersion,
+  DubbedDialogueSegment,
+  DubbedSpeakerProfile,
   EnhanceAudioConfig,
   EnhanceAudioProgressEvent,
   EnhancementOptions,
@@ -48,7 +53,37 @@ import type {
   TalkingEditConfig,
   Transcript,
   TranscriptSegment,
+  TranslatedCaptionSegment,
+  VoiceDubbingConfig,
+  VoiceDubbingProfileId,
+  VoiceDubbingProgressEvent,
 } from '../types/studio';
+
+export interface LocalizationLanguageOption {
+  code: string;
+  shortCode: string;
+  label: string;
+  nativeName: string;
+  isDefaultTen: boolean;
+}
+
+export interface LocalizationVoiceProfileOption {
+  id: VoiceDubbingProfileId;
+  label: string;
+  description: string;
+  pitchScale: number;
+  timbrePreset: 'neutral' | 'warm' | 'bright' | 'deep';
+  requiresConsent: boolean;
+}
+
+export interface LocalizationProviderOption {
+  id: string;
+  label: string;
+  available: boolean;
+  localOnly: boolean;
+  supportsCloning?: boolean;
+  note?: string;
+}
 
 export type SfxLibraryClientItem = SfxLibraryItem & { url: string };
 
@@ -307,6 +342,8 @@ export const api = {
         autoZoom?: Partial<AutoZoomConfig>;
         autoTransitions?: Partial<AutoTransitionConfig>;
         autoColor?: Partial<AutoColorConfig>;
+        voiceDubbing?: Partial<VoiceDubbingConfig>;
+        captionTranslation?: Partial<CaptionTranslationConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -315,6 +352,21 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    getDownloadUrl: (
+      id: string,
+      opts?: {
+        subtitleSource?: 'auto' | 'original' | 'translated' | 'bilingual';
+        audioMode?: 'original' | 'dubbed';
+        language?: string;
+      }
+    ) => {
+      const params = new URLSearchParams();
+      if (opts?.subtitleSource) params.set('subtitleSource', opts.subtitleSource);
+      if (opts?.audioMode) params.set('audioMode', opts.audioMode);
+      if (opts?.language) params.set('language', opts.language);
+      const qs = params.toString();
+      return `/api/v1/clips/${id}/download${qs ? `?${qs}` : ''}`;
+    },
     uploadBroll: async (
       clipId: string,
       file: File
@@ -1058,6 +1110,238 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
       }),
+  },
+
+  localization: {
+    getCatalog: () =>
+      request<{
+        languages: LocalizationLanguageOption[];
+        voiceProfiles: LocalizationVoiceProfileOption[];
+        translationProviders: LocalizationProviderOption[];
+        voiceProviders: LocalizationProviderOption[];
+      }>('/api/v1/localization/catalog'),
+  },
+
+  voiceDubbing: {
+    subscribeProgress: (
+      clipId: string,
+      onUpdate: (event: VoiceDubbingProgressEvent) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/voice-dubbing/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as VoiceDubbingProgressEvent;
+          onUpdate(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        voiceDubbing?: Partial<VoiceDubbingConfig>;
+        applyImmediately?: boolean;
+        forceRegenerate?: boolean;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        voiceDubbing: VoiceDubbingConfig;
+        previewUrl?: string;
+        cancelled?: boolean;
+      }>(`/api/v1/clips/${clipId}/voice-dubbing/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        voiceDubbing: VoiceDubbingConfig;
+      }>(`/api/v1/clips/${clipId}/voice-dubbing/cancel`, {
+        method: 'POST',
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'remove_dubbing'
+          | 'update_segment'
+          | 'update_speaker'
+          | 'grant_consent'
+          | 'update_settings'
+          | 'remix'
+          | 'undo'
+          | 'redo';
+        segmentId?: string;
+        segmentPatch?: Partial<Pick<DubbedDialogueSegment, 'translatedText' | 'speakerId'>>;
+        speakerId?: string;
+        speakerPatch?: Partial<DubbedSpeakerProfile>;
+        consentGranted?: boolean;
+        consentAttestation?: string;
+        settings?: Partial<VoiceDubbingConfig>;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        voiceDubbing: VoiceDubbingConfig;
+        previewUrl?: string;
+      }>(`/api/v1/clips/${clipId}/voice-dubbing/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    regenerateSegment: (
+      clipId: string,
+      payload: {
+        segmentId: string;
+        customTranslatedText?: string;
+        retranslate?: boolean;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        voiceDubbing: VoiceDubbingConfig;
+        previewUrl?: string;
+      }>(`/api/v1/clips/${clipId}/voice-dubbing/regenerate-segment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    getPreviewStreamUrl: (clipId: string, cacheHash?: string) =>
+      `/api/v1/clips/${clipId}/voice-dubbing/preview-stream${cacheHash ? `?v=${encodeURIComponent(cacheHash)}` : ''}`,
+    getOriginalStreamUrl: (clipId: string) =>
+      `/api/v1/clips/${clipId}/voice-dubbing/original-stream`,
+  },
+
+  captionTranslation: {
+    subscribeProgress: (
+      clipId: string,
+      onUpdate: (event: CaptionTranslationProgressEvent) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/caption-translation/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as CaptionTranslationProgressEvent;
+          onUpdate(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+    generate: (
+      clipId: string,
+      payload?: {
+        captionTranslation?: Partial<CaptionTranslationConfig>;
+        applyImmediately?: boolean;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        captionTranslation: CaptionTranslationConfig;
+        cancelled?: boolean;
+      }>(`/api/v1/clips/${clipId}/caption-translation/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        captionTranslation: CaptionTranslationConfig;
+      }>(`/api/v1/clips/${clipId}/caption-translation/cancel`, {
+        method: 'POST',
+      }),
+    performAction: (
+      clipId: string,
+      payload: {
+        action:
+          | 'apply_draft'
+          | 'discard_draft'
+          | 'restore_original'
+          | 'update_segment'
+          | 'update_settings'
+          | 'undo'
+          | 'redo';
+        segmentId?: string;
+        patch?: Partial<Pick<TranslatedCaptionSegment, 'translatedText' | 'start' | 'end' | 'speaker'>>;
+        settings?: Partial<CaptionTranslationConfig>;
+      }
+    ) =>
+      request<{
+        clip: Clip;
+        captionTranslation: CaptionTranslationConfig;
+      }>(`/api/v1/clips/${clipId}/caption-translation/actions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    regenerateSegment: (clipId: string, payload: { segmentId: string }) =>
+      request<{
+        clip: Clip;
+        captionTranslation: CaptionTranslationConfig;
+      }>(`/api/v1/clips/${clipId}/caption-translation/regenerate-segment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    getExportSubtitlesUrl: (
+      clipId: string,
+      opts: {
+        format: 'srt' | 'vtt';
+        source?: 'auto' | 'translated' | 'original' | 'bilingual';
+        language?: string;
+      }
+    ) => {
+      const params = new URLSearchParams({
+        format: opts.format,
+        source: opts.source ?? 'auto',
+      });
+      if (opts.language) params.set('language', opts.language);
+      return `/api/v1/clips/${clipId}/subtitles/export?${params.toString()}`;
+    },
+  },
+
+  localizedVersions: {
+    save: (clipId: string, language?: string) =>
+      request<{ clip: Clip; version: ClipLocalizedVersion }>(
+        `/api/v1/clips/${clipId}/localized-versions/save`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ language }),
+        }
+      ),
+    activate: (clipId: string, language: string) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${clipId}/localized-versions/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language }),
+      }),
+    remove: (clipId: string, language: string) =>
+      request<{ clip: Clip }>(
+        `/api/v1/clips/${clipId}/localized-versions/${encodeURIComponent(language)}`,
+        {
+          method: 'DELETE',
+        }
+      ),
   },
 };
 

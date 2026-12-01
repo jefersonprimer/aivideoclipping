@@ -12,6 +12,7 @@ import {
   Download,
   Eye,
   Film,
+  Globe,
   Loader2,
   Music,
   Palette,
@@ -32,7 +33,23 @@ import {
   Wand2,
   ZoomIn,
 } from 'lucide-react';
-import { api, formatTimecode, type SfxLibraryClientItem } from '../../lib/api';
+import {
+  api,
+  formatTimecode,
+  type LocalizationLanguageOption,
+  type LocalizationProviderOption,
+  type LocalizationVoiceProfileOption,
+  type SfxLibraryClientItem,
+} from '../../lib/api';
+import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
+import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
+import {
+  createDefaultClientCaptionTranslationConfig,
+  createDefaultClientVoiceDubbingConfig,
+  DEFAULT_LOCALIZATION_LANGUAGES,
+  DEFAULT_VOICE_PROFILES,
+  getLanguageShortTag,
+} from '../localization/localizationDefaults';
 import { AutoHookPanel } from '../autohook/AutoHookPanel';
 import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
 import { buildClientAutoHookConfig } from '../autohook/autoHookPresets';
@@ -105,8 +122,11 @@ import {
   type AutoZoomKeyframe,
   type AutoZoomMovementType,
   type BRollSuggestionMode,
+  type CaptionTranslationConfig,
   type Clip,
   type ColorEnhancementPreset,
+  type DubbedDialogueSegment,
+  type DubbedSpeakerProfile,
   type EnhanceAudioConfig,
   type FramingMode,
   type MediaFile,
@@ -128,6 +148,8 @@ import {
   type Transcript,
   type TranscriptSegment,
   type TranscriptWord,
+  type TranslatedCaptionSegment,
+  type VoiceDubbingConfig,
 } from '../../types/studio';
 
 const SMART_CROP_MODES: Array<{ id: SmartCropMode; label: string }> = [
@@ -435,8 +457,33 @@ export function ClipEditorView({
   const [colorSplitActive, setColorSplitActive] = useState(false);
   const [colorSplitPct, setColorSplitPct] = useState(50);
   const [draggingColorSplit, setDraggingColorSplit] = useState(false);
+  const [localizationLanguages, setLocalizationLanguages] = useState<LocalizationLanguageOption[]>(
+    () => DEFAULT_LOCALIZATION_LANGUAGES
+  );
+  const [localizationVoiceProfiles, setLocalizationVoiceProfiles] = useState<
+    LocalizationVoiceProfileOption[]
+  >(() => DEFAULT_VOICE_PROFILES);
+  const [translationProviders, setTranslationProviders] = useState<LocalizationProviderOption[]>([]);
+  const [voiceProviders, setVoiceProviders] = useState<LocalizationProviderOption[]>([]);
+  const [voiceDubbing, setVoiceDubbing] = useState<VoiceDubbingConfig>(() =>
+    createDefaultClientVoiceDubbingConfig()
+  );
+  const [generatingVoiceDubbing, setGeneratingVoiceDubbing] = useState(false);
+  const [dubbingProgressPct, setDubbingProgressPct] = useState(0);
+  const [dubbingProgressMsg, setDubbingProgressMsg] = useState('');
+  const [dubAbMode, setDubAbMode] = useState<'dubbed' | 'original'>('dubbed');
+  const [captionTranslation, setCaptionTranslation] = useState<CaptionTranslationConfig>(() =>
+    createDefaultClientCaptionTranslationConfig()
+  );
+  const [generatingCaptionTranslation, setGeneratingCaptionTranslation] = useState(false);
+  const [captionProgressPct, setCaptionProgressPct] = useState(0);
+  const [captionProgressMsg, setCaptionProgressMsg] = useState('');
+  const [bilingualPreview, setBilingualPreview] = useState(false);
+  const [savingLocalizedVersion, setSavingLocalizedVersion] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dubAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxMixAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxSoloAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
@@ -451,6 +498,8 @@ export function ClipEditorView({
     | 'motion'
     | 'cleanup'
     | 'audio'
+    | 'dubbing'
+    | 'caption_translation'
     | 'sfx'
     | 'zoom'
     | 'transitions'
@@ -603,6 +652,26 @@ export function ClipEditorView({
           });
       setAutoColor(loadedAutoColor);
       setSelectedColorSegmentId(loadedAutoColor.segments[0]?.id ?? null);
+      const loadedVoiceDubbing = data.clip.voiceDubbing
+        ? createDefaultClientVoiceDubbingConfig(data.clip.voiceDubbing)
+        : createDefaultClientVoiceDubbingConfig({
+            enabled: Boolean(data.clip.enhancements?.voiceDubbing),
+            targetLanguage: data.clip.enhancements?.voiceDubbingLanguage || 'en-US',
+          });
+      setVoiceDubbing(loadedVoiceDubbing);
+      setDubAbMode(
+        loadedVoiceDubbing.previewAudioRelPath &&
+          (loadedVoiceDubbing.enabled || loadedVoiceDubbing.hasPendingDraft)
+          ? 'dubbed'
+          : 'original'
+      );
+      const loadedCaptionTranslation = data.clip.captionTranslation
+        ? createDefaultClientCaptionTranslationConfig(data.clip.captionTranslation)
+        : createDefaultClientCaptionTranslationConfig({
+            enabled: Boolean(data.clip.enhancements?.captionTranslation),
+            targetLanguage: data.clip.enhancements?.captionTranslationLanguage || 'en-US',
+          });
+      setCaptionTranslation(loadedCaptionTranslation);
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -634,9 +703,19 @@ export function ClipEditorView({
       .get()
       .then((res) => setFavoriteHookHeadlines(res.settings.favoriteHookHeadlines ?? []))
       .catch(() => undefined);
+    void api.localization
+      .getCatalog()
+      .then((res) => {
+        if (res.languages?.length) setLocalizationLanguages(res.languages);
+        if (res.voiceProfiles?.length) setLocalizationVoiceProfiles(res.voiceProfiles);
+        if (res.translationProviders) setTranslationProviders(res.translationProviders);
+        if (res.voiceProviders) setVoiceProviders(res.voiceProviders);
+      })
+      .catch(() => undefined);
     return () => {
       audioPreviewRef.current?.pause();
       enhancedAudioRef.current?.pause();
+      dubAudioRef.current?.pause();
       sfxMixAudioRef.current?.pause();
       sfxSoloAudioRef.current?.pause();
     };
@@ -723,6 +802,9 @@ export function ClipEditorView({
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
         }
+        if (dubAudioRef.current) {
+          dubAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
+        }
         if (sfxMixAudioRef.current) {
           sfxMixAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
         }
@@ -739,17 +821,52 @@ export function ClipEditorView({
     enhanceAudio.cachedRelativePath &&
     media?.hasAudio
   );
+  const hasCachedDubbedAudio = Boolean(
+    voiceDubbing.previewAudioRelPath &&
+    media?.hasAudio &&
+    ((voiceDubbing.hasPendingDraft && voiceDubbing.draftSegments?.length) ||
+      voiceDubbing.segments.length > 0)
+  );
   const sfxMixTrackActive =
     previewMode === 'live' && sfxPreviewActive && Boolean(sfxPreviewUrl);
+  const usingDubbedAudioTrack =
+    previewMode === 'live' &&
+    compareView === 'after' &&
+    !sfxMixTrackActive &&
+    hasCachedDubbedAudio &&
+    (voiceDubbing.enabled || voiceDubbing.hasPendingDraft || inspectorTab === 'dubbing') &&
+    dubAbMode === 'dubbed';
   const usingEnhancedAudioTrack =
     previewMode === 'live' &&
     !sfxMixTrackActive &&
+    !usingDubbedAudioTrack &&
     hasCachedEnhancedAudio &&
     abAudioMode === 'enhanced';
   const enhancedAudioStreamUrl =
     clip && hasCachedEnhancedAudio
       ? api.enhanceAudio.getStreamUrl(clip.id, enhanceAudio.cacheHash)
       : undefined;
+  const dubbedAudioStreamUrl =
+    clip && hasCachedDubbedAudio
+      ? api.voiceDubbing.getPreviewStreamUrl(clip.id, voiceDubbing.cacheHash)
+      : undefined;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const da = dubAudioRef.current;
+    if (!video || !da) return;
+    if (usingDubbedAudioTrack) {
+      const targetRel = Math.max(0, video.currentTime - startTime);
+      if (Math.abs(da.currentTime - targetRel) > 0.06) {
+        da.currentTime = targetRel;
+      }
+      if (!video.paused && da.paused) {
+        void da.play().catch(() => undefined);
+      }
+    } else if (!da.paused) {
+      da.pause();
+    }
+  }, [usingDubbedAudioTrack, startTime, dubbedAudioStreamUrl]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -822,6 +939,9 @@ export function ClipEditorView({
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = 0;
         }
+        if (dubAudioRef.current) {
+          dubAudioRef.current.currentTime = 0;
+        }
         if (sfxMixAudioRef.current) {
           sfxMixAudioRef.current.currentTime = 0;
         }
@@ -839,6 +959,17 @@ export function ClipEditorView({
           Math.abs(beforeCompareVideoRef.current.currentTime - video.currentTime) > 0.1
         ) {
           beforeCompareVideoRef.current.currentTime = video.currentTime;
+        }
+      }
+
+      const da = dubAudioRef.current;
+      if (da && usingDubbedAudioTrack) {
+        const expectedRel = Math.max(0, video.currentTime - startTime);
+        if (Math.abs(da.currentTime - expectedRel) > 0.1) {
+          da.currentTime = expectedRel;
+        }
+        if (!video.paused && da.paused) {
+          void da.play().catch(() => undefined);
         }
       }
 
@@ -866,6 +997,7 @@ export function ClipEditorView({
 
       setCurrentTime(video.currentTime);
     } else {
+      dubAudioRef.current?.pause();
       enhancedAudioRef.current?.pause();
       sfxMixAudioRef.current?.pause();
       setCurrentTime(startTime + video.currentTime);
@@ -876,6 +1008,7 @@ export function ClipEditorView({
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
     const cmp = beforeCompareVideoRef.current;
+    const da = dubAudioRef.current;
     const ea = enhancedAudioRef.current;
     const sm = sfxMixAudioRef.current;
     if (!video) return;
@@ -891,6 +1024,10 @@ export function ClipEditorView({
         cmp.currentTime = video.currentTime;
         void cmp.play().catch(() => undefined);
       }
+      if (da && usingDubbedAudioTrack) {
+        da.currentTime = Math.max(0, video.currentTime - startTime);
+        void da.play().catch(() => undefined);
+      }
       if (ea && usingEnhancedAudioTrack) {
         ea.currentTime = Math.max(0, video.currentTime - startTime);
         void ea.play().catch(() => undefined);
@@ -904,6 +1041,7 @@ export function ClipEditorView({
       video.pause();
       bot?.pause();
       cmp?.pause();
+      da?.pause();
       ea?.pause();
       sm?.pause();
     }
@@ -922,6 +1060,9 @@ export function ClipEditorView({
     }
     if (beforeCompareVideoRef.current && previewMode === 'live') {
       beforeCompareVideoRef.current.currentTime = target;
+    }
+    if (dubAudioRef.current && previewMode === 'live') {
+      dubAudioRef.current.currentTime = Math.max(0, clamped - startTime);
     }
     if (enhancedAudioRef.current && previewMode === 'live') {
       enhancedAudioRef.current.currentTime = Math.max(0, clamped - startTime);
@@ -1124,6 +1265,8 @@ export function ClipEditorView({
         autoZoom,
         autoTransitions,
         autoColor,
+        voiceDubbing,
+        captionTranslation,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -1164,6 +1307,14 @@ export function ClipEditorView({
       }
       if (updated.autoColor) {
         setAutoColor(createDefaultClientAutoColorConfig(updated.autoColor));
+      }
+      if (updated.voiceDubbing) {
+        setVoiceDubbing(createDefaultClientVoiceDubbingConfig(updated.voiceDubbing));
+      }
+      if (updated.captionTranslation) {
+        setCaptionTranslation(
+          createDefaultClientCaptionTranslationConfig(updated.captionTranslation)
+        );
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -2311,6 +2462,331 @@ export function ClipEditorView({
     );
   };
 
+  const handleGenerateVoiceDubbing = async (opts?: { forceRegenerate?: boolean }) => {
+    if (!clip) return;
+    setGeneratingVoiceDubbing(true);
+    setDubbingProgressPct(6);
+    setDubbingProgressMsg('Iniciando transcrição e tradução contextual...');
+    setError(null);
+    const unsubscribe = api.voiceDubbing.subscribeProgress(clip.id, (ev) => {
+      setDubbingProgressPct(ev.progressPct);
+      setDubbingProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.voiceDubbing.generate(clip.id, {
+        voiceDubbing: {
+          ...voiceDubbing,
+          enabled: true,
+        },
+        applyImmediately: false,
+        forceRegenerate: Boolean(opts?.forceRegenerate),
+      });
+      setClip(res.clip);
+      const nextCfg = createDefaultClientVoiceDubbingConfig(res.voiceDubbing);
+      setVoiceDubbing(nextCfg);
+      if (!res.cancelled) {
+        setDubbingProgressPct(100);
+        setPreviewMode('live');
+        setCompareView('after');
+        setDubAbMode('dubbed');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao gerar dublagem de voz.'
+      );
+    } finally {
+      unsubscribe();
+      setGeneratingVoiceDubbing(false);
+    }
+  };
+
+  const handleCancelVoiceDubbing = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.voiceDubbing.cancel(clip.id);
+      setClip(res.clip);
+      setVoiceDubbing(createDefaultClientVoiceDubbingConfig(res.voiceDubbing));
+      setGeneratingVoiceDubbing(false);
+      setDubbingProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar dublagem.'
+      );
+    }
+  };
+
+  const handleVoiceDubbingAction = async (payload: {
+    action:
+      | 'apply_draft'
+      | 'discard_draft'
+      | 'remove_dubbing'
+      | 'update_segment'
+      | 'update_speaker'
+      | 'grant_consent'
+      | 'update_settings'
+      | 'remix'
+      | 'undo'
+      | 'redo';
+    segmentId?: string;
+    segmentPatch?: Partial<Pick<DubbedDialogueSegment, 'translatedText' | 'speakerId'>>;
+    speakerId?: string;
+    speakerPatch?: Partial<DubbedSpeakerProfile>;
+    consentGranted?: boolean;
+    consentAttestation?: string;
+    settings?: Partial<VoiceDubbingConfig>;
+  }) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.voiceDubbing.performAction(clip.id, payload);
+      setClip(res.clip);
+      const nextCfg = createDefaultClientVoiceDubbingConfig(res.voiceDubbing);
+      setVoiceDubbing(nextCfg);
+      if (payload.action === 'remove_dubbing' || payload.action === 'discard_draft') {
+        if (!nextCfg.previewAudioRelPath) {
+          setDubAbMode('original');
+          dubAudioRef.current?.pause();
+        }
+      } else if (payload.action === 'apply_draft' || payload.action === 'remix') {
+        setPreviewMode('live');
+        setCompareView('after');
+        setDubAbMode('dubbed');
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar dublagem de voz.'
+      );
+    }
+  };
+
+  const handleRegenerateDubbedSegment = async (payload: {
+    segmentId: string;
+    customTranslatedText?: string;
+    retranslate?: boolean;
+  }) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.voiceDubbing.regenerateSegment(clip.id, payload);
+      setClip(res.clip);
+      setVoiceDubbing(createDefaultClientVoiceDubbingConfig(res.voiceDubbing));
+      setPreviewMode('live');
+      setCompareView('after');
+      setDubAbMode('dubbed');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao regenerar fala dublada.'
+      );
+    }
+  };
+
+  const handleGenerateCaptionTranslation = async () => {
+    if (!clip) return;
+    setGeneratingCaptionTranslation(true);
+    setCaptionProgressPct(8);
+    setCaptionProgressMsg('Detectando idioma e traduzindo legendas...');
+    setError(null);
+    const unsubscribe = api.captionTranslation.subscribeProgress(clip.id, (ev) => {
+      setCaptionProgressPct(ev.progressPct);
+      setCaptionProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.captionTranslation.generate(clip.id, {
+        captionTranslation: {
+          ...captionTranslation,
+          enabled: true,
+        },
+        applyImmediately: false,
+      });
+      setClip(res.clip);
+      setCaptionTranslation(
+        createDefaultClientCaptionTranslationConfig(res.captionTranslation)
+      );
+      if (!res.cancelled) {
+        setCaptionProgressPct(100);
+        setPreviewMode('live');
+        setCompareView('after');
+        if (!subtitleStyle.enabled) {
+          setSubtitleStyle((s) => ({ ...s, enabled: true }));
+        }
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao traduzir legendas.'
+      );
+    } finally {
+      unsubscribe();
+      setGeneratingCaptionTranslation(false);
+    }
+  };
+
+  const handleCancelCaptionTranslation = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.captionTranslation.cancel(clip.id);
+      setClip(res.clip);
+      setCaptionTranslation(
+        createDefaultClientCaptionTranslationConfig(res.captionTranslation)
+      );
+      setGeneratingCaptionTranslation(false);
+      setCaptionProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar tradução de legendas.'
+      );
+    }
+  };
+
+  const handleCaptionTranslationAction = async (payload: {
+    action:
+      | 'apply_draft'
+      | 'discard_draft'
+      | 'restore_original'
+      | 'update_segment'
+      | 'update_settings'
+      | 'undo'
+      | 'redo';
+    segmentId?: string;
+    patch?: Partial<Pick<TranslatedCaptionSegment, 'translatedText' | 'start' | 'end' | 'speaker'>>;
+    settings?: Partial<CaptionTranslationConfig>;
+  }) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.captionTranslation.performAction(clip.id, payload);
+      setClip(res.clip);
+      setCaptionTranslation(
+        createDefaultClientCaptionTranslationConfig(res.captionTranslation)
+      );
+      if (payload.action === 'apply_draft') {
+        setPreviewMode('live');
+        setCompareView('after');
+        if (!subtitleStyle.enabled) {
+          setSubtitleStyle((s) => ({ ...s, enabled: true }));
+        }
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao atualizar legendas traduzidas.'
+      );
+    }
+  };
+
+  const handleRegenerateCaptionSegment = async (segmentId: string) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.captionTranslation.regenerateSegment(clip.id, { segmentId });
+      setClip(res.clip);
+      setCaptionTranslation(
+        createDefaultClientCaptionTranslationConfig(res.captionTranslation)
+      );
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao regenerar linha traduzida.'
+      );
+    }
+  };
+
+  const handleSaveLocalizedVersion = async (lang?: string) => {
+    if (!clip) return;
+    setSavingLocalizedVersion(true);
+    setError(null);
+    try {
+      const saved = await handleSave();
+      const targetId = saved?.id ?? clip.id;
+      const targetLang =
+        lang ||
+        (inspectorTab === 'caption_translation'
+          ? captionTranslation.targetLanguage
+          : voiceDubbing.targetLanguage) ||
+        'en-US';
+      const res = await api.localizedVersions.save(targetId, targetLang);
+      setClip(res.clip);
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao salvar versão de idioma.'
+      );
+    } finally {
+      setSavingLocalizedVersion(false);
+    }
+  };
+
+  const handleActivateLocalizedVersion = async (lang: string) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.localizedVersions.activate(clip.id, lang);
+      setClip(res.clip);
+      const nextDub = res.clip.voiceDubbing
+        ? createDefaultClientVoiceDubbingConfig(res.clip.voiceDubbing)
+        : createDefaultClientVoiceDubbingConfig();
+      const nextCap = res.clip.captionTranslation
+        ? createDefaultClientCaptionTranslationConfig(res.clip.captionTranslation)
+        : createDefaultClientCaptionTranslationConfig();
+      setVoiceDubbing(nextDub);
+      setCaptionTranslation(nextCap);
+      setDubAbMode(
+        nextDub.enabled && nextDub.previewAudioRelPath ? 'dubbed' : 'original'
+      );
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao alternar idioma do corte.'
+      );
+    }
+  };
+
+  const handleDeleteLocalizedVersion = async (lang: string) => {
+    if (!clip) return;
+    setError(null);
+    try {
+      const res = await api.localizedVersions.remove(clip.id, lang);
+      setClip(res.clip);
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao remover versão de idioma.'
+      );
+    }
+  };
+
+  const activeTranslatedCaptionSegments = useMemo(() => {
+    if (compareView === 'before') return null;
+    const active =
+      captionTranslation.enabled ||
+      captionTranslation.hasPendingDraft ||
+      inspectorTab === 'caption_translation';
+    if (!active) return null;
+    const list =
+      captionTranslation.hasPendingDraft && captionTranslation.draftSegments?.length
+        ? captionTranslation.draftSegments
+        : captionTranslation.segments;
+    return list.length > 0 ? list : null;
+  }, [compareView, captionTranslation, inspectorTab]);
+
+  const previewTranscriptSegments = useMemo((): TranscriptSegment[] => {
+    if (!activeTranslatedCaptionSegments) return segments;
+    return activeTranslatedCaptionSegments.map((tr) => ({
+      id: tr.sourceSegmentId || tr.id,
+      start: tr.start,
+      end: tr.end,
+      text: tr.translatedText,
+      words: tr.words ?? [],
+      speaker: tr.speaker,
+      emojis: tr.emojis,
+    }));
+  }, [activeTranslatedCaptionSegments, segments]);
+
   // Active subtitle chunk for live preview overlay (respecting cleaned cuts in 'after' mode and AI Emojis)
   const activeSubtitleChunk = useMemo(() => {
     if (!subtitleStyle.enabled) return null;
@@ -2320,7 +2796,7 @@ export function ClipEditorView({
         ? speechCleanup.changes.filter((c) => c.status === 'approved')
         : [];
 
-    for (const seg of segments) {
+    for (const seg of previewTranscriptSegments) {
       if (currentTime < seg.start || currentTime > seg.end) continue;
       const rawWords: TranscriptWord[] =
         seg.words && seg.words.length > 0
@@ -2361,6 +2837,13 @@ export function ClipEditorView({
         }
         return true;
       });
+
+      const secondaryLine =
+        bilingualPreview && activeTranslatedCaptionSegments
+          ? activeTranslatedCaptionSegments.find(
+              (tr) => (tr.sourceSegmentId || tr.id) === seg.id && Math.abs(tr.start - seg.start) < 0.05
+            )?.originalText
+          : undefined;
 
       for (let i = 0; i < indexedWords.length; i += chunkSize) {
         const chunkItems = indexedWords.slice(i, i + chunkSize);
@@ -2422,13 +2905,16 @@ export function ClipEditorView({
             startEmojis,
             afterWordEmojis,
             endEmojis,
+            secondaryLine,
           };
         }
       }
     }
     return null;
   }, [
-    segments,
+    previewTranscriptSegments,
+    activeTranslatedCaptionSegments,
+    bilingualPreview,
     currentTime,
     subtitleStyle.enabled,
     aspectRatio,
@@ -2441,8 +2927,8 @@ export function ClipEditorView({
   ]);
 
   const clipSegments = useMemo(() => {
-    return segments.filter((s) => s.end >= startTime && s.start <= endTime);
-  }, [segments, startTime, endTime]);
+    return previewTranscriptSegments.filter((s) => s.end >= startTime && s.start <= endTime);
+  }, [previewTranscriptSegments, startTime, endTime]);
 
   const relPlayheadSec = Math.max(0, currentTime - startTime);
 
@@ -2807,15 +3293,117 @@ export function ClipEditorView({
             {rendering ? 'Renderizando...' : 'Renderizar MP4'}
           </button>
 
-          {clip.renderStatus === 'ready' && (
-            <a
-              href={`/api/v1/clips/${clip.id}/download`}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setExportMenuOpen((prev) => !prev)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="h-3.5 w-3.5" />
               Exportar
-            </a>
-          )}
+            </button>
+
+            {exportMenuOpen && (
+              <div
+                onMouseLeave={() => setExportMenuOpen(false)}
+                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-zinc-800 bg-[#141416] p-1.5 shadow-2xl space-y-1 text-xs"
+              >
+                {clip.renderStatus === 'ready' && (
+                  <a
+                    href={api.clips.getDownloadUrl(clip.id)}
+                    download
+                    onClick={() => setExportMenuOpen(false)}
+                    className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-100 hover:bg-zinc-800"
+                  >
+                    <span>MP4 Renderizado (Ativo)</span>
+                    <Download className="h-3.5 w-3.5 text-zinc-400" />
+                  </a>
+                )}
+                <a
+                  href={api.clips.getDownloadUrl(clip.id, {
+                    subtitleSource: 'original',
+                    audioMode: 'original',
+                  })}
+                  download
+                  onClick={() => setExportMenuOpen(false)}
+                  className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                >
+                  <span>MP4 Original (Áudio + Leg. Original)</span>
+                  <Download className="h-3.5 w-3.5 text-zinc-400" />
+                </a>
+                {captionTranslation.segments.length > 0 && (
+                  <>
+                    <a
+                      href={api.clips.getDownloadUrl(clip.id, {
+                        subtitleSource: 'translated',
+                        audioMode: 'original',
+                      })}
+                      download
+                      onClick={() => setExportMenuOpen(false)}
+                      className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <span>MP4 Leg. Traduzida ({getLanguageShortTag(captionTranslation.targetLanguage)})</span>
+                      <Download className="h-3.5 w-3.5 text-indigo-400" />
+                    </a>
+                    <a
+                      href={api.clips.getDownloadUrl(clip.id, {
+                        subtitleSource: 'bilingual',
+                        audioMode: 'original',
+                      })}
+                      download
+                      onClick={() => setExportMenuOpen(false)}
+                      className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <span>MP4 Legenda Bilíngue</span>
+                      <Download className="h-3.5 w-3.5 text-zinc-400" />
+                    </a>
+                  </>
+                )}
+                {voiceDubbing.segments.length > 0 && (
+                  <a
+                    href={api.clips.getDownloadUrl(clip.id, {
+                      subtitleSource:
+                        captionTranslation.enabled && captionTranslation.segments.length > 0
+                          ? 'translated'
+                          : 'original',
+                      audioMode: 'dubbed',
+                    })}
+                    download
+                    onClick={() => setExportMenuOpen(false)}
+                    className="flex items-center justify-between rounded-md px-2.5 py-2 text-emerald-200 hover:bg-zinc-800"
+                  >
+                    <span>MP4 Dublado ({getLanguageShortTag(voiceDubbing.targetLanguage)})</span>
+                    <Download className="h-3.5 w-3.5 text-emerald-400" />
+                  </a>
+                )}
+                <div className="my-1 border-t border-zinc-800" />
+                <a
+                  href={api.captionTranslation.getExportSubtitlesUrl(clip.id, {
+                    format: 'srt',
+                    source: 'auto',
+                  })}
+                  download
+                  onClick={() => setExportMenuOpen(false)}
+                  className="flex items-center justify-between rounded-md px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                >
+                  <span>Baixar Legendas .SRT</span>
+                  <span className="font-mono text-[10px] text-zinc-500">SRT</span>
+                </a>
+                <a
+                  href={api.captionTranslation.getExportSubtitlesUrl(clip.id, {
+                    format: 'vtt',
+                    source: 'auto',
+                  })}
+                  download
+                  onClick={() => setExportMenuOpen(false)}
+                  className="flex items-center justify-between rounded-md px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                >
+                  <span>Baixar Legendas .VTT</span>
+                  <span className="font-mono text-[10px] text-zinc-500">VTT</span>
+                </a>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -2848,7 +3436,7 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
-                    muted={usingEnhancedAudioTrack || sfxMixTrackActive}
+                    muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
                     onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                     onTimeUpdate={handleTimeUpdate}
@@ -2929,7 +3517,7 @@ export function ClipEditorView({
                         <div className="relative h-full w-full overflow-hidden bg-black">
                           <video
                             ref={videoRef}
-                            muted={usingEnhancedAudioTrack || sfxMixTrackActive}
+                            muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                             src={`/api/v1/media/${media.id}/stream`}
                             onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                             onPlay={() => setIsPlaying(true)}
@@ -2943,7 +3531,7 @@ export function ClipEditorView({
                           <div className={`relative w-full overflow-hidden bg-black ${fullCam ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
                             <video
                               ref={videoRef}
-                              muted={usingEnhancedAudioTrack || sfxMixTrackActive}
+                              muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                               src={`/api/v1/media/${media.id}/stream`}
                               onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                               onPlay={() => {
@@ -2984,7 +3572,7 @@ export function ClipEditorView({
                     <div className="relative h-1/2 w-full overflow-hidden border-b border-zinc-800/70 bg-black">
                       <video
                         ref={videoRef}
-                        muted={usingEnhancedAudioTrack || sfxMixTrackActive}
+                        muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                         src={`/api/v1/media/${media.id}/stream`}
                         onPlay={() => {
                           setIsPlaying(true);
@@ -3104,10 +3692,14 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
-                    muted={usingEnhancedAudioTrack || sfxMixTrackActive}
+                    muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
                     onPlay={() => {
                       setIsPlaying(true);
+                      if (usingDubbedAudioTrack && dubAudioRef.current && videoRef.current) {
+                        dubAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - startTime);
+                        void dubAudioRef.current.play().catch(() => undefined);
+                      }
                       if (usingEnhancedAudioTrack && enhancedAudioRef.current && videoRef.current) {
                         enhancedAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - startTime);
                         void enhancedAudioRef.current.play().catch(() => undefined);
@@ -3119,6 +3711,7 @@ export function ClipEditorView({
                     }}
                     onPause={() => {
                       setIsPlaying(false);
+                      dubAudioRef.current?.pause();
                       enhancedAudioRef.current?.pause();
                       sfxMixAudioRef.current?.pause();
                     }}
@@ -3406,6 +3999,11 @@ export function ClipEditorView({
                           {em.emoji}
                         </span>
                       ))}
+                      {activeSubtitleChunk.secondaryLine && (
+                        <span className="basis-full mt-0.5 text-[0.65em] font-medium text-zinc-200/90">
+                          {activeSubtitleChunk.secondaryLine}
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -3631,7 +4229,33 @@ export function ClipEditorView({
               </div>
 
               <div className="flex items-center gap-3">
-                {previewMode === 'live' && hasCachedEnhancedAudio && (
+                {previewMode === 'live' && hasCachedDubbedAudio && (
+                  <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setDubAbMode('original')}
+                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                        dubAbMode === 'original'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Original
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDubAbMode('dubbed')}
+                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                        dubAbMode === 'dubbed'
+                          ? 'bg-indigo-600/35 text-indigo-200'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Dublagem ({getLanguageShortTag(voiceDubbing.targetLanguage)})
+                    </button>
+                  </div>
+                )}
+                {previewMode === 'live' && hasCachedEnhancedAudio && !usingDubbedAudioTrack && (
                   <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
                     <button
                       type="button"
@@ -4120,7 +4744,16 @@ export function ClipEditorView({
               className="hidden"
             />
           )}
-          <div className="border-b border-zinc-800 p-3">
+          {dubbedAudioStreamUrl && (
+            <audio
+              ref={dubAudioRef}
+              src={dubbedAudioStreamUrl}
+              muted={!usingDubbedAudioTrack}
+              preload="auto"
+              className="hidden"
+            />
+          )}
+          <div className="border-b border-zinc-800 p-3 space-y-2">
             <div className="flex items-center gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-[#09090B] p-1">
               {(
                 [
@@ -4129,6 +4762,8 @@ export function ClipEditorView({
                   { id: 'motion', label: 'Motion' },
                   { id: 'cleanup', label: 'Limpeza' },
                   { id: 'audio', label: 'Áudio IA' },
+                  { id: 'dubbing', label: 'Voice Dubbing' },
+                  { id: 'caption_translation', label: 'Trad. Legendas' },
                   { id: 'sfx', label: 'Auto SFX' },
                   { id: 'zoom', label: 'Auto Zoom' },
                   { id: 'transitions', label: 'Auto Transitions' },
@@ -4154,9 +4789,130 @@ export function ClipEditorView({
                 </button>
               ))}
             </div>
+
+            {(inspectorTab === 'dubbing' ||
+              inspectorTab === 'caption_translation' ||
+              Object.keys(clip.localizedVersions ?? {}).length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-[#09090B] px-2.5 py-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="inline-flex items-center gap-1 text-zinc-400 mr-1">
+                    <Globe className="h-3 w-3 text-indigo-400" />
+                    Versões:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleActivateLocalizedVersion('original')}
+                    className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap ${
+                      !clip.activeLocalizedLanguage
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Original
+                  </button>
+                  {Object.keys(clip.localizedVersions ?? {}).map((langKey) => {
+                    const isActive = clip.activeLocalizedLanguage === langKey;
+                    return (
+                      <div key={langKey} className="inline-flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleActivateLocalizedVersion(langKey)}
+                          className={`rounded-l px-2 py-0.5 font-mono font-medium transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          {getLanguageShortTag(langKey)}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteLocalizedVersion(langKey)}
+                          title={`Remover versão ${langKey}`}
+                          className="rounded-r bg-zinc-900 px-1 py-0.5 text-zinc-500 hover:text-red-300"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingLocalizedVersion}
+                  onClick={() => void handleSaveLocalizedVersion()}
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap"
+                >
+                  {savingLocalizedVersion ? (
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <Save className="h-2.5 w-2.5" />
+                  )}
+                  Salvar Idioma
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            {inspectorTab === 'dubbing' && (
+              <VoiceDubbingPanel
+                value={voiceDubbing}
+                hasAudio={Boolean(media?.hasAudio ?? true)}
+                processing={generatingVoiceDubbing}
+                progressPct={dubbingProgressPct}
+                progressMessage={dubbingProgressMsg}
+                abMode={dubAbMode}
+                isPlaying={isPlaying}
+                clipStartTime={startTime}
+                languages={localizationLanguages}
+                voiceProfiles={localizationVoiceProfiles}
+                voiceProviders={voiceProviders}
+                onChange={setVoiceDubbing}
+                onGenerate={(opts) => void handleGenerateVoiceDubbing(opts)}
+                onCancel={() => void handleCancelVoiceDubbing()}
+                onAction={(payload) => void handleVoiceDubbingAction(payload)}
+                onRegenerateSegment={(payload) => void handleRegenerateDubbedSegment(payload)}
+                onChangeAbMode={(mode) => {
+                  setDubAbMode(mode);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onTogglePreviewPlay={() => {
+                  setPreviewMode('live');
+                  setCompareView('after');
+                  togglePlay();
+                }}
+                onSeekTo={seekToAbsolute}
+              />
+            )}
+
+            {inspectorTab === 'caption_translation' && (
+              <CaptionTranslationPanel
+                clipId={clip.id}
+                value={captionTranslation}
+                processing={generatingCaptionTranslation}
+                progressPct={captionProgressPct}
+                progressMessage={captionProgressMsg}
+                bilingualPreview={bilingualPreview}
+                isPlaying={isPlaying}
+                languages={localizationLanguages}
+                translationProviders={translationProviders}
+                onChange={setCaptionTranslation}
+                onToggleBilingualPreview={setBilingualPreview}
+                onGenerate={() => void handleGenerateCaptionTranslation()}
+                onCancel={() => void handleCancelCaptionTranslation()}
+                onAction={(payload) => void handleCaptionTranslationAction(payload)}
+                onRegenerateSegment={(segId) => void handleRegenerateCaptionSegment(segId)}
+                onTogglePreviewPlay={() => {
+                  setPreviewMode('live');
+                  setCompareView('after');
+                  togglePlay();
+                }}
+                onSeekTo={seekToAbsolute}
+              />
+            )}
             {inspectorTab === 'trim' && (
               <>
                 <div className="space-y-2.5">

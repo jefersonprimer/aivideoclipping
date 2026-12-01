@@ -1524,6 +1524,7 @@ export interface CaptionTranslationSnapshot {
   id: string;
   label: string;
   createdAt: string;
+  enabled?: boolean;
   targetLanguage: string;
   translationStyle: CaptionTranslationStyle;
   segments: TranslatedCaptionSegment[];
@@ -1566,29 +1567,9 @@ export interface CaptionTranslationProgressEvent {
 export interface ClipLocalizedVersion {
   language: string;
   updatedAt: string;
-  voiceDubbing?: {
-    enabled: boolean;
-    originalLanguage: string;
-    targetLanguage: string;
-    voiceProfile: VoiceDubbingProfileId;
-    voiceCloning: boolean;
-    translationStyle: VoiceDubbingTranslationStyle;
-    preserveBackgroundMusic: boolean;
-    preserveOriginalAudio: boolean;
-    originalAudioMixLevel: number;
-    speakers: DubbedSpeakerProfile[];
-    segments: DubbedDialogueSegment[];
-    previewAudioRelPath?: string;
-    cacheHash?: string;
-  };
-  captionTranslation?: {
-    enabled: boolean;
-    originalLanguage: string;
-    targetLanguage: string;
-    translationStyle: CaptionTranslationStyle;
-    preserveCaptionStyle: boolean;
-    segments: TranslatedCaptionSegment[];
-  };
+  renderedVideoRelPath?: string;
+  voiceDubbing?: VoiceDubbingConfig;
+  captionTranslation?: CaptionTranslationConfig;
 }
 
 export interface EnhancementOptions {
@@ -1730,6 +1711,7 @@ export interface Clip {
   voiceDubbing?: VoiceDubbingConfig;
   captionTranslation?: CaptionTranslationConfig;
   localizedVersions?: Record<string, ClipLocalizedVersion>;
+  activeLocalizedLanguage?: string;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

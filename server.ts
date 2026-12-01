@@ -11,7 +11,7 @@ import {
   extractThumbnail,
   probeVideo,
 } from './server/ffmpeg.ts';
-import { cancelJob, renderClipAsset, startProcessingJob, subscribeToJob } from './server/jobs.ts';
+import { cancelJob, renderClipAsset, renderLocalizedClipVariant, startProcessingJob, subscribeToJob } from './server/jobs.ts';
 import {
   createDefaultSplitScreenConfig,
   detectSplitScreenTracks,
@@ -212,6 +212,47 @@ import {
   sanitizeAutoColorConfig,
   type AutoColorActionPayload,
 } from './server/autocolor/AutoColorSelectionService.ts';
+import type {
+  CaptionTranslationConfig,
+  ClipLocalizedVersion,
+  VoiceDubbingConfig,
+} from './server/types.ts';
+import {
+  SUPPORTED_LOCALIZATION_LANGUAGES,
+  VOICE_DUBBING_PROFILES,
+  normalizeLanguageCode,
+} from './server/localization/LanguageCatalog.ts';
+import { listAvailableTranslationProviders } from './server/localization/TranslationProviderService.ts';
+import { listAvailableVoiceProviders } from './server/localization/VoiceSynthesisProvider.ts';
+import {
+  applyCaptionTranslationAction,
+  cancelCaptionTranslationTask,
+  createDefaultCaptionTranslationConfig,
+  emitCaptionTranslationProgress,
+  finishCaptionTranslationTask,
+  formatSubtitlesSrt,
+  formatSubtitlesVtt,
+  generateCaptionTranslationForClip,
+  regenerateSingleCaptionSegment,
+  registerCaptionTranslationTask,
+  sanitizeCaptionTranslationConfig,
+  subscribeCaptionTranslationProgress,
+  type CaptionTranslationActionPayload,
+} from './server/localization/CaptionTranslationService.ts';
+import {
+  applyVoiceDubbingAction,
+  cancelVoiceDubbingTask,
+  createDefaultVoiceDubbingConfig,
+  emitVoiceDubbingProgress,
+  extractClipOriginalAudioWav,
+  finishVoiceDubbingTask,
+  generateVoiceDubbingForClip,
+  regenerateSingleDubbedSegment,
+  registerVoiceDubbingTask,
+  sanitizeVoiceDubbingConfig,
+  subscribeVoiceDubbingProgress,
+  type VoiceDubbingActionPayload,
+} from './server/localization/VoiceDubbingService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -1157,16 +1198,22 @@ async function bootstrap() {
           })
         : undefined;
 
-    const allowedTranslateLangs = new Set(['en-US', 'es-ES', 'pt-BR', 'fr-FR', 'de-DE', 'it-IT']);
+    const allowedTranslateLangs = new Set(
+      SUPPORTED_LOCALIZATION_LANGUAGES.map((l) => l.code)
+    );
     const dubLang =
       typeof rawEnhancements?.voiceDubbingLanguage === 'string' &&
-      allowedTranslateLangs.has(rawEnhancements.voiceDubbingLanguage)
-        ? rawEnhancements.voiceDubbingLanguage
+      rawEnhancements.voiceDubbingLanguage.trim()
+        ? allowedTranslateLangs.has(rawEnhancements.voiceDubbingLanguage)
+          ? rawEnhancements.voiceDubbingLanguage
+          : normalizeLanguageCode(rawEnhancements.voiceDubbingLanguage, '')
         : '';
     const capLang =
       typeof rawEnhancements?.captionTranslationLanguage === 'string' &&
-      allowedTranslateLangs.has(rawEnhancements.captionTranslationLanguage)
-        ? rawEnhancements.captionTranslationLanguage
+      rawEnhancements.captionTranslationLanguage.trim()
+        ? allowedTranslateLangs.has(rawEnhancements.captionTranslationLanguage)
+          ? rawEnhancements.captionTranslationLanguage
+          : normalizeLanguageCode(rawEnhancements.captionTranslationLanguage, 'en-US')
         : 'en-US';
 
     const rawAiEmoji = body.aiEmojiConfig;
@@ -1830,6 +1877,8 @@ async function bootstrap() {
       autoZoom?: Partial<AutoZoomConfig>;
       autoTransitions?: Partial<AutoTransitionConfig>;
       autoColor?: Partial<AutoColorConfig>;
+      voiceDubbing?: Partial<VoiceDubbingConfig>;
+      captionTranslation?: Partial<CaptionTranslationConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -2576,6 +2625,63 @@ async function bootstrap() {
         ...clip.autoColor,
         analysisCache: undefined,
       };
+    }
+
+    if (body.voiceDubbing && typeof body.voiceDubbing === 'object') {
+      clip.voiceDubbing = sanitizeVoiceDubbingConfig({
+        ...(clip.voiceDubbing ?? createDefaultVoiceDubbingConfig()),
+        ...body.voiceDubbing,
+        speakers: Array.isArray(body.voiceDubbing.speakers)
+          ? body.voiceDubbing.speakers
+          : clip.voiceDubbing?.speakers ?? [],
+        segments: Array.isArray(body.voiceDubbing.segments)
+          ? body.voiceDubbing.segments
+          : clip.voiceDubbing?.segments ?? [],
+        undoStack: Array.isArray(body.voiceDubbing.undoStack)
+          ? body.voiceDubbing.undoStack
+          : clip.voiceDubbing?.undoStack ?? [],
+        redoStack: Array.isArray(body.voiceDubbing.redoStack)
+          ? body.voiceDubbing.redoStack
+          : clip.voiceDubbing?.redoStack ?? [],
+      });
+      if (clip.enhancements) {
+        clip.enhancements.voiceDubbing = clip.voiceDubbing.enabled;
+        clip.enhancements.voiceDubbingLanguage = clip.voiceDubbing.targetLanguage;
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.voiceDubbing
+    ) {
+      clip.voiceDubbing = {
+        ...clip.voiceDubbing,
+        cacheHash: undefined,
+        previewAudioRelPath: undefined,
+      };
+    }
+
+    if (body.captionTranslation && typeof body.captionTranslation === 'object') {
+      clip.captionTranslation = sanitizeCaptionTranslationConfig({
+        ...(clip.captionTranslation ?? createDefaultCaptionTranslationConfig()),
+        ...body.captionTranslation,
+        segments: Array.isArray(body.captionTranslation.segments)
+          ? body.captionTranslation.segments
+          : clip.captionTranslation?.segments ?? [],
+        originalSegmentsSnapshot: Array.isArray(body.captionTranslation.originalSegmentsSnapshot)
+          ? body.captionTranslation.originalSegmentsSnapshot
+          : clip.captionTranslation?.originalSegmentsSnapshot ?? [],
+        undoStack: Array.isArray(body.captionTranslation.undoStack)
+          ? body.captionTranslation.undoStack
+          : clip.captionTranslation?.undoStack ?? [],
+        redoStack: Array.isArray(body.captionTranslation.redoStack)
+          ? body.captionTranslation.redoStack
+          : clip.captionTranslation?.redoStack ?? [],
+      });
+      if (clip.enhancements) {
+        clip.enhancements.captionTranslation = clip.captionTranslation.enabled;
+        clip.enhancements.captionTranslationLanguage = clip.captionTranslation.targetLanguage;
+      }
     }
 
     clip.updatedAt = new Date().toISOString();
@@ -5177,16 +5283,817 @@ async function bootstrap() {
     streamVideoWithRange(req, res, storage.getFilePath(clip.relativeVideoPath));
   });
 
-  app.get('/api/v1/clips/:id/download', (req, res) => {
+  // Localization: Language Catalog, Providers, Voice Dubbing, Caption Translation & Multi-Language Versions
+  app.get('/api/v1/localization/catalog', async (_req, res) => {
+    try {
+      const [translationProviders, voiceProviders] = await Promise.all([
+        listAvailableTranslationProviders(),
+        listAvailableVoiceProviders(),
+      ]);
+      res.json({
+        languages: SUPPORTED_LOCALIZATION_LANGUAGES,
+        voiceProfiles: VOICE_DUBBING_PROFILES,
+        translationProviders,
+        voiceProviders,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao listar catálogo de idiomas.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/voice-dubbing/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeVoiceDubbingProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/voice-dubbing/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const project = state.projects.find((p) => p.id === clip.projectId);
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    const body = (req.body ?? {}) as {
+      voiceDubbing?: Partial<VoiceDubbingConfig>;
+      applyImmediately?: boolean;
+      forceRegenerate?: boolean;
+    };
+
+    const merged = sanitizeVoiceDubbingConfig({
+      ...(clip.voiceDubbing ?? createDefaultVoiceDubbingConfig()),
+      ...(body.voiceDubbing ?? {}),
+      status: 'processing',
+      error: undefined,
+    });
+
+    if (merged.voiceCloning && !merged.ownerConsentGranted) {
+      res.status(400).json({
+        error:
+          'Autorização explícita obrigatória: confirme que possui consentimento do proprietário da voz antes de usar Voice Cloning.',
+      });
+      return;
+    }
+
+    const controller = registerVoiceDubbingTask(clip.id);
+    const emit = (
+      stage: Parameters<typeof emitVoiceDubbingProgress>[0]['stage'],
+      pct: number,
+      msg: string
+    ) => {
+      emitVoiceDubbingProgress({
+        clipId: clip.id,
+        status:
+          stage === 'done'
+            ? 'ready'
+            : stage === 'cancelled'
+              ? 'cancelled'
+              : stage === 'error'
+                ? 'error'
+                : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const result = await generateVoiceDubbingForClip({
+        clip,
+        media,
+        mediaPath: storage.getFilePath(media.relativePath),
+        transcript,
+        projectLanguage: project?.language || 'pt-BR',
+        configOverride: merged,
+        applyImmediately: Boolean(body.applyImmediately),
+        forceRegenerate: Boolean(body.forceRegenerate),
+        signal: controller.signal,
+        onProgress: emit,
+      });
+
+      if (!transcript && result.transcriptUsed) {
+        state.transcripts.push(result.transcriptUsed);
+        await storage.saveBuffer(
+          path.join('transcripts', clip.projectId, 'transcript.json'),
+          Buffer.from(JSON.stringify(result.transcriptUsed, null, 2), 'utf-8')
+        );
+      }
+
+      clip.voiceDubbing = result.config;
+      if (result.config.enabled && clip.enhancements) {
+        clip.enhancements.voiceDubbing = true;
+        clip.enhancements.voiceDubbingLanguage = result.config.targetLanguage;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      res.json({
+        clip,
+        voiceDubbing: clip.voiceDubbing,
+        previewUrl: clip.voiceDubbing.cacheHash
+          ? `/api/v1/clips/${clip.id}/voice-dubbing/preview-stream?v=${clip.voiceDubbing.cacheHash}`
+          : undefined,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Falha ao gerar dublagem de voz.';
+      if (message === '__TASK_CANCELLED__') {
+        clip.voiceDubbing = {
+          ...merged,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Dublagem cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Dublagem cancelada pelo usuário.');
+        res.json({ cancelled: true, clip, voiceDubbing: clip.voiceDubbing });
+        return;
+      }
+      clip.voiceDubbing = {
+        ...merged,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, voiceDubbing: clip.voiceDubbing });
+    } finally {
+      finishVoiceDubbingTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/voice-dubbing/cancel', (req, res) => {
     const clip = db.get().clips.find((c) => c.id === req.params.id);
-    if (!clip || !clip.relativeVideoPath) {
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const cancelled = cancelVoiceDubbingTask(clip.id);
+    if (clip.voiceDubbing) {
+      clip.voiceDubbing = {
+        ...clip.voiceDubbing,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitVoiceDubbingProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled,
+      clip,
+      voiceDubbing: clip.voiceDubbing ?? createDefaultVoiceDubbingConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/voice-dubbing/actions', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const body = (req.body ?? {}) as VoiceDubbingActionPayload;
+    const allowed = new Set<VoiceDubbingActionPayload['action']>([
+      'apply_draft',
+      'discard_draft',
+      'remove_dubbing',
+      'update_segment',
+      'update_speaker',
+      'grant_consent',
+      'update_settings',
+      'remix',
+      'undo',
+      'redo',
+    ]);
+    if (!body.action || !allowed.has(body.action)) {
+      res.status(400).json({ error: 'Ação de dublagem inválida.' });
+      return;
+    }
+
+    try {
+      const current = clip.voiceDubbing ?? createDefaultVoiceDubbingConfig();
+      const updated = await applyVoiceDubbingAction({
+        clip,
+        mediaPath: storage.getFilePath(media.relativePath),
+        current,
+        payload: body,
+      });
+      clip.voiceDubbing = updated;
+      if (clip.enhancements) {
+        clip.enhancements.voiceDubbing = updated.enabled;
+        clip.enhancements.voiceDubbingLanguage = updated.targetLanguage;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({
+        clip,
+        voiceDubbing: updated,
+        previewUrl: updated.cacheHash
+          ? `/api/v1/clips/${clip.id}/voice-dubbing/preview-stream?v=${updated.cacheHash}`
+          : undefined,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar dublagem.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/voice-dubbing/regenerate-segment', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      segmentId?: string;
+      customTranslatedText?: string;
+      retranslate?: boolean;
+    };
+    if (!body.segmentId) {
+      res.status(400).json({ error: 'Informe o segmentId para regenerar.' });
+      return;
+    }
+
+    try {
+      const current = clip.voiceDubbing ?? createDefaultVoiceDubbingConfig();
+      const updated = await regenerateSingleDubbedSegment({
+        clip,
+        mediaPath: storage.getFilePath(media.relativePath),
+        config: current,
+        segmentId: body.segmentId,
+        customTranslatedText: body.customTranslatedText,
+        retranslate: body.retranslate ?? !body.customTranslatedText,
+      });
+      clip.voiceDubbing = updated;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({
+        clip,
+        voiceDubbing: updated,
+        previewUrl: updated.cacheHash
+          ? `/api/v1/clips/${clip.id}/voice-dubbing/preview-stream?v=${updated.cacheHash}`
+          : undefined,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao regenerar fala dublada.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/voice-dubbing/preview-stream', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    const rel = clip?.voiceDubbing?.previewAudioRelPath;
+    if (!clip || !rel || !storage.fileExists(rel)) {
+      res.status(404).json({ error: 'Prévia de áudio dublado não encontrada.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    streamVideoWithRange(req, res, storage.getFilePath(rel));
+  });
+
+  app.get('/api/v1/clips/:id/voice-dubbing/original-stream', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media || !media.hasAudio) {
+      res.status(404).json({ error: 'Áudio original indisponível.' });
+      return;
+    }
+    try {
+      storage.ensureProjectDirs(clip.projectId);
+      const origRel = path.join('dubbing_cache', clip.projectId, `${clip.id}-orig.wav`);
+      const origAbs = storage.getFilePath(origRel);
+      if (!fs.existsSync(origAbs)) {
+        await extractClipOriginalAudioWav({
+          mediaPath: storage.getFilePath(media.relativePath),
+          outWavPath: origAbs,
+          startTime: clip.startTime,
+          durationSec: Math.max(0.5, clip.endTime - clip.startTime),
+        });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      streamVideoWithRange(req, res, origAbs);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao extrair áudio original.',
+      });
+    }
+  });
+
+  // Caption Translation routes
+  app.get('/api/v1/clips/:id/caption-translation/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeCaptionTranslationProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/caption-translation/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    const project = state.projects.find((p) => p.id === clip.projectId);
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    const body = (req.body ?? {}) as {
+      captionTranslation?: Partial<CaptionTranslationConfig>;
+      applyImmediately?: boolean;
+    };
+
+    const merged = sanitizeCaptionTranslationConfig({
+      ...(clip.captionTranslation ?? createDefaultCaptionTranslationConfig()),
+      ...(body.captionTranslation ?? {}),
+      status: 'processing',
+      error: undefined,
+    });
+
+    const controller = registerCaptionTranslationTask(clip.id);
+    const emit = (
+      stage: Parameters<typeof emitCaptionTranslationProgress>[0]['stage'],
+      pct: number,
+      msg: string
+    ) => {
+      emitCaptionTranslationProgress({
+        clipId: clip.id,
+        status:
+          stage === 'done'
+            ? 'ready'
+            : stage === 'cancelled'
+              ? 'cancelled'
+              : stage === 'error'
+                ? 'error'
+                : 'processing',
+        stage,
+        progressPct: pct,
+        message: msg,
+      });
+    };
+
+    try {
+      const result = await generateCaptionTranslationForClip({
+        clip,
+        media,
+        mediaPath: storage.getFilePath(media.relativePath),
+        transcript,
+        projectLanguage: project?.language || 'pt-BR',
+        configOverride: merged,
+        applyImmediately: Boolean(body.applyImmediately),
+        signal: controller.signal,
+        onProgress: emit,
+      });
+
+      if (!transcript && result.transcriptUsed) {
+        state.transcripts.push(result.transcriptUsed);
+        await storage.saveBuffer(
+          path.join('transcripts', clip.projectId, 'transcript.json'),
+          Buffer.from(JSON.stringify(result.transcriptUsed, null, 2), 'utf-8')
+        );
+      }
+
+      clip.captionTranslation = result.config;
+      if (result.config.enabled && clip.enhancements) {
+        clip.enhancements.captionTranslation = true;
+        clip.enhancements.captionTranslationLanguage = result.config.targetLanguage;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      res.json({
+        clip,
+        captionTranslation: clip.captionTranslation,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Falha ao traduzir legendas.';
+      if (message === '__TASK_CANCELLED__') {
+        clip.captionTranslation = {
+          ...merged,
+          status: 'cancelled',
+          progressStage: 'cancelled',
+          progressPct: 0,
+          progressMessage: 'Tradução cancelada pelo usuário.',
+        };
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        emit('cancelled', 0, 'Tradução cancelada pelo usuário.');
+        res.json({ cancelled: true, clip, captionTranslation: clip.captionTranslation });
+        return;
+      }
+      clip.captionTranslation = {
+        ...merged,
+        status: 'error',
+        progressStage: 'error',
+        progressPct: 0,
+        progressMessage: message,
+        error: message,
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      emit('error', 0, message);
+      res.status(500).json({ error: message, clip, captionTranslation: clip.captionTranslation });
+    } finally {
+      finishCaptionTranslationTask(clip.id, controller);
+    }
+  });
+
+  app.post('/api/v1/clips/:id/caption-translation/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const cancelled = cancelCaptionTranslationTask(clip.id);
+    if (clip.captionTranslation) {
+      clip.captionTranslation = {
+        ...clip.captionTranslation,
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Cancelado pelo usuário.',
+      };
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    emitCaptionTranslationProgress({
+      clipId: clip.id,
+      status: 'cancelled',
+      stage: 'cancelled',
+      progressPct: 0,
+      message: 'Cancelado pelo usuário.',
+    });
+    res.json({
+      cancelled,
+      clip,
+      captionTranslation: clip.captionTranslation ?? createDefaultCaptionTranslationConfig(),
+    });
+  });
+
+  app.post('/api/v1/clips/:id/caption-translation/actions', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as CaptionTranslationActionPayload;
+    const allowed = new Set<CaptionTranslationActionPayload['action']>([
+      'apply_draft',
+      'discard_draft',
+      'restore_original',
+      'update_segment',
+      'update_settings',
+      'undo',
+      'redo',
+    ]);
+    if (!body.action || !allowed.has(body.action)) {
+      res.status(400).json({ error: 'Ação de tradução de legendas inválida.' });
+      return;
+    }
+
+    try {
+      const current = clip.captionTranslation ?? createDefaultCaptionTranslationConfig();
+      const updated = applyCaptionTranslationAction(current, body);
+      clip.captionTranslation = updated;
+      if (clip.enhancements) {
+        clip.enhancements.captionTranslation = updated.enabled;
+        clip.enhancements.captionTranslationLanguage = updated.targetLanguage;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, captionTranslation: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao atualizar legendas traduzidas.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/caption-translation/regenerate-segment', async (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { segmentId?: string };
+    if (!body.segmentId) {
+      res.status(400).json({ error: 'Informe o segmentId da legenda.' });
+      return;
+    }
+
+    try {
+      const current = clip.captionTranslation ?? createDefaultCaptionTranslationConfig();
+      const updated = await regenerateSingleCaptionSegment({
+        config: current,
+        segmentId: body.segmentId,
+      });
+      clip.captionTranslation = updated;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, captionTranslation: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao regenerar linha traduzida.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/subtitles/export', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+    const format = req.query.format === 'vtt' ? 'vtt' : 'srt';
+    const rawSource = String(req.query.source || 'auto');
+    const source: 'auto' | 'translated' | 'original' | 'bilingual' =
+      rawSource === 'translated' || rawSource === 'original' || rawSource === 'bilingual'
+        ? rawSource
+        : 'auto';
+    const language =
+      typeof req.query.language === 'string' && req.query.language.trim()
+        ? req.query.language.trim()
+        : undefined;
+
+    const baseSegments = transcript?.segments ?? [];
+    const content =
+      format === 'vtt'
+        ? formatSubtitlesVtt({ clip, baseSegments, source, language })
+        : formatSubtitlesSrt({ clip, baseSegments, source, language });
+
+    const slug =
+      clip.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || clip.id;
+    const langTag =
+      language ||
+      (source === 'original'
+        ? clip.captionTranslation?.detectedLanguage || 'original'
+        : clip.captionTranslation?.targetLanguage || 'captions');
+
+    res.setHeader(
+      'Content-Type',
+      format === 'vtt' ? 'text/vtt; charset=utf-8' : 'application/x-subrip; charset=utf-8'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${slug}-${source}-${langTag}.${format}"`
+    );
+    res.send(content);
+  });
+
+  // Multi-Language Clip Versions (Mode 4)
+  app.post('/api/v1/clips/:id/localized-versions/save', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { language?: string };
+    const lang = normalizeLanguageCode(
+      body.language ||
+        clip.voiceDubbing?.targetLanguage ||
+        clip.captionTranslation?.targetLanguage ||
+        'en-US',
+      'en-US'
+    );
+
+    const version: ClipLocalizedVersion = {
+      language: lang,
+      updatedAt: new Date().toISOString(),
+      voiceDubbing: clip.voiceDubbing
+        ? {
+            ...clip.voiceDubbing,
+            undoStack: [],
+            redoStack: [],
+          }
+        : undefined,
+      captionTranslation: clip.captionTranslation
+        ? {
+            ...clip.captionTranslation,
+            undoStack: [],
+            redoStack: [],
+          }
+        : undefined,
+      renderedVideoRelPath: clip.relativeVideoPath,
+    };
+
+    clip.localizedVersions = {
+      ...(clip.localizedVersions ?? {}),
+      [lang]: version,
+    };
+    clip.activeLocalizedLanguage = lang;
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+    res.json({ clip, version });
+  });
+
+  app.post('/api/v1/clips/:id/localized-versions/activate', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { language?: string };
+    const lang = body.language ? String(body.language).trim() : '';
+
+    if (!lang || lang === 'original') {
+      if (clip.voiceDubbing) {
+        clip.voiceDubbing = { ...clip.voiceDubbing, enabled: false };
+      }
+      if (clip.captionTranslation) {
+        clip.captionTranslation = { ...clip.captionTranslation, enabled: false };
+      }
+      clip.activeLocalizedLanguage = undefined;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip });
+      return;
+    }
+
+    const normalized = normalizeLanguageCode(lang, lang);
+    const saved = clip.localizedVersions?.[normalized];
+    if (!saved) {
+      res.status(404).json({ error: `Versão para o idioma ${normalized} não encontrada.` });
+      return;
+    }
+
+    if (saved.voiceDubbing) {
+      clip.voiceDubbing = sanitizeVoiceDubbingConfig(saved.voiceDubbing);
+    }
+    if (saved.captionTranslation) {
+      clip.captionTranslation = sanitizeCaptionTranslationConfig(saved.captionTranslation);
+    }
+    if (saved.renderedVideoRelPath && storage.fileExists(saved.renderedVideoRelPath)) {
+      clip.relativeVideoPath = saved.renderedVideoRelPath;
+    }
+    clip.activeLocalizedLanguage = normalized;
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+    res.json({ clip });
+  });
+
+  app.delete('/api/v1/clips/:id/localized-versions/:language', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const lang = normalizeLanguageCode(req.params.language, req.params.language);
+    if (clip.localizedVersions && clip.localizedVersions[lang]) {
+      const nextVersions = { ...clip.localizedVersions };
+      delete nextVersions[lang];
+      clip.localizedVersions = nextVersions;
+      if (clip.activeLocalizedLanguage === lang) {
+        clip.activeLocalizedLanguage = undefined;
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+    }
+    res.json({ clip });
+  });
+
+  app.get('/api/v1/clips/:id/download', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const rawSubSource = typeof req.query.subtitleSource === 'string' ? req.query.subtitleSource : '';
+    const rawAudioMode = typeof req.query.audioMode === 'string' ? req.query.audioMode : '';
+    const rawLang = typeof req.query.language === 'string' ? req.query.language.trim() : '';
+
+    const slug =
+      clip.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || clip.id;
+
+    if (rawSubSource || rawAudioMode || rawLang) {
+      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+      if (!media) {
+        res.status(404).json({ error: 'Mídia associada não encontrada.' });
+        return;
+      }
+      const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+      const subtitleSource: 'auto' | 'original' | 'translated' | 'bilingual' =
+        rawSubSource === 'original' || rawSubSource === 'translated' || rawSubSource === 'bilingual'
+          ? rawSubSource
+          : 'auto';
+      const audioMode: 'auto' | 'original' | 'dubbed' =
+        rawAudioMode === 'original' || rawAudioMode === 'dubbed' ? rawAudioMode : 'auto';
+      try {
+        const variantPath = await renderLocalizedClipVariant({
+          clip,
+          media,
+          transcript,
+          subtitleSource,
+          audioMode,
+          language: rawLang || undefined,
+        });
+        const suffix = [subtitleSource, audioMode, rawLang].filter(Boolean).join('-');
+        streamVideoWithRange(req, res, variantPath, `${slug}-${suffix}.mp4`);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha ao exportar versão localizada.',
+        });
+      }
+      return;
+    }
+
+    if (!clip.relativeVideoPath) {
       res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
       return;
     }
-    const slug = clip.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || clip.id;
     streamVideoWithRange(
       req,
       res,

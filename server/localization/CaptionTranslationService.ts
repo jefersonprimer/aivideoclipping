@@ -149,6 +149,7 @@ function makeSnapshot(config: CaptionTranslationConfig, label: string): CaptionT
     id: `capsnap-${crypto.randomUUID().slice(0, 8)}`,
     label,
     createdAt: new Date().toISOString(),
+    enabled: config.enabled,
     targetLanguage: config.targetLanguage,
     translationStyle: config.translationStyle,
     segments: config.segments.map((s) => ({ ...s, words: s.words.map((w) => ({ ...w })) })),
@@ -478,8 +479,13 @@ export function applyCaptionTranslationAction(
     case 'undo': {
       const prev = current.undoStack[current.undoStack.length - 1];
       if (!prev) return current;
+      const inferredEnabled =
+        prev.enabled ??
+        (prev.segments.length > 0 &&
+          prev.segments.some((s) => s.translatedText.trim() !== s.originalText.trim()));
       return {
         ...current,
+        enabled: inferredEnabled,
         targetLanguage: prev.targetLanguage,
         translationStyle: prev.translationStyle,
         segments: prev.segments,
@@ -491,8 +497,13 @@ export function applyCaptionTranslationAction(
     case 'redo': {
       const next = current.redoStack[current.redoStack.length - 1];
       if (!next) return current;
+      const inferredEnabled =
+        next.enabled ??
+        (next.segments.length > 0 &&
+          next.segments.some((s) => s.translatedText.trim() !== s.originalText.trim()));
       return {
         ...current,
+        enabled: inferredEnabled,
         targetLanguage: next.targetLanguage,
         translationStyle: next.translationStyle,
         segments: next.segments,
@@ -528,8 +539,9 @@ export function resolveClipExportTranscriptSegments(params: {
     return inRange;
   }
 
-  const versionTranslation =
-    language && clip.localizedVersions?.[language]?.captionTranslation;
+  const versionTranslation = language
+    ? clip.localizedVersions?.[language]?.captionTranslation
+    : undefined;
 
   const activeTranslated = versionTranslation?.segments?.length
     ? versionTranslation.segments

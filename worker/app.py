@@ -101,6 +101,24 @@ class TTSRequest(BaseModel):
     outputPath: str
 
 
+class TranslateRequest(BaseModel):
+    texts: list[str]
+    sourceLanguage: str = "pt-BR"
+    targetLanguage: str = "en-US"
+    style: str = "natural"
+    preserveProperNouns: bool = True
+
+
+class VoiceCloneTTSRequest(BaseModel):
+    text: str
+    targetLanguage: str = "en-US"
+    outputPath: str
+    speakerSampleRelPath: str | None = None
+    speakerSamplePath: str | None = None
+    useVoiceCloning: bool = False
+    ownerConsentGranted: bool = False
+
+
 @lru_cache(maxsize=1)
 def whisper_model():
     try:
@@ -112,7 +130,26 @@ def whisper_model():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "transcription": "faster-whisper", "tts": bool(os.getenv("PIPER_VOICE")), "diarization": False}
+    has_argos = False
+    has_xtts = False
+    try:
+        import argostranslate.translate  # type: ignore  # noqa: F401
+        has_argos = True
+    except ImportError:
+        pass
+    try:
+        from TTS.api import TTS  # type: ignore  # noqa: F401
+        has_xtts = True
+    except ImportError:
+        pass
+    return {
+        "status": "ok",
+        "transcription": "faster-whisper",
+        "tts": bool(os.getenv("PIPER_VOICE")),
+        "xtts": has_xtts,
+        "translation": has_argos,
+        "diarization": False,
+    }
 
 
 @app.post("/transcribe")
@@ -226,3 +263,77 @@ def tts(req: TTSRequest):
     except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise HTTPException(503, f"Não foi possível executar Piper ({executable}): {exc}") from exc
     return {"ok": True}
+
+
+@app.post("/translate")
+def translate(req: TranslateRequest):
+    src = (req.sourceLanguage or "pt-BR").split("-")[0].lower()
+    tgt = (req.targetLanguage or "en-US").split("-")[0].lower()
+    if src == tgt:
+        return {"translations": list(req.texts)}
+
+    try:
+        import argostranslate.translate  # type: ignore
+
+        with model_semaphore:
+            translated = [
+                argostranslate.translate.translate(text, src, tgt)
+                for text in req.texts
+            ]
+        return {"translations": translated, "provider": "argostranslate"}
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning("Argos Translate indisponível para %s->%s: %s", src, tgt, exc)
+
+    raise HTTPException(
+        503,
+        "Provedor neural local de tradução não instalado no worker (argostranslate opcional).",
+    )
+
+
+@app.post("/voice-clone-tts")
+def voice_clone_tts(req: VoiceCloneTTSRequest):
+    if req.useVoiceCloning and not req.ownerConsentGranted:
+        raise HTTPException(
+            400,
+            "Autorização explícita do proprietário da voz é obrigatória para Voice Cloning.",
+        )
+    try:
+        from TTS.api import TTS  # type: ignore
+    except ImportError as exc:
+        raise HTTPException(
+            503,
+            "Coqui XTTS-v2 opcional não instalado no worker.",
+        ) from exc
+
+    speaker_wav = req.speakerSamplePath or req.speakerSampleRelPath
+    if req.useVoiceCloning and (not speaker_wav or not Path(speaker_wav).is_file()):
+        raise HTTPException(400, "Amostra vocal de referência não encontrada para clonagem.")
+
+    lang = (req.targetLanguage or "en-US").split("-")[0].lower()
+    if lang == "zh":
+        lang = "zh-cn"
+    model_name = os.getenv("XTTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")
+    try:
+        with model_semaphore:
+            tts_engine = TTS(model_name)
+            Path(req.outputPath).parent.mkdir(parents=True, exist_ok=True)
+            if req.useVoiceCloning and speaker_wav:
+                tts_engine.tts_to_file(
+                    text=req.text,
+                    speaker_wav=speaker_wav,
+                    language=lang,
+                    file_path=req.outputPath,
+                )
+            else:
+                tts_engine.tts_to_file(
+                    text=req.text,
+                    language=lang,
+                    file_path=req.outputPath,
+                )
+        return {"ok": True, "provider": "xtts_worker"}
+    except Exception as exc:
+        logger.exception("Falha no endpoint /voice-clone-tts")
+        raise HTTPException(500, f"XTTS falhou ({type(exc).__name__}): {exc}") from exc
+

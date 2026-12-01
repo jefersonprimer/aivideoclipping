@@ -239,12 +239,16 @@ const VIRALITY_TIER_LABELS: Record<
 };
 
 const TRANSLATION_LANGUAGES = [
+  { value: 'pt-BR', label: 'Português (Brasil)' },
   { value: 'en-US', label: 'Inglês' },
   { value: 'es-ES', label: 'Espanhol' },
-  { value: 'pt-BR', label: 'Português (Brasil)' },
   { value: 'fr-FR', label: 'Francês' },
   { value: 'de-DE', label: 'Alemão' },
   { value: 'it-IT', label: 'Italiano' },
+  { value: 'ja-JP', label: 'Japonês' },
+  { value: 'ko-KR', label: 'Coreano' },
+  { value: 'zh-CN', label: 'Chinês Mandarim' },
+  { value: 'hi-IN', label: 'Hindi' },
 ];
 
 interface ProjectWorkspaceProps {

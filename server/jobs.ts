@@ -6,9 +6,18 @@ import os from 'os';
 import {
   analyzeAudioEnergyForClips,
   analyzeTranscriptForClips,
-  synthesizeSpeechDub,
-  translateSegmentsForClip,
 } from './ai.ts';
+import {
+  createDefaultCaptionTranslationConfig,
+  generateCaptionTranslationForClip,
+  resolveClipExportTranscriptSegments,
+} from './localization/CaptionTranslationService.ts';
+import { normalizeLanguageCode } from './localization/LanguageCatalog.ts';
+import {
+  createDefaultVoiceDubbingConfig,
+  generateVoiceDubbingForClip,
+  remixExistingDubbingMaster,
+} from './localization/VoiceDubbingService.ts';
 import {
   extractAudio,
   extractThumbnail,
@@ -838,6 +847,33 @@ async function runPipeline(
             })
           : undefined;
 
+      const preparedCaptionTranslation =
+        options.enhancements?.captionTranslation &&
+        options.enhancements.captionTranslationLanguage
+          ? createDefaultCaptionTranslationConfig({
+              enabled: true,
+              targetLanguage: normalizeLanguageCode(
+                options.enhancements.captionTranslationLanguage,
+                'en-US'
+              ),
+            })
+          : undefined;
+
+      const preparedVoiceDubbing =
+        options.enhancements?.voiceDubbing &&
+        options.enhancements.voiceDubbingLanguage &&
+        media.hasAudio
+          ? createDefaultVoiceDubbingConfig({
+              enabled: true,
+              targetLanguage: normalizeLanguageCode(
+                options.enhancements.voiceDubbingLanguage,
+                'en-US'
+              ),
+              voiceCloning: false,
+              voiceProfile: 'creator_studio',
+            })
+          : undefined;
+
       const nextClip: Clip = {
         id,
         projectId: project.id,
@@ -865,6 +901,8 @@ async function runPipeline(
         autoZoom: baseAutoZoom,
         autoTransitions: baseAutoTransitions,
         autoColor: baseAutoColor,
+        voiceDubbing: preparedVoiceDubbing,
+        captionTranslation: preparedCaptionTranslation,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
@@ -1207,32 +1245,124 @@ export async function renderClipAsset(
     const subRelPath = path.join('subtitles', clip.projectId, `${clip.id}.ass`);
     const subAbsPath = storage.getFilePath(subRelPath);
 
-    let renderSegments = transcript?.segments ?? [];
-    const clipInRangeSegments = renderSegments.filter(
-      (segment) => segment.end > clip.startTime && segment.start < clip.endTime
+    let activeTranscript = transcript;
+    let renderSegments = activeTranscript?.segments ?? [];
+
+    const wantsCaptionTranslation = Boolean(
+      clip.captionTranslation?.enabled ||
+        (clip.enhancements?.captionTranslation && clip.enhancements.captionTranslationLanguage)
     );
+    if (wantsCaptionTranslation) {
+      if (!clip.captionTranslation || clip.captionTranslation.segments.length === 0) {
+        try {
+          const capRes = await generateCaptionTranslationForClip({
+            clip,
+            media,
+            mediaPath: originalPath,
+            transcript: activeTranscript,
+            configOverride: clip.captionTranslation ?? {
+              enabled: true,
+              targetLanguage: clip.enhancements?.captionTranslationLanguage || 'en-US',
+            },
+            applyImmediately: true,
+          });
+          clip.captionTranslation = capRes.config;
+          if (!activeTranscript && capRes.transcriptUsed) {
+            activeTranscript = capRes.transcriptUsed;
+          }
+          db.commit();
+        } catch (capErr) {
+          console.warn(
+            'Tradução automática de legendas ignorada na renderização:',
+            capErr instanceof Error ? capErr.message : capErr
+          );
+        }
+      }
+      if (clip.captionTranslation?.enabled && clip.captionTranslation.segments.length > 0) {
+        renderSegments = resolveClipExportTranscriptSegments({
+          clip,
+          baseSegments: activeTranscript?.segments ?? [],
+          source: 'auto',
+        });
+      }
+    }
 
-    const translationCache = new Map<string, TranscriptSegment[]>();
-    const getTranslatedForClip = async (targetLang: string) => {
-      if (!targetLang || !clipInRangeSegments.length) return clipInRangeSegments;
-      const cached = translationCache.get(targetLang);
-      if (cached) return cached;
-      const translated = await translateSegmentsForClip(clipInRangeSegments, targetLang);
-      translationCache.set(targetLang, translated);
-      return translated;
-    };
-
-    if (
-      clip.enhancements?.captionTranslation &&
-      clip.enhancements.captionTranslationLanguage
-    ) {
-      renderSegments = await getTranslatedForClip(
-        clip.enhancements.captionTranslationLanguage
-      );
+    let dubAudioPath: string | undefined;
+    let dubIsPreMixed = false;
+    const wantsVoiceDubbing = Boolean(
+      media.hasAudio &&
+        (clip.voiceDubbing?.enabled ||
+          (clip.enhancements?.voiceDubbing && clip.enhancements.voiceDubbingLanguage))
+    );
+    if (wantsVoiceDubbing) {
+      try {
+        let dubConfig = clip.voiceDubbing;
+        if (!dubConfig) {
+          dubConfig = createDefaultVoiceDubbingConfig({
+            enabled: true,
+            targetLanguage: normalizeLanguageCode(
+              clip.enhancements?.voiceDubbingLanguage || 'en-US',
+              'en-US'
+            ),
+            voiceCloning: false,
+            voiceProfile: 'creator_studio',
+          });
+        }
+        if (
+          dubConfig.segments.length > 0 &&
+          dubConfig.previewAudioRelPath &&
+          storage.fileExists(dubConfig.previewAudioRelPath)
+        ) {
+          dubAudioPath = storage.getFilePath(dubConfig.previewAudioRelPath);
+          dubIsPreMixed = true;
+        } else if (dubConfig.segments.length > 0) {
+          const remixed = await remixExistingDubbingMaster({
+            clip,
+            config: dubConfig,
+            mediaPath: originalPath,
+          });
+          clip.voiceDubbing = remixed;
+          db.commit();
+          if (remixed.previewAudioRelPath && storage.fileExists(remixed.previewAudioRelPath)) {
+            dubAudioPath = storage.getFilePath(remixed.previewAudioRelPath);
+            dubIsPreMixed = true;
+          }
+        } else {
+          const dubRes = await generateVoiceDubbingForClip({
+            clip,
+            media,
+            mediaPath: originalPath,
+            transcript: activeTranscript,
+            configOverride: { ...dubConfig, enabled: true },
+            applyImmediately: true,
+          });
+          clip.voiceDubbing = dubRes.config;
+          if (!activeTranscript && dubRes.transcriptUsed) {
+            activeTranscript = dubRes.transcriptUsed;
+          }
+          db.commit();
+          if (
+            dubRes.config.previewAudioRelPath &&
+            storage.fileExists(dubRes.config.previewAudioRelPath)
+          ) {
+            dubAudioPath = storage.getFilePath(dubRes.config.previewAudioRelPath);
+            dubIsPreMixed = true;
+          }
+        }
+      } catch (dubErr) {
+        console.warn(
+          'Dublagem automática ignorada na renderização:',
+          dubErr instanceof Error ? dubErr.message : dubErr
+        );
+      }
     }
 
     let enhancedAudioPath: string | undefined;
-    if (media.hasAudio && (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)) {
+    if (
+      !dubAudioPath &&
+      media.hasAudio &&
+      (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)
+    ) {
       try {
         const enhancedRes = await ensureEnhancedAudioForClip({
           clip,
@@ -1343,6 +1473,8 @@ export async function renderClipAsset(
         autoZoom: clip.autoZoom,
         autoTransitions: clip.autoTransitions,
         autoColor: clip.autoColor,
+        dubAudioPath,
+        dubIsPreMixed,
         enhancedAudioPath,
         emojiOverlays,
       });
@@ -1397,79 +1529,44 @@ export async function renderClipAsset(
     );
     await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
 
-    let dubAudioPath: string | undefined;
-    if (
-      clip.enhancements?.voiceDubbing &&
-      clip.enhancements.voiceDubbingLanguage &&
-      media.hasAudio
-    ) {
-      const dubSegments = await getTranslatedForClip(
-        clip.enhancements.voiceDubbingLanguage
-      );
-      const dubScript =
-        dubSegments.map((s) => s.text.trim()).filter(Boolean).join(' ') ||
-        clip.title;
-      if (dubScript.trim()) {
-        const candidateDubPath = storage.getFilePath(
-          path.join('audio', clip.projectId, `${clip.id}-dub.wav`)
-        );
-        try {
-          await synthesizeSpeechDub(dubScript, candidateDubPath);
-          if (fs.existsSync(candidateDubPath)) {
-            dubAudioPath = candidateDubPath;
-          }
-        } catch (dubErr) {
-          console.warn(
-            'Dublagem automática ignorada:',
-            dubErr instanceof Error ? dubErr.message : dubErr
-          );
-        }
-      }
-    }
-
     const clipRelPath = path.join('clips', clip.projectId, `${clip.id}.mp4`);
     const clipAbsPath = storage.getFilePath(clipRelPath);
 
-    try {
-      await renderClipVideo({
-        originalPath,
-        outClipPath: clipAbsPath,
-        assPath: subAbsPath,
-        startTime: clip.startTime,
-        endTime: clip.endTime,
-        srcWidth: media.width,
-        srcHeight: media.height,
-        hasAudio: media.hasAudio,
-        aspectRatio: clip.aspectRatio,
-        cropOffsetX: clip.cropOffsetX,
-        framingMode: clip.framingMode,
-        splitScreen: clip.splitScreen,
-        smartLayout: clip.smartLayout,
-        adaptiveFraming,
-        subtitleEnabled:
-          clip.subtitleStyle.enabled ||
-          Boolean(clip.autoHook?.enabled) ||
-          Boolean(clip.motionGraphics?.enabled),
-        subtitlePosition: clip.subtitleStyle.position,
-        autoHook: clip.autoHook,
-        hookTitle: effectiveHookTitle,
-        motionGraphics: clip.motionGraphics,
-        speechCleanup: clip.speechCleanup,
-        speechKeptIntervals: scRemap.keptIntervals,
-        enhancements: clip.enhancements,
-        autoSfx: clip.autoSfx,
-        autoZoom: clip.autoZoom,
-        autoTransitions: clip.autoTransitions,
-        autoColor: clip.autoColor,
-        dubAudioPath,
-        enhancedAudioPath,
-        emojiOverlays,
-      });
-    } finally {
-      if (dubAudioPath) {
-        await fs.promises.unlink(dubAudioPath).catch(() => undefined);
-      }
-    }
+    await renderClipVideo({
+      originalPath,
+      outClipPath: clipAbsPath,
+      assPath: subAbsPath,
+      startTime: clip.startTime,
+      endTime: clip.endTime,
+      srcWidth: media.width,
+      srcHeight: media.height,
+      hasAudio: media.hasAudio,
+      aspectRatio: clip.aspectRatio,
+      cropOffsetX: clip.cropOffsetX,
+      framingMode: clip.framingMode,
+      splitScreen: clip.splitScreen,
+      smartLayout: clip.smartLayout,
+      adaptiveFraming,
+      subtitleEnabled:
+        clip.subtitleStyle.enabled ||
+        Boolean(clip.autoHook?.enabled) ||
+        Boolean(clip.motionGraphics?.enabled),
+      subtitlePosition: clip.subtitleStyle.position,
+      autoHook: clip.autoHook,
+      hookTitle: effectiveHookTitle,
+      motionGraphics: clip.motionGraphics,
+      speechCleanup: clip.speechCleanup,
+      speechKeptIntervals: scRemap.keptIntervals,
+      enhancements: clip.enhancements,
+      autoSfx: clip.autoSfx,
+      autoZoom: clip.autoZoom,
+      autoTransitions: clip.autoTransitions,
+      autoColor: clip.autoColor,
+      dubAudioPath,
+      dubIsPreMixed,
+      enhancedAudioPath,
+      emojiOverlays,
+    });
 
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
     const thumbAbsPath = storage.getFilePath(thumbRelPath);
@@ -1494,3 +1591,228 @@ export async function renderClipAsset(
     throw err;
   }
 }
+
+export async function renderLocalizedClipVariant(params: {
+  clip: Clip;
+  media: MediaFile;
+  transcript?: Transcript;
+  subtitleSource?: 'auto' | 'original' | 'translated' | 'bilingual';
+  audioMode?: 'auto' | 'original' | 'dubbed';
+  language?: string;
+}): Promise<string> {
+  const {
+    clip,
+    media,
+    transcript,
+    subtitleSource = 'auto',
+    audioMode = 'auto',
+    language,
+  } = params;
+
+  storage.ensureProjectDirs(clip.projectId);
+  const originalPath = storage.getFilePath(media.relativePath);
+  const safeLang = (language || 'active').replace(/[^a-zA-Z0-9_-]/g, '');
+  const variantTag = `${subtitleSource}-${audioMode}-${safeLang}`;
+  const outRelPath = path.join('clips', clip.projectId, `${clip.id}-${variantTag}.mp4`);
+  const outAbsPath = storage.getFilePath(outRelPath);
+  const subRelPath = path.join('subtitles', clip.projectId, `${clip.id}-${variantTag}.ass`);
+  const subAbsPath = storage.getFilePath(subRelPath);
+
+  const renderSegments = resolveClipExportTranscriptSegments({
+    clip,
+    baseSegments: transcript?.segments ?? [],
+    source: subtitleSource,
+    language,
+  });
+
+  const targetVersionDub = language
+    ? clip.localizedVersions?.[language]?.voiceDubbing
+    : undefined;
+  const effectiveDubCfg = targetVersionDub ?? clip.voiceDubbing;
+
+  let dubAudioPath: string | undefined;
+  let dubIsPreMixed = false;
+  if (
+    media.hasAudio &&
+    audioMode !== 'original' &&
+    (audioMode === 'dubbed' || effectiveDubCfg?.enabled) &&
+    effectiveDubCfg
+  ) {
+    if (
+      effectiveDubCfg.previewAudioRelPath &&
+      storage.fileExists(effectiveDubCfg.previewAudioRelPath)
+    ) {
+      dubAudioPath = storage.getFilePath(effectiveDubCfg.previewAudioRelPath);
+      dubIsPreMixed = true;
+    } else if (effectiveDubCfg.segments.length > 0) {
+      const remixed = await remixExistingDubbingMaster({
+        clip,
+        config: effectiveDubCfg,
+        mediaPath: originalPath,
+      });
+      if (remixed.previewAudioRelPath && storage.fileExists(remixed.previewAudioRelPath)) {
+        dubAudioPath = storage.getFilePath(remixed.previewAudioRelPath);
+        dubIsPreMixed = true;
+      }
+    }
+  }
+
+  const enhancedAudioPath =
+    !dubAudioPath && media.hasAudio && (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)
+      ? (
+          await ensureEnhancedAudioForClip({
+            clip,
+            mediaPath: originalPath,
+            hasAudio: media.hasAudio,
+          }).catch(() => undefined)
+        )?.wavPath
+      : undefined;
+
+  if (clip.talkingEdit) {
+    const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
+    const keptIntervals = clip.talkingEdit.smartCuts.enabled
+      ? getKeptIntervals(clip.talkingEdit.smartCuts.segments, clipDuration)
+      : [{ sourceStart: 0, sourceEnd: clipDuration, editedStart: 0, editedEnd: clipDuration }];
+
+    const { segments: remappedSegs, editedDuration } = remapSegmentsAfterCuts(
+      renderSegments,
+      clip.startTime,
+      clip.endTime,
+      keptIntervals
+    );
+
+    const hookTextForRender =
+      clip.autoHook?.headlineText?.trim() || (clip.autoHook?.enabled ? clip.title : undefined);
+    const exportDims = resolveExportDimensions(
+      clip.aspectRatio,
+      clip.talkingEdit.exportSettings?.resolution ?? '1080p'
+    );
+    const emojiOverlays: EmojiOverlayPlacement[] = [];
+    const talkingAss = buildTalkingEditAssContent({
+      remappedSegments: remappedSegs,
+      editedDuration,
+      subtitleStyle: clip.subtitleStyle,
+      aspectRatio: clip.aspectRatio,
+      autoHook: clip.autoHook,
+      hookText: hookTextForRender,
+      graphics: clip.talkingEdit.graphics.items,
+      keptIntervals,
+      aiEmojis: clip.aiEmojiConfig ? clip.aiEmojiConfig.enabled : clip.enhancements?.aiEmojis,
+      aiEmojiConfig: clip.aiEmojiConfig,
+      emojiOverlayMode: 'png_overlay',
+      collectEmojiOverlays: emojiOverlays,
+      motionGraphics: clip.motionGraphics,
+      widthOverride: exportDims.width,
+      heightOverride: exportDims.height,
+    });
+    await storage.saveBuffer(subRelPath, Buffer.from(talkingAss, 'utf-8'));
+
+    await renderTalkingEditVideo({
+      projectId: clip.projectId,
+      originalPath,
+      outClipPath: outAbsPath,
+      assPath: subAbsPath,
+      startTime: clip.startTime,
+      endTime: clip.endTime,
+      srcWidth: media.width,
+      srcHeight: media.height,
+      hasAudio: media.hasAudio,
+      aspectRatio: clip.aspectRatio,
+      framingMode: clip.framingMode,
+      cropOffsetX: clip.cropOffsetX,
+      splitScreen: clip.splitScreen,
+      smartLayout: clip.smartLayout,
+      subtitleEnabled:
+        clip.subtitleStyle.enabled ||
+        subtitleSource === 'translated' ||
+        subtitleSource === 'bilingual' ||
+        Boolean(clip.autoHook?.enabled) ||
+        Boolean(clip.motionGraphics?.enabled),
+      subtitlePosition: clip.subtitleStyle.position,
+      autoHook: clip.autoHook,
+      hookTitle: hookTextForRender,
+      motionGraphics: clip.motionGraphics,
+      talkingEdit: clip.talkingEdit,
+      autoSfx: clip.autoSfx,
+      autoZoom: clip.autoZoom,
+      autoTransitions: clip.autoTransitions,
+      autoColor: clip.autoColor,
+      dubAudioPath,
+      dubIsPreMixed,
+      enhancedAudioPath,
+      emojiOverlays,
+    });
+    return outAbsPath;
+  }
+
+  const effectiveHookTitle = clip.autoHook?.headlineText?.trim() || clip.title;
+  const scRemap = remapTranscriptWithSpeechCleanup({
+    segments: renderSegments,
+    clipStart: clip.startTime,
+    clipEnd: clip.endTime,
+    speechCleanup: clip.speechCleanup,
+  });
+  const effectiveEndTimeForAss = clip.startTime + scRemap.editedDuration;
+  const emojiOverlays: EmojiOverlayPlacement[] = [];
+  const assContent = generateAssContent(
+    scRemap.segments,
+    clip.subtitleStyle,
+    clip.aspectRatio,
+    clip.startTime,
+    effectiveEndTimeForAss,
+    clip.autoHook,
+    effectiveHookTitle,
+    clip.aiEmojiConfig ? clip.aiEmojiConfig.enabled : clip.enhancements?.aiEmojis,
+    {
+      motionGraphics: clip.motionGraphics,
+      motionKeptIntervals:
+        clip.speechCleanup?.enabled &&
+        clip.speechCleanup.changes.some((c) => c.status === 'approved')
+          ? scRemap.keptIntervals
+          : undefined,
+      aiEmojiConfig: clip.aiEmojiConfig,
+      emojiOverlayMode: 'png_overlay',
+      collectEmojiOverlays: emojiOverlays,
+    }
+  );
+  await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
+
+  await renderClipVideo({
+    originalPath,
+    outClipPath: outAbsPath,
+    assPath: subAbsPath,
+    startTime: clip.startTime,
+    endTime: clip.endTime,
+    srcWidth: media.width,
+    srcHeight: media.height,
+    hasAudio: media.hasAudio,
+    aspectRatio: clip.aspectRatio,
+    cropOffsetX: clip.cropOffsetX,
+    framingMode: clip.framingMode,
+    splitScreen: clip.splitScreen,
+    smartLayout: clip.smartLayout,
+    subtitleEnabled:
+      clip.subtitleStyle.enabled ||
+      subtitleSource === 'translated' ||
+      subtitleSource === 'bilingual' ||
+      Boolean(clip.autoHook?.enabled) ||
+      Boolean(clip.motionGraphics?.enabled),
+    subtitlePosition: clip.subtitleStyle.position,
+    autoHook: clip.autoHook,
+    hookTitle: effectiveHookTitle,
+    motionGraphics: clip.motionGraphics,
+    speechCleanup: clip.speechCleanup,
+    speechKeptIntervals: scRemap.keptIntervals,
+    enhancements: clip.enhancements,
+    autoSfx: clip.autoSfx,
+    autoZoom: clip.autoZoom,
+    autoTransitions: clip.autoTransitions,
+    autoColor: clip.autoColor,
+    dubAudioPath,
+    dubIsPreMixed,
+    enhancedAudioPath,
+    emojiOverlays,
+  });
+  return outAbsPath;
+}
+

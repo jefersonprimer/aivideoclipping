@@ -110,6 +110,8 @@ export interface RenderTalkingClipParams {
   autoZoom?: AutoZoomConfig;
   autoTransitions?: AutoTransitionConfig;
   autoColor?: AutoColorConfig;
+  dubAudioPath?: string;
+  dubIsPreMixed?: boolean;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
 }
@@ -301,7 +303,11 @@ export async function renderTalkingEditVideo(
 
   let nextInputIdx = 1;
   let enhancedAudioIdx: number | null = null;
-  if (hasAudio && params.enhancedAudioPath && fs.existsSync(params.enhancedAudioPath)) {
+  const hasDubAudio = Boolean(hasAudio && params.dubAudioPath && fs.existsSync(params.dubAudioPath));
+  if (hasDubAudio) {
+    enhancedAudioIdx = nextInputIdx++;
+    inputArgs.push('-i', params.dubAudioPath!);
+  } else if (hasAudio && params.enhancedAudioPath && fs.existsSync(params.enhancedAudioPath)) {
     enhancedAudioIdx = nextInputIdx++;
     inputArgs.push('-i', params.enhancedAudioPath);
   }

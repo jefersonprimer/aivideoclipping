@@ -560,6 +560,7 @@ export interface RenderClipParams {
   autoTransitions?: AutoTransitionConfig;
   autoColor?: AutoColorConfig;
   dubAudioPath?: string;
+  dubIsPreMixed?: boolean;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
 }
@@ -607,6 +608,7 @@ async function buildAudioGraphAndArgs(
     autoSfx?: AutoSfxConfig;
     clipDurationSec: number;
     keptIntervals?: SpeechKeptInterval[];
+    dubIsPreMixed?: boolean;
   }
 ): Promise<{
   extraInputArgs: string[];
@@ -615,6 +617,7 @@ async function buildAudioGraphAndArgs(
   audioOutputArgs: string[];
 }> {
   const hasDub = Boolean(dubAudioPath && fs.existsSync(dubAudioPath));
+  const dubIsPreMixed = Boolean(hasDub && sfxContext?.dubIsPreMixed);
   const hasEnhancedAudio = Boolean(!hasDub && hasAudio && enhancedAudioPath && fs.existsSync(enhancedAudioPath));
   const sfxEvents = resolveEffectiveAutoSfxEvents(sfxContext?.autoSfx);
   const sfxLibrary = sfxEvents.length > 0 ? await listSfxLibrary() : [];
@@ -657,7 +660,7 @@ async function buildAudioGraphAndArgs(
       ? ['-i', enhancedAudioPath!]
       : [];
   const baseInputCount = baseInputArgs.length > 0 ? 1 : 0;
-  const audioFilters = hasEnhancedAudio
+  const audioFilters = hasEnhancedAudio || dubIsPreMixed
     ? []
     : getAudioFilterList(enhancements, speechCleanup);
   const usingCustomLabel = audioInLabel !== '[0:a]' || hasEnhancedAudio;
@@ -665,8 +668,9 @@ async function buildAudioGraphAndArgs(
   if (hasDub) {
     const extraFilterGraph: string[] = [];
     let mixLabel = '[dub_voice]';
-    extraFilterGraph.push(`[1:a]aresample=44100,aformat=channel_layouts=stereo[dub_voice]`);
-    if (hasAudio) {
+    const dubInputLbl = dubIsPreMixed && audioInLabel !== '[0:a]' ? audioInLabel : '[1:a]';
+    extraFilterGraph.push(`${dubInputLbl}aresample=44100,aformat=channel_layouts=stereo[dub_voice]`);
+    if (hasAudio && !dubIsPreMixed) {
       const origChain = audioFilters.length
         ? `${audioInLabel}${audioFilters.join(',')},volume=0.15[orig_bg]`
         : `${audioInLabel}volume=0.15[orig_bg]`;
@@ -910,13 +914,17 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     params.speechKeptIntervals && params.speechKeptIntervals.length > 0
       ? params.speechKeptIntervals
       : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const hasPreMixedDub = Boolean(
+    params.dubIsPreMixed && params.dubAudioPath && fs.existsSync(params.dubAudioPath)
+  );
   const hasEnhancedAudio = Boolean(
+    !hasPreMixedDub &&
     hasAudio &&
     !(params.dubAudioPath && fs.existsSync(params.dubAudioPath)) &&
     params.enhancedAudioPath &&
     fs.existsSync(params.enhancedAudioPath)
   );
-  const rawAudioInLabel = hasEnhancedAudio ? '[1:a]' : '[0:a]';
+  const rawAudioInLabel = hasPreMixedDub || hasEnhancedAudio ? '[1:a]' : '[0:a]';
   const cutPlan = buildNonDestructiveCutConcatFilters({
     hasAudio,
     keptIntervals,
@@ -1030,6 +1038,7 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       autoSfx: params.autoSfx,
       clipDurationSec: effectiveDuration,
       keptIntervals,
+      dubIsPreMixed: params.dubIsPreMixed,
     }
   );
   const emojiPlan = await buildFfmpegEmojiOverlayPlan({
@@ -1078,13 +1087,17 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     params.speechKeptIntervals && params.speechKeptIntervals.length > 0
       ? params.speechKeptIntervals
       : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const hasPreMixedDub = Boolean(
+    params.dubIsPreMixed && dubAudioPath && fs.existsSync(dubAudioPath)
+  );
   const hasEnhancedAudio = Boolean(
+    !hasPreMixedDub &&
     hasAudio &&
     !(dubAudioPath && fs.existsSync(dubAudioPath)) &&
     params.enhancedAudioPath &&
     fs.existsSync(params.enhancedAudioPath)
   );
-  const rawAudioInLabel = hasEnhancedAudio ? '[1:a]' : '[0:a]';
+  const rawAudioInLabel = hasPreMixedDub || hasEnhancedAudio ? '[1:a]' : '[0:a]';
   const cutPlan = buildNonDestructiveCutConcatFilters({
     hasAudio,
     keptIntervals,
@@ -1216,6 +1229,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         autoSfx: params.autoSfx,
         clipDurationSec: effectiveDuration,
         keptIntervals,
+        dubIsPreMixed: params.dubIsPreMixed,
       }
     );
     const emojiPlan = await buildFfmpegEmojiOverlayPlan({
@@ -1261,6 +1275,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           autoSfx: params.autoSfx,
           clipDurationSec: effectiveDuration,
           keptIntervals,
+          dubIsPreMixed: params.dubIsPreMixed,
         }
       );
       const emojiPlan = await buildFfmpegEmojiOverlayPlan({
@@ -1378,6 +1393,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         autoSfx: params.autoSfx,
         clipDurationSec: effectiveDuration,
         keptIntervals,
+        dubIsPreMixed: params.dubIsPreMixed,
       }
     );
     const emojiPlan = await buildFfmpegEmojiOverlayPlan({
