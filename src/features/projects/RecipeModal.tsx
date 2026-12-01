@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Check, Plus, Trash2, X } from 'lucide-react';
+import { Check, Gamepad2, Plus, Trash2, X } from 'lucide-react';
 import {
   SUBTITLE_PRESETS,
   type AspectRatio,
   type FramingMode,
+  type GamingConfig,
+  type LongVideoConfig,
   type SubtitlePosition,
   type SubtitlePresetId,
 } from '../../types/studio';
@@ -27,6 +29,8 @@ export interface RecipeTemplate {
   description: string;
   tag: string;
   builtin?: boolean;
+  gaming?: Partial<GamingConfig>;
+  longVideo?: Partial<LongVideoConfig>;
   config: RecipeConfig;
 }
 
@@ -35,15 +39,32 @@ export const BUILTIN_RECIPES: RecipeTemplate[] = [
     id: 'clip-long',
     name: 'Cortar vídeo longo',
     description:
-      'Encontra os melhores momentos e hooks para transformar em shorts verticais.',
-    tag: 'Cortes',
+      'IA multimodal encontra hooks, melhores momentos, enquadramento dinâmico e 3 sugestões de título.',
+    tag: 'Clip Long Video',
     builtin: true,
+    longVideo: {
+      enabled: true,
+      autoMode: true,
+      durationPreset: 'auto',
+      intensity: 'medium',
+      categories: [
+        'interesting',
+        'funny',
+        'controversial',
+        'emotional',
+        'educational',
+        'storytelling',
+        'epic',
+      ],
+      smartCropMode: 'smart_dynamic',
+      generateTitles: true,
+    },
     config: {
-      targetClips: 3,
-      minDurationSec: 15,
+      targetClips: 5,
+      minDurationSec: 20,
       maxDurationSec: 60,
       aspectRatio: '9:16',
-      framingMode: 'center',
+      framingMode: 'smart_layout',
       captionsEnabled: true,
       presetId: 'viral-bold',
       captionPosition: 'bottom',
@@ -55,13 +76,22 @@ export const BUILTIN_RECIPES: RecipeTemplate[] = [
     id: 'gaming-streams',
     name: 'Clipes de gameplay e streams',
     description:
-      'Destaca a webcam em cima e a tela embaixo no formato vertical 9:16.',
-    tag: 'Smart Layout',
+      'IA multimodal detecta clutch, rage, funny e reactions com Smart Layout 9:16 automático.',
+    tag: 'Gaming Clipper',
     builtin: true,
+    gaming: {
+      enabled: true,
+      durationPreset: '15-30',
+      verticalLayout: 'smart_dynamic',
+      intensity: 'medium',
+      categories: ['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting'],
+      useFacecam: 'auto',
+      autoDynamicLayout: true,
+    },
     config: {
-      targetClips: 4,
+      targetClips: 5,
       minDurationSec: 15,
-      maxDurationSec: 45,
+      maxDurationSec: 30,
       aspectRatio: '9:16',
       framingMode: 'smart_layout',
       captionsEnabled: true,
@@ -153,16 +183,42 @@ export const BUILTIN_RECIPES: RecipeTemplate[] = [
   },
 ];
 
-function RecipeThumbnailPreview({ recipe }: { recipe: RecipeTemplate }) {
+export const CUSTOM_RECIPES_STORAGE_KEY = 'aivideoclipper.customRecipes.v1';
+export const SELECTED_RECIPE_STORAGE_KEY = 'aivideoclipper.selectedRecipeId.v1';
+
+export function RecipeThumbnailPreview({
+  recipe,
+  size = 'md',
+}: {
+  recipe: RecipeTemplate;
+  size?: 'sm' | 'md';
+}) {
   const { aspectRatio, framingMode, presetId, captionsEnabled } = recipe.config;
   const preset =
     SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
 
+  const boxSize = size === 'sm' ? 'h-20 w-20' : 'h-24 w-24';
+  const verticalWidth = size === 'sm' ? 'w-10' : 'w-12';
+
   return (
-    <div className="relative flex h-24 w-24 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-gradient-to-br from-zinc-900 via-[#18181D] to-zinc-950 p-2">
+    <div
+      className={`relative flex ${boxSize} shrink-0 items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-gradient-to-br from-zinc-900 via-[#18181D] to-zinc-950 p-2`}
+    >
       {framingMode === 'smart_layout' || framingMode === 'split_screen' ? (
-        <div className="flex h-full w-12 flex-col gap-1 overflow-hidden rounded-md border border-zinc-700/80 bg-zinc-900 p-1">
-          <div className="flex-1 rounded-sm bg-gradient-to-br from-indigo-500/35 to-blue-600/20" />
+        <div
+          className={`flex h-full ${verticalWidth} flex-col gap-1 overflow-hidden rounded-md border border-zinc-700/80 bg-zinc-900 p-1`}
+        >
+          <div
+            className={`flex-1 rounded-sm flex items-center justify-center ${
+              recipe.gaming?.enabled || recipe.id === 'gaming-streams'
+                ? 'bg-gradient-to-br from-emerald-500/40 to-teal-600/25'
+                : 'bg-gradient-to-br from-indigo-500/35 to-blue-600/20'
+            }`}
+          >
+            {(recipe.gaming?.enabled || recipe.id === 'gaming-streams') && (
+              <Gamepad2 className="h-3.5 w-3.5 text-emerald-200" />
+            )}
+          </div>
           <div className="flex-1 rounded-sm bg-gradient-to-br from-zinc-700/60 to-zinc-800/80" />
         </div>
       ) : aspectRatio === '16:9' ? (
@@ -174,7 +230,9 @@ function RecipeThumbnailPreview({ recipe }: { recipe: RecipeTemplate }) {
           )}
         </div>
       ) : (
-        <div className="flex h-full w-12 flex-col items-center justify-end rounded-md border border-zinc-700/80 bg-gradient-to-b from-zinc-700/40 to-zinc-900 p-1.5">
+        <div
+          className={`flex h-full ${verticalWidth} flex-col items-center justify-end rounded-md border border-zinc-700/80 bg-gradient-to-b from-zinc-700/40 to-zinc-900 p-1.5`}
+        >
           {captionsEnabled && (
             <span
               className="rounded px-1 py-0.5 text-[7px] font-bold leading-none"

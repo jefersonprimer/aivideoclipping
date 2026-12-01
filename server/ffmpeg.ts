@@ -371,6 +371,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     );
   }
 
+  const animMode = style.animation ?? 'pop';
+  const animTag =
+    animMode === 'pop'
+      ? '{\\fscx114\\fscy114\\t(0,95,\\fscx100\\fscy100)}'
+      : animMode === 'fade'
+        ? '{\\fad(120,90)}'
+        : '';
+
   for (const seg of (style.enabled ? segments : [])) {
     if (seg.end <= clipStart || seg.start >= clipEnd) continue;
 
@@ -420,13 +428,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const raw = style.uppercase ? w.word.toUpperCase() : w.word;
             const escaped = escapeAssText(raw);
             if (idx === wIdx) {
-              return `{\\c${highlightAss}\\fscx108\\fscy108}${escaped}{\\c${primaryAss}\\fscx100\\fscy100}`;
+              const activePop = animMode === 'pop' ? '\\fscx112\\fscy112\\t(0,80,\\fscx108\\fscy108)' : '\\fscx108\\fscy108';
+              return `{\\c${highlightAss}${activePop}}${escaped}{\\c${primaryAss}\\fscx100\\fscy100}`;
             }
             return escaped;
           });
 
+          const prefix = animMode === 'fade' ? animTag : '';
           lines.push(
-            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${formattedWords.join(' ')}${emojiSuffix}`
+            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${prefix}${formattedWords.join(' ')}${emojiSuffix}`
           );
         }
       } else {
@@ -434,7 +444,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           .map((w) => escapeAssText(style.uppercase ? w.word.toUpperCase() : w.word))
           .join(' ');
         lines.push(
-          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${text}${emojiSuffix}`
+          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${animTag}${text}${emojiSuffix}`
         );
       }
     }
@@ -741,7 +751,10 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     const config = params.smartLayout;
     if (!config?.intervals.length) throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
     const scenes = config.intervals.map((item) => ({
-      start: Math.max(0, item.start), end: Math.min(duration, item.end), mode: item.mode,
+      start: Math.max(0, item.start),
+      end: Math.min(duration, item.end),
+      mode: item.mode,
+      focus: item.focus,
     })).filter((item) => item.end - item.start >= 0.08).sort((a, b) => a.start - b.start);
     if (!scenes.length) throw new Error('A timeline do Smart Layout está vazia.');
     const cam = config.camera;
@@ -761,22 +774,43 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     const sceneLabels: string[] = [];
     let branch = 0;
     scenes.forEach((scene, index) => {
-      const camInput = `[sl${branch++}]`;
-      const camLabel = `[slcam${index}]`;
       const trim = `trim=start=${scene.start.toFixed(3)}:end=${scene.end.toFixed(3)},setpts=PTS-STARTPTS`;
       if (scene.mode === 'camera_full') {
+        const camInput = `[sl${branch++}]`;
+        const camLabel = `[slcam${index}]`;
         const crop = cameraCrop(1080 / 1920);
         filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:1920:flags=lanczos,${trim},setsar=1${camLabel}`);
         sceneLabels.push(camLabel);
+      } else if (scene.mode === 'gameplay_full') {
+        const gpInput = `[sl${branch++}]`;
+        const gpLabel = `[slgp${index}]`;
+        const targetAspect = 1080 / 1920;
+        let gpW = srcWidth - (srcWidth % 2);
+        let gpH = srcHeight - (srcHeight % 2);
+        if (gpW / gpH > targetAspect) {
+          gpW = Math.max(2, Math.floor((gpH * targetAspect) / 2) * 2);
+        } else {
+          gpH = Math.max(2, Math.floor((gpW / targetAspect) / 2) * 2);
+        }
+        const fx = Math.max(0, Math.min(1, scene.focus?.x ?? 0.5));
+        const fy = Math.max(0, Math.min(1, scene.focus?.y ?? 0.5));
+        const gpX = Math.max(0, Math.min(srcWidth - gpW, Math.round((fx * srcWidth - gpW / 2) / 2) * 2));
+        const gpY = Math.max(0, Math.min(srcHeight - gpH, Math.round((fy * srcHeight - gpH / 2) / 2) * 2));
+        filters.push(`${gpInput}crop=${gpW}:${gpH}:${gpX}:${gpY},scale=1080:1920:flags=lanczos,${trim},setsar=1${gpLabel}`);
+        sceneLabels.push(gpLabel);
       } else {
+        const camInput = `[sl${branch++}]`;
+        const camLabel = `[slcam${index}]`;
         const crop = cameraCrop(1080 / 720);
         filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:720:flags=lanczos,${trim},setsar=1${camLabel}`);
         const contentLabel = `[slcontent${index}]`;
-        // A broad 9:10 crop keeps more gameplay/context visible in the lower panel.
+        // A broad 9:10 crop keeps more gameplay/context visible in the lower panel, centered around detected action focus.
         const contentW = Math.max(2, Math.min(srcWidth - (srcWidth % 2), Math.floor(Math.min(srcWidth, srcHeight * 0.9) / 2) * 2));
         const contentH = Math.max(2, Math.min(srcHeight - (srcHeight % 2), Math.floor(contentW / 0.9 / 2) * 2));
-        const contentX = Math.max(0, Math.floor((srcWidth - contentW) / 4) * 2);
-        const contentY = Math.max(0, Math.floor((srcHeight - contentH) / 4) * 2);
+        const fx = Math.max(0, Math.min(1, scene.focus?.x ?? 0.5));
+        const fy = Math.max(0, Math.min(1, scene.focus?.y ?? 0.5));
+        const contentX = Math.max(0, Math.min(srcWidth - contentW, Math.round((fx * srcWidth - contentW / 2) / 2) * 2));
+        const contentY = Math.max(0, Math.min(srcHeight - contentH, Math.round((fy * srcHeight - contentH / 2) / 2) * 2));
         filters.push(`[sl${branch++}]crop=${contentW}:${contentH}:${contentX}:${contentY},scale=1080:1200:flags=lanczos,${trim},setsar=1${contentLabel}`);
         const stacked = `[slscene${index}]`;
         filters.push(`${camLabel}${contentLabel}vstack=inputs=2${stacked}`);

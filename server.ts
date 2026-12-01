@@ -25,9 +25,19 @@ import type {
   AutoHookStyleId,
   EnhancementOptions,
   FramingMode,
+  GamingConfig,
+  GamingDurationPreset,
+  GamingFacecamMode,
+  GamingIntensity,
+  GamingMomentCategory,
+  GamingVerticalLayout,
+  LongVideoConfig,
+  LongVideoDurationPreset,
+  LongVideoMomentCategory,
   MediaFile,
   ProcessOptions,
   Project,
+  SmartCropMode,
   SplitPersonSettings,
   SplitScreenConfig,
   SmartLayoutConfig,
@@ -37,6 +47,13 @@ import type {
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayout.ts';
+import { resolveDurationWindow } from './server/gaming/GamingClipGenerator.ts';
+import { buildZipBuffer } from './server/gaming/ZipArchive.ts';
+import { resyncSegmentWords } from './server/core/CaptionGenerationService.ts';
+import { resolveLongVideoDurationWindow } from './server/longvideo/ClipBoundaryDetector.ts';
+import { analyzeLongVideoContent } from './server/longvideo/LongVideoAnalyzer.ts';
+import { regenerateTitlesForClipData } from './server/longvideo/MetadataGenerationService.ts';
+import { resolveSmartCropPlan } from './server/longvideo/SmartCropService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -760,15 +777,140 @@ async function bootstrap() {
         }
       : undefined;
 
+    const rawGaming = body.gaming;
+    const allowedGamingCats = new Set<GamingMomentCategory>([
+      'clutch',
+      'funny',
+      'rage',
+      'reaction',
+      'epic',
+      'interesting',
+    ]);
+    const gaming: GamingConfig | undefined = rawGaming?.enabled
+      ? {
+          enabled: true,
+          durationPreset: ['auto', '15-30', '30-45', '45-60', '60-90'].includes(
+            String(rawGaming.durationPreset)
+          )
+            ? (rawGaming.durationPreset as GamingDurationPreset)
+            : 'auto',
+          verticalLayout: [
+            'smart_dynamic',
+            'facecam_gameplay',
+            'gameplay_full',
+            'facecam_full',
+          ].includes(String(rawGaming.verticalLayout))
+            ? (rawGaming.verticalLayout as GamingVerticalLayout)
+            : 'smart_dynamic',
+          intensity: ['low', 'medium', 'high'].includes(String(rawGaming.intensity))
+            ? (rawGaming.intensity as GamingIntensity)
+            : 'medium',
+          categories:
+            Array.isArray(rawGaming.categories) && rawGaming.categories.length
+              ? rawGaming.categories.filter((c): c is GamingMomentCategory =>
+                  allowedGamingCats.has(c)
+                )
+              : ['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting'],
+          useFacecam: ['auto', 'always', 'off'].includes(String(rawGaming.useFacecam))
+            ? (rawGaming.useFacecam as GamingFacecamMode)
+            : 'auto',
+          autoDynamicLayout: rawGaming.autoDynamicLayout !== false,
+        }
+      : undefined;
+
+    const rawLongVideo = body.longVideo;
+    const allowedLongCats = new Set<LongVideoMomentCategory>([
+      'interesting',
+      'funny',
+      'controversial',
+      'emotional',
+      'educational',
+      'storytelling',
+      'epic',
+    ]);
+    const allowedSmartCrops = new Set<SmartCropMode>([
+      'single_speaker',
+      'multiple_speakers',
+      'active_speaker',
+      'smart_dynamic',
+      'manual',
+    ]);
+    const longVideo: LongVideoConfig | undefined =
+      !gaming?.enabled && rawLongVideo?.enabled
+        ? {
+            enabled: true,
+            autoMode: Boolean(rawLongVideo.autoMode),
+            durationPreset: [
+              'auto',
+              '15-30',
+              '30-45',
+              '45-60',
+              '60-90',
+              '90-180',
+            ].includes(String(rawLongVideo.durationPreset))
+              ? (rawLongVideo.durationPreset as LongVideoDurationPreset)
+              : 'auto',
+            categories:
+              Array.isArray(rawLongVideo.categories) && rawLongVideo.categories.length
+                ? rawLongVideo.categories.filter((c): c is LongVideoMomentCategory =>
+                    allowedLongCats.has(c)
+                  )
+                : [
+                    'interesting',
+                    'funny',
+                    'controversial',
+                    'emotional',
+                    'educational',
+                    'storytelling',
+                    'epic',
+                  ],
+            intensity: ['low', 'medium', 'high'].includes(
+              String(rawLongVideo.intensity)
+            )
+              ? rawLongVideo.intensity
+              : 'medium',
+            smartCropMode: allowedSmartCrops.has(
+              rawLongVideo.smartCropMode as SmartCropMode
+            )
+              ? (rawLongVideo.smartCropMode as SmartCropMode)
+              : 'smart_dynamic',
+            generateTitles: rawLongVideo.generateTitles !== false,
+          }
+        : undefined;
+
+    const effectiveFramingMode: FramingMode = gaming?.enabled
+      ? 'smart_layout'
+      : framingMode;
+    const effectiveAspectRatio: AspectRatio =
+      gaming?.enabled ||
+      effectiveFramingMode === 'split_screen' ||
+      effectiveFramingMode === 'smart_layout'
+        ? '9:16'
+        : aspectRatio;
+
+    const rawMinDur = Math.max(5, Math.min(90, Number(body.minDurationSec) || 15));
+    const rawMaxDur = Math.max(15, Math.min(180, Number(body.maxDurationSec) || 60));
+    const resolvedDurationWindow = gaming?.enabled
+      ? resolveDurationWindow(gaming.durationPreset, rawMinDur, rawMaxDur)
+      : longVideo?.enabled
+        ? resolveLongVideoDurationWindow(
+            longVideo.autoMode ? 'auto' : longVideo.durationPreset,
+            rawMinDur,
+            rawMaxDur
+          )
+        : { minSec: rawMinDur, maxSec: rawMaxDur };
+
     const options: ProcessOptions = {
-      targetClips: Math.max(1, Math.min(10, Number(body.targetClips) || 3)),
-      minDurationSec: Math.max(5, Math.min(60, Number(body.minDurationSec) || 15)),
-      maxDurationSec: Math.max(15, Math.min(180, Number(body.maxDurationSec) || 60)),
-      aspectRatio,
-      framingMode,
+      targetClips: Math.max(1, Math.min(12, Number(body.targetClips) || 3)),
+      minDurationSec: resolvedDurationWindow.minSec,
+      maxDurationSec: resolvedDurationWindow.maxSec,
+      aspectRatio: effectiveAspectRatio,
+      framingMode: effectiveFramingMode,
       sourceStartTime,
       sourceEndTime,
       momentsPrompt,
+      gaming,
+      longVideo,
       autoHook,
       enhancements,
       subtitleStyle: {
@@ -874,25 +1016,28 @@ async function bootstrap() {
       const start = Number(seg.start) || 0;
       const end = Math.max(start + 0.1, Number(seg.end) || start + 1);
       const wordsArray = cleanText.split(/\s+/).filter(Boolean);
-      const step = (end - start) / Math.max(1, wordsArray.length);
-      return {
+      const baseSeg: TranscriptSegment = {
         id: String(seg.id),
         start,
         end,
         text: cleanText,
+        speaker: seg.speaker,
+        speakers: seg.speakers,
         words:
           seg.words && seg.words.length === wordsArray.length
-            ? seg.words.map((w, idx) => ({
-                word: wordsArray[idx],
-                start: Number(w.start) || start + idx * step,
-                end: Number(w.end) || start + (idx + 1) * step,
-              }))
-            : wordsArray.map((word, idx) => ({
-                word,
-                start: Number((start + idx * step).toFixed(2)),
-                end: Number((start + (idx + 1) * step).toFixed(2)),
-              })),
+            ? seg.words.map((w, idx) => {
+                const step = (end - start) / Math.max(1, wordsArray.length);
+                return {
+                  word: wordsArray[idx],
+                  start: Number(w.start) || start + idx * step,
+                  end: Number(w.end) || start + (idx + 1) * step,
+                };
+              })
+            : [],
       };
+      return baseSeg.words.length === wordsArray.length
+        ? baseSeg
+        : resyncSegmentWords(baseSeg);
     });
     transcript.updatedAt = new Date().toISOString();
 
@@ -936,6 +1081,9 @@ async function bootstrap() {
 
     const body = req.body as {
       title?: string;
+      selectedTitleIndex?: number;
+      titleSuggestions?: string[];
+      smartCropMode?: SmartCropMode;
       startTime?: number;
       endTime?: number;
       aspectRatio?: AspectRatio;
@@ -949,8 +1097,53 @@ async function bootstrap() {
     const prevStart = clip.startTime;
     const prevEnd = clip.endTime;
 
+    if (
+      Array.isArray(body.titleSuggestions) &&
+      body.titleSuggestions.length > 0 &&
+      clip.longVideo
+    ) {
+      const cleaned = body.titleSuggestions
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 120))
+        .slice(0, 3);
+      if (cleaned.length > 0) {
+        clip.longVideo.titleSuggestions = cleaned;
+      }
+    }
+    if (
+      typeof body.selectedTitleIndex === 'number' &&
+      Number.isInteger(body.selectedTitleIndex) &&
+      clip.longVideo &&
+      clip.longVideo.titleSuggestions.length > 0
+    ) {
+      const idx = Math.max(
+        0,
+        Math.min(clip.longVideo.titleSuggestions.length - 1, body.selectedTitleIndex)
+      );
+      clip.longVideo.selectedTitleIndex = idx;
+      clip.title = clip.longVideo.titleSuggestions[idx];
+    }
     if (typeof body.title === 'string' && body.title.trim()) {
-      clip.title = body.title.trim().slice(0, 120);
+      const cleanTitle = body.title.trim().slice(0, 120);
+      clip.title = cleanTitle;
+      if (clip.longVideo && clip.longVideo.titleSuggestions.length > 0) {
+        const idx = Math.max(
+          0,
+          Math.min(clip.longVideo.titleSuggestions.length - 1, clip.longVideo.selectedTitleIndex || 0)
+        );
+        clip.longVideo.titleSuggestions[idx] = cleanTitle;
+      }
+    }
+    if (
+      body.smartCropMode &&
+      ['single_speaker', 'multiple_speakers', 'active_speaker', 'smart_dynamic', 'manual'].includes(
+        body.smartCropMode
+      )
+    ) {
+      clip.smartCropMode = body.smartCropMode;
+      if (clip.longVideo) {
+        clip.longVideo.smartCropMode = body.smartCropMode;
+      }
     }
     if (typeof body.startTime === 'number' && Number.isFinite(body.startTime)) {
       clip.startTime = Math.max(0, Math.min(maxDur - 1, Number(body.startTime.toFixed(2))));
@@ -1045,11 +1238,30 @@ async function bootstrap() {
       const intervals = Array.isArray(incoming.intervals) ? incoming.intervals.slice(0, 500).map((item) => ({
         start: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.start) || 0)),
         end: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.end) || 0)),
-        mode: item.mode === 'camera_full' ? 'camera_full' as const : 'stacked' as const,
+        mode:
+          item.mode === 'camera_full'
+            ? ('camera_full' as const)
+            : item.mode === 'gameplay_full'
+              ? ('gameplay_full' as const)
+              : ('stacked' as const),
         confidence: Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, Number(item.confidence))) : undefined,
+        focus: item.focus
+          ? {
+              x: clamp(Number(item.focus.x), 0.5),
+              y: clamp(Number(item.focus.y), 0.5),
+              width: clamp(Number(item.focus.width), 0.56),
+              height: clamp(Number(item.focus.height), 1),
+            }
+          : undefined,
       })).filter((item) => item.end > item.start) : base.intervals;
-      clip.smartLayout = { camera: { x, y, width, height }, intervals,
-        autoDetected: Boolean(incoming.autoDetected) && clip.startTime === prevStart && clip.endTime === prevEnd };
+      clip.smartLayout = {
+        camera: { x, y, width, height },
+        intervals,
+        autoDetected: Boolean(incoming.autoDetected) && clip.startTime === prevStart && clip.endTime === prevEnd,
+        facecamDetected: base.facecamDetected,
+        facecamConfidence: base.facecamConfidence,
+        contentType: base.contentType,
+      };
     } else if (clip.smartLayout && (clip.startTime !== prevStart || clip.endTime !== prevEnd)) {
       clip.smartLayout.autoDetected = false;
     }
@@ -1147,6 +1359,146 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/v1/clips/:id/regenerate-titles', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((item) => item.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    const excerpt = (transcript?.segments ?? [])
+      .filter((s) => s.end > clip.startTime && s.start < clip.endTime)
+      .map((s) => s.text.trim())
+      .join(' ')
+      .trim();
+
+    try {
+      const seed = Math.floor(Math.random() * 100);
+      const suggestions = await regenerateTitlesForClipData({
+        excerpt,
+        category: clip.longVideo?.category ?? 'interesting',
+        contentType: clip.longVideo?.contentType ?? 'conversation',
+        peakTime: (clip.startTime + clip.endTime) / 2,
+        keywords: clip.longVideo?.keywords ?? [],
+        signals: clip.reason ? [clip.reason.slice(0, 80)] : [],
+        attemptSeed: seed,
+      });
+
+      if (clip.longVideo) {
+        clip.longVideo.titleSuggestions = suggestions;
+        clip.longVideo.selectedTitleIndex = 0;
+      } else {
+        clip.longVideo = {
+          category: 'interesting',
+          viralityScore: clip.score,
+          viralityTier:
+            clip.score >= 90
+              ? 'excelente'
+              : clip.score >= 75
+                ? 'alto'
+                : clip.score >= 60
+                  ? 'bom'
+                  : 'moderado',
+          hookScore: clip.score,
+          contentType: 'conversation',
+          smartCropMode: clip.smartCropMode ?? 'smart_dynamic',
+          titleSuggestions: suggestions,
+          selectedTitleIndex: 0,
+          summary: excerpt.slice(0, 140) || clip.reason,
+          description: excerpt.slice(0, 140) || clip.reason,
+          hashtags: ['#shorts', '#reels'],
+          keywords: [],
+        };
+      }
+      clip.title = suggestions[0];
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Falha ao regenerar sugestões de título.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/smart-crop', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((item) => item.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((item) => item.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Vídeo original associado não encontrado.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { smartCropMode?: SmartCropMode };
+    const requestedMode: SmartCropMode = [
+      'single_speaker',
+      'multiple_speakers',
+      'active_speaker',
+      'smart_dynamic',
+      'manual',
+    ].includes(String(body.smartCropMode))
+      ? (body.smartCropMode as SmartCropMode)
+      : clip.smartCropMode ?? 'smart_dynamic';
+
+    try {
+      const transcript = state.transcripts.find(
+        (t) => t.projectId === clip.projectId && t.mediaId === media.id
+      );
+      const clipSegments = (transcript?.segments ?? [])
+        .filter((s) => s.end > clip.startTime && s.start < clip.endTime)
+        .map((s) => ({
+          ...s,
+          start: Math.max(0, s.start - clip.startTime),
+          end: Math.max(0.1, s.end - clip.startTime),
+        }));
+
+      const analysis =
+        requestedMode === 'manual'
+          ? undefined
+          : await analyzeLongVideoContent({
+              projectId: clip.projectId,
+              mediaId: media.id,
+              mediaPath: storage.getFilePath(media.relativePath),
+              hasAudio: media.hasAudio,
+              startTime: clip.startTime,
+              endTime: clip.endTime,
+              segments: clipSegments,
+            });
+
+      const plan = resolveSmartCropPlan({
+        mode: requestedMode,
+        analysis,
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+        segments: transcript?.segments ?? [],
+        fallbackAspectRatio: clip.aspectRatio,
+        manualCropOffsetX: clip.cropOffsetX,
+      });
+
+      clip.smartCropMode = plan.smartCropMode;
+      clip.framingMode = plan.framingMode;
+      clip.aspectRatio = plan.aspectRatio;
+      clip.cropOffsetX = plan.cropOffsetX;
+      if (plan.splitScreen) clip.splitScreen = plan.splitScreen;
+      if (plan.smartLayout) clip.smartLayout = plan.smartLayout;
+      if (clip.longVideo) clip.longVideo.smartCropMode = plan.smartCropMode;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Falha ao aplicar Smart Crop.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   app.delete('/api/v1/clips/:id', (req, res) => {
     const state = db.get();
     const idx = state.clips.findIndex((c) => c.id === req.params.id);
@@ -1210,6 +1562,70 @@ async function bootstrap() {
       storage.getFilePath(clip.relativeVideoPath),
       `${slug}.mp4`
     );
+  });
+
+  app.post('/api/v1/projects/:id/clips/batch-export', async (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { clipIds?: string[] };
+    const requestedIds = Array.isArray(body.clipIds) && body.clipIds.length > 0
+      ? new Set(body.clipIds.map(String))
+      : null;
+
+    const projectClips = state.clips.filter(
+      (c) =>
+        c.projectId === project.id &&
+        c.renderStatus === 'ready' &&
+        Boolean(c.relativeVideoPath) &&
+        (!requestedIds || requestedIds.has(c.id))
+    );
+
+    const entries = projectClips
+      .map((clip, idx) => {
+        const filePath = clip.relativeVideoPath
+          ? storage.getFilePath(clip.relativeVideoPath)
+          : '';
+        if (!filePath || !fs.existsSync(filePath)) return null;
+        const slug =
+          clip.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || clip.id;
+        return {
+          name: `${String(idx + 1).padStart(2, '0')}-${slug}.mp4`,
+          filePath,
+        };
+      })
+      .filter((item): item is { name: string; filePath: string } => item !== null);
+
+    if (!entries.length) {
+      res.status(400).json({ error: 'Nenhum corte renderizado selecionado para exportação.' });
+      return;
+    }
+
+    try {
+      const zipBuffer = await buildZipBuffer(entries);
+      const projSlug =
+        project.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || project.id;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${projSlug}-clips.zip"`
+      );
+      res.setHeader('Content-Length', zipBuffer.length);
+      res.send(zipBuffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao gerar arquivo ZIP.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // Settings

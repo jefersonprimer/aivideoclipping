@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Download,
   Film,
+  Gamepad2,
   Globe,
   Info,
   Languages,
@@ -36,7 +37,9 @@ import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
 import { LayoutModal } from './LayoutModal';
 import {
   BUILTIN_RECIPES,
+  CUSTOM_RECIPES_STORAGE_KEY,
   RecipeModal,
+  SELECTED_RECIPE_STORAGE_KEY,
   type RecipeConfig,
   type RecipeTemplate,
 } from './RecipeModal';
@@ -55,15 +58,103 @@ import {
   type AutoHookStyleId,
   type Clip,
   type FramingMode,
+  type GamingDurationPreset,
+  type GamingFacecamMode,
+  type GamingIntensity,
+  type GamingMomentCategory,
+  type GamingVerticalLayout,
+  type LongVideoDurationPreset,
+  type LongVideoMomentCategory,
   type MediaFile,
   type ProcessingJob,
   type Project,
+  type SmartCropMode,
   type SpeechCleanupMode,
   type SubtitlePosition,
   type SubtitlePresetId,
   type Transcript,
   type TranscriptSegment,
 } from '../../types/studio';
+
+const GAMING_CATEGORIES: Array<{ id: GamingMomentCategory; label: string }> = [
+  { id: 'clutch', label: 'Clutch' },
+  { id: 'funny', label: 'Funny' },
+  { id: 'rage', label: 'Rage' },
+  { id: 'reaction', label: 'Reactions' },
+  { id: 'epic', label: 'Epic' },
+  { id: 'interesting', label: 'Interesting' },
+];
+
+const LONG_VIDEO_CATEGORIES: Array<{ id: LongVideoMomentCategory; label: string }> = [
+  { id: 'interesting', label: 'Interessante' },
+  { id: 'funny', label: 'Engraçado' },
+  { id: 'controversial', label: 'Polêmico' },
+  { id: 'emotional', label: 'Emocional' },
+  { id: 'educational', label: 'Educativo' },
+  { id: 'storytelling', label: 'Storytelling' },
+  { id: 'epic', label: 'Épico' },
+];
+
+const GAMING_DURATION_OPTIONS: Array<{
+  id: GamingDurationPreset;
+  label: string;
+  min: number;
+  max: number;
+}> = [
+  { id: 'auto', label: 'Automático', min: 18, max: 55 },
+  { id: '15-30', label: '15–30s', min: 15, max: 30 },
+  { id: '30-45', label: '30–45s', min: 30, max: 45 },
+  { id: '45-60', label: '45–60s', min: 45, max: 60 },
+  { id: '60-90', label: '60–90s', min: 60, max: 90 },
+];
+
+const LONG_VIDEO_DURATION_OPTIONS: Array<{
+  id: LongVideoDurationPreset;
+  label: string;
+  min: number;
+  max: number;
+}> = [
+  { id: 'auto', label: 'Auto (IA decide)', min: 20, max: 75 },
+  { id: '15-30', label: '15–30s', min: 15, max: 30 },
+  { id: '30-45', label: '30–45s', min: 30, max: 45 },
+  { id: '45-60', label: '45–60s', min: 45, max: 60 },
+  { id: '60-90', label: '60–90s', min: 60, max: 90 },
+  { id: '90-180', label: '90–180s', min: 90, max: 180 },
+];
+
+const SMART_CROP_LABELS: Record<SmartCropMode, string> = {
+  smart_dynamic: 'Smart Dynamic Crop',
+  single_speaker: 'Single Speaker',
+  multiple_speakers: 'Multiple Speakers',
+  active_speaker: 'Active Speaker',
+  manual: 'Manual Crop',
+};
+
+const CAPTION_ANIMATION_OPTIONS: Array<{
+  id: 'pop' | 'fade' | 'none';
+  label: string;
+}> = [
+  { id: 'pop', label: 'Pop dinâmico' },
+  { id: 'fade', label: 'Fade suave' },
+  { id: 'none', label: 'Sem animação' },
+];
+
+const GAMING_LAYOUT_LABELS: Record<GamingVerticalLayout, string> = {
+  smart_dynamic: 'Smart Dynamic',
+  facecam_gameplay: 'Facecam + Gameplay',
+  gameplay_full: 'Gameplay Fullscreen',
+  facecam_full: 'Facecam Fullscreen',
+};
+
+const VIRALITY_TIER_LABELS: Record<
+  'excelente' | 'alto' | 'bom' | 'moderado',
+  string
+> = {
+  excelente: 'Excelente potencial',
+  alto: 'Alto potencial',
+  bom: 'Bom potencial',
+  moderado: 'Potencial moderado',
+};
 
 const AUTO_HOOK_CARDS: Array<{
   id: AutoHookStyleId;
@@ -175,19 +266,38 @@ export function ProjectWorkspace({
   // Recipe / Processing options
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
   const [layoutModalOpen, setLayoutModalOpen] = useState(false);
-  const [selectedRecipeId, setSelectedRecipeId] = useState<string>('clip-long');
-  const [selectedRecipeName, setSelectedRecipeName] = useState<string>(
-    BUILTIN_RECIPES[0].name
-  );
   const [customRecipes, setCustomRecipes] = useState<RecipeTemplate[]>(() => {
     try {
-      const raw = localStorage.getItem('aivideoclipper.customRecipes.v1');
+      const raw = localStorage.getItem(CUSTOM_RECIPES_STORAGE_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw) as RecipeTemplate[];
       return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
+  });
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string>(() => {
+    try {
+      return (
+        localStorage.getItem(SELECTED_RECIPE_STORAGE_KEY) || BUILTIN_RECIPES[0].id
+      );
+    } catch {
+      return BUILTIN_RECIPES[0].id;
+    }
+  });
+  const [selectedRecipeName, setSelectedRecipeName] = useState<string>(() => {
+    try {
+      const storedId = localStorage.getItem(SELECTED_RECIPE_STORAGE_KEY);
+      if (storedId) {
+        const found = [...BUILTIN_RECIPES, ...customRecipes].find(
+          (r) => r.id === storedId
+        );
+        if (found) return found.name;
+      }
+    } catch {
+      // Ignore storage read error
+    }
+    return BUILTIN_RECIPES[0].name;
   });
   const [recipeOpen, setRecipeOpen] = useState(true);
   const [durationPreset, setDurationPreset] = useState<DurationPresetId>('auto');
@@ -219,6 +329,9 @@ export function ProjectWorkspace({
   const [uppercaseCaptions, setUppercaseCaptions] = useState<boolean>(
     settings.defaultSubtitleStyle.uppercase
   );
+  const [captionAnimation, setCaptionAnimation] = useState<'pop' | 'fade' | 'none'>(
+    settings.defaultSubtitleStyle.animation ?? 'pop'
+  );
   const [momentsPrompt, setMomentsPrompt] = useState('');
   const [showPromptTip, setShowPromptTip] = useState(false);
   const [autoHookEnabled, setAutoHookEnabled] = useState(false);
@@ -246,8 +359,59 @@ export function ProjectWorkspace({
     useState('en-US');
   const [updatingLanguage, setUpdatingLanguage] = useState(false);
 
-  // Workspace sub-tab
+  // Gaming Clipper configuration state
+  const [gamingEnabled, setGamingEnabled] = useState<boolean>(
+    () => selectedRecipeId === 'gaming-streams'
+  );
+  const [gamingDurationPreset, setGamingDurationPreset] =
+    useState<GamingDurationPreset>('15-30');
+  const [gamingVerticalLayout, setGamingVerticalLayout] =
+    useState<GamingVerticalLayout>('smart_dynamic');
+  const [gamingIntensity, setGamingIntensity] =
+    useState<GamingIntensity>('medium');
+  const [gamingCategories, setGamingCategories] = useState<
+    GamingMomentCategory[]
+  >(['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting']);
+  const [gamingUseFacecam, setGamingUseFacecam] =
+    useState<GamingFacecamMode>('auto');
+  const [gamingAutoDynamicLayout, setGamingAutoDynamicLayout] =
+    useState<boolean>(true);
+
+  // Clip Long Video configuration state
+  const [longVideoEnabled, setLongVideoEnabled] = useState<boolean>(
+    () => selectedRecipeId === 'clip-long'
+  );
+  const [longVideoAutoMode, setLongVideoAutoMode] = useState<boolean>(true);
+  const [longVideoDurationPreset, setLongVideoDurationPreset] =
+    useState<LongVideoDurationPreset>('auto');
+  const [longVideoIntensity, setLongVideoIntensity] =
+    useState<'low' | 'medium' | 'high'>('medium');
+  const [longVideoCategories, setLongVideoCategories] = useState<
+    LongVideoMomentCategory[]
+  >([
+    'interesting',
+    'funny',
+    'controversial',
+    'emotional',
+    'educational',
+    'storytelling',
+    'epic',
+  ]);
+  const [longVideoSmartCropMode, setLongVideoSmartCropMode] =
+    useState<SmartCropMode>('smart_dynamic');
+  const [longVideoGenerateTitles, setLongVideoGenerateTitles] =
+    useState<boolean>(true);
+
+  // Workspace sub-tab & results filtering/sorting/batch export
   const [activeTab, setActiveTab] = useState<'clips' | 'transcript'>('clips');
+  const [clipCategoryFilter, setClipCategoryFilter] = useState<
+    'all' | GamingMomentCategory | LongVideoMomentCategory
+  >('all');
+  const [clipSortBy, setClipSortBy] = useState<
+    'virality' | 'shortest' | 'longest' | 'chronological'
+  >('virality');
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [batchExporting, setBatchExporting] = useState(false);
   const [transcriptSearch, setTranscriptSearch] = useState('');
   const [editableSegments, setEditableSegments] = useState<TranscriptSegment[]>([]);
   const [savingTranscript, setSavingTranscript] = useState(false);
@@ -272,6 +436,9 @@ export function ProjectWorkspace({
       setTranscript(data.transcript);
       setEditableSegments(data.transcript?.segments ?? []);
       setClips(data.clips);
+      setSelectedClipIds((prev) =>
+        prev.filter((id) => data.clips.some((c) => c.id === id))
+      );
       setActiveJob(data.jobs[0] ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao carregar projeto.');
@@ -373,12 +540,18 @@ export function ProjectWorkspace({
       setCaptionPosition(preset.style.position);
       setWordHighlight(preset.style.wordHighlight);
       setUppercaseCaptions(preset.style.uppercase);
+      setCaptionAnimation(preset.style.animation ?? 'pop');
     }
   };
 
-  const applyRecipeTemplate = (recipe: RecipeTemplate) => {
+  const applyRecipeTemplate = useCallback((recipe: RecipeTemplate) => {
     setSelectedRecipeId(recipe.id);
     setSelectedRecipeName(recipe.name);
+    try {
+      localStorage.setItem(SELECTED_RECIPE_STORAGE_KEY, recipe.id);
+    } catch {
+      // Ignore storage write error
+    }
     const cfg = recipe.config;
     setTargetClips(cfg.targetClips);
     setMinDurationSec(cfg.minDurationSec);
@@ -395,7 +568,156 @@ export function ProjectWorkspace({
     setCaptionPosition(cfg.captionPosition);
     setWordHighlight(cfg.wordHighlight);
     setUppercaseCaptions(cfg.uppercaseCaptions);
+    const preset = SUBTITLE_PRESETS.find((p) => p.id === cfg.presetId);
+    if (preset) {
+      setCaptionAnimation(preset.style.animation ?? 'pop');
+    }
+
+    const isGamingRecipe = Boolean(
+      recipe.gaming?.enabled || recipe.id === 'gaming-streams'
+    );
+    const isLongVideoRecipe = Boolean(
+      !isGamingRecipe && (recipe.longVideo?.enabled || recipe.id === 'clip-long')
+    );
+
+    setGamingEnabled(isGamingRecipe);
+    setLongVideoEnabled(isLongVideoRecipe);
+
+    if (isGamingRecipe) {
+      setFramingMode('smart_layout');
+      setAspectRatio('9:16');
+      setGamingDurationPreset(recipe.gaming?.durationPreset ?? '15-30');
+      setGamingVerticalLayout(recipe.gaming?.verticalLayout ?? 'smart_dynamic');
+      setGamingIntensity(recipe.gaming?.intensity ?? 'medium');
+      setGamingCategories(
+        recipe.gaming?.categories?.length
+          ? recipe.gaming.categories
+          : ['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting']
+      );
+      setGamingUseFacecam(recipe.gaming?.useFacecam ?? 'auto');
+      setGamingAutoDynamicLayout(recipe.gaming?.autoDynamicLayout ?? true);
+    } else if (isLongVideoRecipe) {
+      setLongVideoAutoMode(recipe.longVideo?.autoMode ?? true);
+      setLongVideoDurationPreset(recipe.longVideo?.durationPreset ?? 'auto');
+      setLongVideoIntensity(recipe.longVideo?.intensity ?? 'medium');
+      setLongVideoCategories(
+        recipe.longVideo?.categories?.length
+          ? recipe.longVideo.categories
+          : [
+              'interesting',
+              'funny',
+              'controversial',
+              'emotional',
+              'educational',
+              'storytelling',
+              'epic',
+            ]
+      );
+      setLongVideoSmartCropMode(recipe.longVideo?.smartCropMode ?? 'smart_dynamic');
+      setLongVideoGenerateTitles(recipe.longVideo?.generateTitles !== false);
+    }
+  }, []);
+
+  const handleToggleGamingMode = (next: boolean) => {
+    setGamingEnabled(next);
+    if (next) {
+      setLongVideoEnabled(false);
+      setFramingMode('smart_layout');
+      setAspectRatio('9:16');
+      const opt = GAMING_DURATION_OPTIONS.find((d) => d.id === gamingDurationPreset);
+      if (opt) {
+        setMinDurationSec(opt.min);
+        setMaxDurationSec(opt.max);
+      }
+      const gamingRecipe = BUILTIN_RECIPES.find((r) => r.id === 'gaming-streams');
+      if (gamingRecipe) {
+        setSelectedRecipeId(gamingRecipe.id);
+        setSelectedRecipeName(gamingRecipe.name);
+      }
+    }
   };
+
+  const handleToggleLongVideoMode = (next: boolean) => {
+    setLongVideoEnabled(next);
+    if (next) {
+      setGamingEnabled(false);
+      if (longVideoSmartCropMode === 'multiple_speakers') {
+        setFramingMode('split_screen');
+        setAspectRatio('9:16');
+      } else if (longVideoSmartCropMode !== 'manual') {
+        setFramingMode('smart_layout');
+        setAspectRatio('9:16');
+      }
+      const opt = LONG_VIDEO_DURATION_OPTIONS.find(
+        (d) => d.id === longVideoDurationPreset
+      );
+      if (opt) {
+        setMinDurationSec(opt.min);
+        setMaxDurationSec(opt.max);
+      }
+      const longRecipe = BUILTIN_RECIPES.find((r) => r.id === 'clip-long');
+      if (longRecipe) {
+        setSelectedRecipeId(longRecipe.id);
+        setSelectedRecipeName(longRecipe.name);
+      }
+    }
+  };
+
+  const handleLongVideoDurationChange = (preset: LongVideoDurationPreset) => {
+    setLongVideoDurationPreset(preset);
+    setLongVideoAutoMode(preset === 'auto');
+    const opt = LONG_VIDEO_DURATION_OPTIONS.find((d) => d.id === preset);
+    if (opt) {
+      setMinDurationSec(opt.min);
+      setMaxDurationSec(opt.max);
+    }
+  };
+
+  const handleToggleLongVideoCategory = (cat: LongVideoMomentCategory) => {
+    setLongVideoCategories((prev) => {
+      if (prev.includes(cat)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((item) => item !== cat);
+      }
+      return [...prev, cat];
+    });
+  };
+
+  const handleGamingDurationChange = (preset: GamingDurationPreset) => {
+    setGamingDurationPreset(preset);
+    const opt = GAMING_DURATION_OPTIONS.find((d) => d.id === preset);
+    if (opt) {
+      setMinDurationSec(opt.min);
+      setMaxDurationSec(opt.max);
+    }
+  };
+
+  const handleToggleGamingCategory = (cat: GamingMomentCategory) => {
+    setGamingCategories((prev) => {
+      if (prev.includes(cat)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((item) => item !== cat);
+      }
+      return [...prev, cat];
+    });
+  };
+
+  useEffect(() => {
+    try {
+      const storedId = localStorage.getItem(SELECTED_RECIPE_STORAGE_KEY);
+      if (!storedId) return;
+      const found = [...BUILTIN_RECIPES, ...customRecipes].find(
+        (r) => r.id === storedId
+      );
+      if (found) {
+        applyRecipeTemplate(found);
+      }
+    } catch {
+      // Ignore storage error
+    }
+    // Apply initial recipe preset once on workspace mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
 
   const saveCustomRecipe = (name: string, config: RecipeConfig) => {
     const newRecipe: RecipeTemplate = {
@@ -409,7 +731,7 @@ export function ProjectWorkspace({
     setCustomRecipes((prev) => {
       const next = [newRecipe, ...prev];
       try {
-        localStorage.setItem('aivideoclipper.customRecipes.v1', JSON.stringify(next));
+        localStorage.setItem(CUSTOM_RECIPES_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // Ignore storage quota errors
       }
@@ -417,6 +739,11 @@ export function ProjectWorkspace({
     });
     setSelectedRecipeId(newRecipe.id);
     setSelectedRecipeName(newRecipe.name);
+    try {
+      localStorage.setItem(SELECTED_RECIPE_STORAGE_KEY, newRecipe.id);
+    } catch {
+      // Ignore storage write error
+    }
   };
 
   const deleteCustomRecipe = (id: string) => {
@@ -504,7 +831,17 @@ export function ProjectWorkspace({
     setError(null);
     const preset =
       SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
+    const effectiveFraming: FramingMode = gamingEnabled
+      ? 'smart_layout'
+      : longVideoEnabled
+        ? longVideoSmartCropMode === 'multiple_speakers'
+          ? 'split_screen'
+          : longVideoSmartCropMode === 'manual'
+            ? framingMode
+            : 'smart_layout'
+        : framingMode;
     try {
+      setClipCategoryFilter('all');
       const { job } = await api.projects.process(projectId, {
         targetClips,
         minDurationSec,
@@ -512,6 +849,29 @@ export function ProjectWorkspace({
         sourceStartTime,
         sourceEndTime,
         momentsPrompt: momentsPrompt.trim() || undefined,
+        gaming: gamingEnabled
+          ? {
+              enabled: true,
+              durationPreset: gamingDurationPreset,
+              verticalLayout: gamingVerticalLayout,
+              intensity: gamingIntensity,
+              categories: gamingCategories,
+              useFacecam: gamingUseFacecam,
+              autoDynamicLayout: gamingAutoDynamicLayout,
+            }
+          : undefined,
+        longVideo:
+          !gamingEnabled && longVideoEnabled
+            ? {
+                enabled: true,
+                autoMode: longVideoAutoMode,
+                durationPreset: longVideoDurationPreset,
+                categories: longVideoCategories,
+                intensity: longVideoIntensity,
+                smartCropMode: longVideoSmartCropMode,
+                generateTitles: longVideoGenerateTitles,
+              }
+            : undefined,
         autoHook: {
           enabled: autoHookEnabled,
           styleId: autoHookStyleId,
@@ -535,16 +895,17 @@ export function ProjectWorkspace({
           captionTranslationLanguage,
         },
         aspectRatio:
-          framingMode === 'split_screen' || framingMode === 'smart_layout'
+          effectiveFraming === 'split_screen' || effectiveFraming === 'smart_layout'
             ? '9:16'
             : aspectRatio,
-        framingMode,
+        framingMode: effectiveFraming,
         subtitleStyle: {
           ...preset.style,
           enabled: captionsEnabled && Boolean(media?.hasAudio),
           position: captionPosition,
           wordHighlight,
           uppercase: uppercaseCaptions,
+          animation: captionAnimation,
         },
       });
       setActiveJob(job);
@@ -570,9 +931,37 @@ export function ProjectWorkspace({
     try {
       await api.clips.delete(clipId);
       setClips((prev) => prev.filter((c) => c.id !== clipId));
+      setSelectedClipIds((prev) => prev.filter((id) => id !== clipId));
       onProjectsChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao excluir corte.');
+    }
+  };
+
+  const handleToggleSelectClip = (clipId: string) => {
+    setSelectedClipIds((prev) =>
+      prev.includes(clipId)
+        ? prev.filter((id) => id !== clipId)
+        : [...prev, clipId]
+    );
+  };
+
+  const handleBatchExport = async () => {
+    const readyIds = clips
+      .filter((c) => c.renderStatus === 'ready')
+      .map((c) => c.id);
+    const targetIds = selectedClipIds.length > 0 ? selectedClipIds : readyIds;
+    if (!targetIds.length) return;
+    setBatchExporting(true);
+    setError(null);
+    try {
+      await api.projects.batchExportClips(projectId, targetIds);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao exportar cortes em lote.'
+      );
+    } finally {
+      setBatchExporting(false);
     }
   };
 
@@ -687,6 +1076,53 @@ export function ProjectWorkspace({
     if (!q) return editableSegments;
     return editableSegments.filter((s) => s.text.toLowerCase().includes(q));
   }, [editableSegments, transcriptSearch]);
+
+  const hasGamingClips = useMemo(
+    () => clips.some((c) => Boolean(c.gaming)),
+    [clips]
+  );
+
+  const hasLongVideoClips = useMemo(
+    () => clips.some((c) => Boolean(c.longVideo)),
+    [clips]
+  );
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: clips.length };
+    for (const c of clips) {
+      const cat = c.gaming?.category ?? c.longVideo?.category;
+      if (cat) {
+        counts[cat] = (counts[cat] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [clips]);
+
+  const filteredAndSortedClips = useMemo(() => {
+    const base =
+      clipCategoryFilter === 'all'
+        ? clips
+        : clips.filter(
+            (c) =>
+              c.gaming?.category === clipCategoryFilter ||
+              c.longVideo?.category === clipCategoryFilter
+          );
+    return [...base].sort((a, b) => {
+      if (clipSortBy === 'virality') {
+        return (
+          (b.longVideo?.viralityScore ?? b.gaming?.viralityScore ?? b.score) -
+          (a.longVideo?.viralityScore ?? a.gaming?.viralityScore ?? a.score)
+        );
+      }
+      if (clipSortBy === 'shortest') {
+        return a.endTime - a.startTime - (b.endTime - b.startTime);
+      }
+      if (clipSortBy === 'longest') {
+        return b.endTime - b.startTime - (a.endTime - a.startTime);
+      }
+      return a.startTime - b.startTime;
+    });
+  }, [clips, clipCategoryFilter, clipSortBy]);
 
   const isJobRunning =
     activeJob !== null &&
@@ -1098,8 +1534,16 @@ export function ProjectWorkspace({
                   className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#1C1C1F] px-4 py-3 text-left transition-colors hover:border-zinc-700 hover:bg-[#222226] disabled:opacity-60 cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
-                      <LayoutGrid className="h-4 w-4" />
+                    <div
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white ${
+                        gamingEnabled ? 'bg-emerald-600' : 'bg-blue-600'
+                      }`}
+                    >
+                      {gamingEnabled ? (
+                        <Gamepad2 className="h-4 w-4" />
+                      ) : (
+                        <LayoutGrid className="h-4 w-4" />
+                      )}
                     </div>
                     <span className="text-sm font-medium text-zinc-100 whitespace-nowrap">
                       Receita
@@ -1162,8 +1606,391 @@ export function ProjectWorkspace({
 
               {recipeOpen && (
                 <div className="space-y-6">
+                  {/* Clip Long Video Universal Configuration Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            longVideoEnabled && !gamingEnabled
+                              ? 'border-blue-500/60 bg-blue-600 text-white'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Sparkles className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <span className="block text-sm font-medium text-zinc-100">
+                            Clip Long Video (Universal)
+                          </span>
+                          <span className="block text-xs text-zinc-400">
+                            Detecção automática de hooks, contexto narrativo, Smart Crop e 3 sugestões de título
+                          </span>
+                        </div>
+                      </div>
+                      <SwitchToggle
+                        checked={longVideoEnabled && !gamingEnabled}
+                        disabled={isJobRunning}
+                        onChange={handleToggleLongVideoMode}
+                        label="Ativar Clip Long Video"
+                      />
+                    </div>
+
+                    {longVideoEnabled && !gamingEnabled && (
+                      <div className="space-y-5 pl-0 sm:pl-11 pt-1">
+                        {/* Duration Presets & Auto Mode */}
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="block text-xs font-medium text-zinc-300">
+                              Duração dos cortes
+                            </span>
+                            <label className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={longVideoAutoMode}
+                                disabled={isJobRunning}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setLongVideoAutoMode(checked);
+                                  if (checked) {
+                                    handleLongVideoDurationChange('auto');
+                                  }
+                                }}
+                                className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-white"
+                              />
+                              <span>Modo Auto (IA escolhe melhor faixa)</span>
+                            </label>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {LONG_VIDEO_DURATION_OPTIONS.map((opt) => {
+                              const active = longVideoDurationPreset === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleLongVideoDurationChange(opt.id)}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                    active
+                                      ? 'border-white bg-white text-zinc-950'
+                                      : 'border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Smart Crop & Intensity */}
+                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
+                          <label className="space-y-1.5">
+                            <span className="block font-medium text-zinc-300">
+                              Smart Crop automático
+                            </span>
+                            <select
+                              value={longVideoSmartCropMode}
+                              disabled={isJobRunning}
+                              onChange={(e) => {
+                                const mode = e.target.value as SmartCropMode;
+                                setLongVideoSmartCropMode(mode);
+                                if (mode === 'multiple_speakers') {
+                                  setFramingMode('split_screen');
+                                  setAspectRatio('9:16');
+                                } else if (mode !== 'manual') {
+                                  setFramingMode('smart_layout');
+                                  setAspectRatio('9:16');
+                                }
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none cursor-pointer"
+                            >
+                              <option value="smart_dynamic">
+                                Smart Dynamic Crop (IA adapta ao contexto)
+                              </option>
+                              <option value="single_speaker">
+                                Single Speaker (centraliza pessoa)
+                              </option>
+                              <option value="multiple_speakers">
+                                Multiple Speakers (split-screen 9:16)
+                              </option>
+                              <option value="active_speaker">
+                                Active Speaker (foco em quem fala)
+                              </option>
+                              <option value="manual">
+                                Manual Crop (usar enquadramento escolhido)
+                              </option>
+                            </select>
+                          </label>
+
+                          <div className="space-y-1.5">
+                            <span className="block font-medium text-zinc-300">
+                              Sensibilidade de seleção
+                            </span>
+                            <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+                              {(
+                                [
+                                  { id: 'low', label: 'Baixa' },
+                                  { id: 'medium', label: 'Média' },
+                                  { id: 'high', label: 'Alta' },
+                                ] as const
+                              ).map((lvl) => (
+                                <button
+                                  key={lvl.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => setLongVideoIntensity(lvl.id)}
+                                  className={`rounded-md py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                                    longVideoIntensity === lvl.id
+                                      ? 'bg-zinc-800 text-white'
+                                      : 'text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {lvl.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Universal Categories Multi-Select */}
+                        <div className="space-y-2">
+                          <span className="block text-xs font-medium text-zinc-300">
+                            Tipos de momentos prioritários
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {LONG_VIDEO_CATEGORIES.map((cat) => {
+                              const active = longVideoCategories.includes(cat.id);
+                              return (
+                                <button
+                                  key={cat.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleToggleLongVideoCategory(cat.id)}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                    active
+                                      ? 'border-blue-500/70 bg-blue-500/15 text-blue-200'
+                                      : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {cat.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Generate 3 Title Suggestions Toggle */}
+                        <div className="flex items-center justify-between gap-3 pt-1">
+                          <div>
+                            <span className="block text-xs font-medium text-zinc-200">
+                              Gerar 3 sugestões de título por corte
+                            </span>
+                            <span className="block text-[11px] text-zinc-500">
+                              Cria 3 títulos baseados no conteúdo real do trecho para escolha ou edição no Editor
+                            </span>
+                          </div>
+                          <SwitchToggle
+                            checked={longVideoGenerateTitles}
+                            disabled={isJobRunning}
+                            onChange={setLongVideoGenerateTitles}
+                            label="Gerar 3 sugestões de título por corte"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Gaming Clipper Configuration Section */}
+                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                            gamingEnabled
+                              ? 'border-emerald-500/60 bg-emerald-600 text-white'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          <Gamepad2 className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <span className="block text-sm font-medium text-zinc-100">
+                            Gaming Clipper
+                          </span>
+                          <span className="block text-xs text-zinc-400">
+                            Detecção multimodal de gameplay, áudio, facecam e reações em 9:16
+                          </span>
+                        </div>
+                      </div>
+                      <SwitchToggle
+                        checked={gamingEnabled}
+                        disabled={isJobRunning}
+                        onChange={handleToggleGamingMode}
+                        label="Ativar Gaming Clipper"
+                      />
+                    </div>
+
+                    {gamingEnabled && (
+                      <div className="space-y-5 pl-0 sm:pl-11 pt-1">
+                        {/* Gaming Duration Presets */}
+                        <div className="space-y-2">
+                          <span className="block text-xs font-medium text-zinc-300">
+                            Duração dos cortes
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {GAMING_DURATION_OPTIONS.map((opt) => {
+                              const active = gamingDurationPreset === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleGamingDurationChange(opt.id)}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                    active
+                                      ? 'border-white bg-white text-zinc-950'
+                                      : 'border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Layout & Facecam & Intensity */}
+                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 text-xs">
+                          <label className="space-y-1.5">
+                            <span className="block font-medium text-zinc-300">
+                              Smart Gaming Layout (9:16)
+                            </span>
+                            <select
+                              value={gamingVerticalLayout}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setGamingVerticalLayout(
+                                  e.target.value as GamingVerticalLayout
+                                )
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none cursor-pointer"
+                            >
+                              <option value="smart_dynamic">
+                                Smart Dynamic (IA alterna)
+                              </option>
+                              <option value="facecam_gameplay">
+                                Facecam + Gameplay
+                              </option>
+                              <option value="gameplay_full">
+                                Gameplay Fullscreen
+                              </option>
+                              <option value="facecam_full">
+                                Facecam Fullscreen
+                              </option>
+                            </select>
+                          </label>
+
+                          <label className="space-y-1.5">
+                            <span className="block font-medium text-zinc-300">
+                              Detecção de facecam
+                            </span>
+                            <select
+                              value={gamingUseFacecam}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setGamingUseFacecam(
+                                  e.target.value as GamingFacecamMode
+                                )
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none cursor-pointer"
+                            >
+                              <option value="auto">Automática (recomendado)</option>
+                              <option value="always">Sempre usar facecam</option>
+                              <option value="off">Sem facecam (gameplay pura)</option>
+                            </select>
+                          </label>
+
+                          <div className="space-y-1.5">
+                            <span className="block font-medium text-zinc-300">
+                              Intensidade dos momentos
+                            </span>
+                            <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+                              {(
+                                [
+                                  { id: 'low', label: 'Baixa' },
+                                  { id: 'medium', label: 'Média' },
+                                  { id: 'high', label: 'Alta' },
+                                ] as const
+                              ).map((lvl) => (
+                                <button
+                                  key={lvl.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => setGamingIntensity(lvl.id)}
+                                  className={`rounded-md py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                                    gamingIntensity === lvl.id
+                                      ? 'bg-zinc-800 text-white'
+                                      : 'text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {lvl.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Categories Multi-Select */}
+                        <div className="space-y-2">
+                          <span className="block text-xs font-medium text-zinc-300">
+                            Tipos de momentos para capturar
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {GAMING_CATEGORIES.map((cat) => {
+                              const active = gamingCategories.includes(cat.id);
+                              return (
+                                <button
+                                  key={cat.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleToggleGamingCategory(cat.id)}
+                                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                    active
+                                      ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-200'
+                                      : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {cat.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Auto Dynamic Switcher Toggle */}
+                        <div className="flex items-center justify-between gap-3 pt-1">
+                          <div>
+                            <span className="block text-xs font-medium text-zinc-200">
+                              Alternância automática entre layouts
+                            </span>
+                            <span className="block text-[11px] text-zinc-500">
+                              Alterna suavemente entre Facecam + Gameplay, Gameplay e Facecam conforme a ação
+                            </span>
+                          </div>
+                          <SwitchToggle
+                            checked={gamingAutoDynamicLayout}
+                            disabled={isJobRunning || gamingUseFacecam === 'off'}
+                            onChange={setGamingAutoDynamicLayout}
+                            label="Alternância automática entre layouts"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* Clipping Section */}
-                  <div className="space-y-3.5">
+                  <div className="space-y-3.5 border-t border-zinc-800/80 pt-5">
                     <div className="flex items-center gap-3">
                       <div className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 border border-zinc-800 text-zinc-200">
                         <Scissors className="h-4 w-4" />
@@ -1381,6 +2208,26 @@ export function ProjectWorkspace({
                               <option value="bottom">Inferior</option>
                               <option value="middle">Centro</option>
                               <option value="top">Superior</option>
+                            </select>
+                          </label>
+
+                          <label className="inline-flex items-center gap-2">
+                            <span>Animação:</span>
+                            <select
+                              value={captionAnimation}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setCaptionAnimation(
+                                  e.target.value as 'pop' | 'fade' | 'none'
+                                )
+                              }
+                              className="rounded-md border border-zinc-800 bg-[#09090B] px-2.5 py-1 text-xs text-zinc-200 focus:outline-none"
+                            >
+                              {CAPTION_ANIMATION_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
                             </select>
                           </label>
 
@@ -2118,6 +2965,38 @@ export function ProjectWorkspace({
                         {selectedRecipeName}
                       </span>
                     </div>
+                    {gamingEnabled && (
+                      <>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Modo</span>
+                          <span className="text-emerald-300 text-right font-medium">
+                            Gaming Clipper
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Layout vertical</span>
+                          <span className="text-zinc-200 text-right">
+                            {GAMING_LAYOUT_LABELS[gamingVerticalLayout]}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                    {!gamingEnabled && longVideoEnabled && (
+                      <>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Modo</span>
+                          <span className="text-blue-300 text-right font-medium">
+                            Clip Long Video
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Smart Crop</span>
+                          <span className="text-zinc-200 text-right">
+                            {SMART_CROP_LABELS[longVideoSmartCropMode]}
+                          </span>
+                        </div>
+                      </>
+                    )}
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Vídeo</span>
                       <span className="font-mono text-zinc-200 tabular-nums">
@@ -2139,20 +3018,27 @@ export function ProjectWorkspace({
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Proporção</span>
                       <span className="font-mono text-zinc-200">
-                        {effectiveAspectRatio}
+                        {gamingEnabled ||
+                        (longVideoEnabled && longVideoSmartCropMode !== 'manual')
+                          ? '9:16'
+                          : effectiveAspectRatio}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Enquadramento</span>
                       <span className="text-zinc-200 text-right">
-                        {FRAMING_LABELS[framingMode]}
+                        {gamingEnabled
+                          ? GAMING_LAYOUT_LABELS[gamingVerticalLayout]
+                          : longVideoEnabled
+                            ? SMART_CROP_LABELS[longVideoSmartCropMode]
+                            : FRAMING_LABELS[framingMode]}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Legendas</span>
                       <span className="text-zinc-200 text-right">
                         {captionsEnabled && media.hasAudio
-                          ? selectedPreset.name
+                          ? `${selectedPreset.name} · ${CAPTION_ANIMATION_OPTIONS.find((o) => o.id === captionAnimation)?.label ?? 'Pop'}`
                           : 'Desativadas'}
                       </span>
                     </div>
@@ -2258,103 +3144,314 @@ export function ProjectWorkspace({
           {activeTab === 'clips' ? (
             clips.length === 0 ? (
               <div className="rounded-xl border border-zinc-800 bg-[#111114] p-10 text-center text-sm text-zinc-400">
-                Nenhum corte gerado ainda. Clique em "Gerar Cortes com IA" acima.
+                Nenhum corte gerado ainda. Clique em "Gerar Cortes" acima.
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-                {clips.map((clip) => {
-                  const thumb = getThumbnailUrl(clip.relativeThumbnailPath);
-                  const duration = Math.max(0, clip.endTime - clip.startTime);
+              <div className="space-y-5">
+                {/* Category Filter Tabs, Sorting & Batch Export Bar */}
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  {hasGamingClips || hasLongVideoClips ? (
+                    <div className="flex flex-wrap items-center gap-1 rounded-lg border border-zinc-800 bg-[#111114] p-1">
+                      <button
+                        type="button"
+                        onClick={() => setClipCategoryFilter('all')}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          clipCategoryFilter === 'all'
+                            ? 'bg-zinc-800 text-white'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Todos ({categoryCounts.all ?? clips.length})
+                      </button>
+                      {(hasGamingClips ? GAMING_CATEGORIES : LONG_VIDEO_CATEGORIES).map((cat) => {
+                        const count = categoryCounts[cat.id] ?? 0;
+                        const active = clipCategoryFilter === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setClipCategoryFilter(cat.id)}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              active
+                                ? 'bg-zinc-800 text-white'
+                                : count === 0
+                                  ? 'text-zinc-600 hover:text-zinc-400'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {cat.label} ({count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div />
+                  )}
 
-                  return (
-                    <div
-                      key={clip.id}
-                      className="flex flex-col justify-between overflow-hidden rounded-xl border border-zinc-800 bg-[#111114]"
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <select
+                      value={clipSortBy}
+                      aria-label="Ordenar cortes"
+                      onChange={(e) =>
+                        setClipSortBy(
+                          e.target.value as
+                            | 'virality'
+                            | 'shortest'
+                            | 'longest'
+                            | 'chronological'
+                        )
+                      }
+                      className="rounded-lg border border-zinc-800 bg-[#111114] px-3 py-2 text-xs font-medium text-zinc-200 focus:border-zinc-600 focus:outline-none cursor-pointer"
                     >
-                      <div>
-                        <div className="relative aspect-[9/16] max-h-72 w-full bg-zinc-950 overflow-hidden flex items-center justify-center">
-                          {thumb ? (
-                            <img
-                              src={thumb}
-                              alt={clip.title}
-                              referrerPolicy="no-referrer"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <Scissors className="h-6 w-6 text-zinc-700" />
-                          )}
+                      <option value="virality">Maior potencial estimado</option>
+                      <option value="shortest">Menor duração</option>
+                      <option value="longest">Maior duração</option>
+                      <option value="chronological">Ordem cronológica</option>
+                    </select>
 
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-transparent" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const readyIds = filteredAndSortedClips
+                          .filter((c) => c.renderStatus === 'ready')
+                          .map((c) => c.id);
+                        if (
+                          readyIds.length > 0 &&
+                          readyIds.every((id) => selectedClipIds.includes(id))
+                        ) {
+                          setSelectedClipIds([]);
+                        } else {
+                          setSelectedClipIds(readyIds);
+                        }
+                      }}
+                      className="rounded-lg border border-zinc-800 bg-[#111114] px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {filteredAndSortedClips.some(
+                        (c) =>
+                          c.renderStatus === 'ready' &&
+                          !selectedClipIds.includes(c.id)
+                      )
+                        ? 'Selecionar todos'
+                        : 'Limpar seleção'}
+                    </button>
 
-                          {clip.renderStatus === 'ready' && (
+                    <button
+                      type="button"
+                      disabled={
+                        batchExporting ||
+                        !clips.some((c) => c.renderStatus === 'ready')
+                      }
+                      onClick={() => void handleBatchExport()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {batchExporting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {selectedClipIds.length > 0
+                        ? `Exportar selecionados (${selectedClipIds.length})`
+                        : 'Exportar todos (.zip)'}
+                    </button>
+                  </div>
+                </div>
+
+                {(hasGamingClips || hasLongVideoClips) && (
+                  <p className="text-[11px] text-zinc-500">
+                    Nota: a pontuação (0–100) é uma estimativa multimodal baseada em ganchos, áudio, transcrição e dinamismo visual — não garante desempenho viral.
+                  </p>
+                )}
+
+                {filteredAndSortedClips.length === 0 ? (
+                  <div className="rounded-xl border border-zinc-800 bg-[#111114] p-8 text-center text-sm text-zinc-400">
+                    Nenhum corte encontrado nesta categoria.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+                    {filteredAndSortedClips.map((clip) => {
+                      const thumb = getThumbnailUrl(clip.relativeThumbnailPath);
+                      const duration = Math.max(0, clip.endTime - clip.startTime);
+                      const isSelected = selectedClipIds.includes(clip.id);
+                      const categoryLabel = clip.gaming
+                        ? GAMING_CATEGORIES.find(
+                            (c) => c.id === clip.gaming?.category
+                          )?.label ?? clip.gaming.category
+                        : clip.longVideo
+                          ? LONG_VIDEO_CATEGORIES.find(
+                              (c) => c.id === clip.longVideo?.category
+                            )?.label ?? clip.longVideo.category
+                          : null;
+                      const tierLabel = clip.gaming
+                        ? VIRALITY_TIER_LABELS[clip.gaming.viralityTier]
+                        : clip.longVideo
+                          ? VIRALITY_TIER_LABELS[clip.longVideo.viralityTier]
+                          : null;
+                      const scoreValue =
+                        clip.longVideo?.viralityScore ??
+                        clip.gaming?.viralityScore ??
+                        clip.score;
+                      const hashtags =
+                        clip.longVideo?.hashtags ?? clip.gaming?.hashtags ?? [];
+
+                      return (
+                        <div
+                          key={clip.id}
+                          className={`flex flex-col justify-between overflow-hidden rounded-xl border bg-[#111114] transition-colors ${
+                            isSelected ? 'border-white' : 'border-zinc-800'
+                          }`}
+                        >
+                          <div>
+                            <div className="relative aspect-[9/16] max-h-72 w-full bg-zinc-950 overflow-hidden flex items-center justify-center">
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={clip.title}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <Scissors className="h-6 w-6 text-zinc-700" />
+                              )}
+
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
+
+                              {clip.renderStatus === 'ready' && (
+                                <label
+                                  className="absolute top-3 left-3 z-10 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-white/30 bg-black/70 text-white hover:border-white"
+                                  title="Selecionar para exportação em lote"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => handleToggleSelectClip(clip.id)}
+                                    aria-label={`Selecionar ${clip.title}`}
+                                    className="sr-only"
+                                  />
+                                  {isSelected && <Check className="h-3.5 w-3.5" />}
+                                </label>
+                              )}
+
+                              {clip.renderStatus === 'ready' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewClip(clip)}
+                                  aria-label={`Visualizar ${clip.title}`}
+                                  className="absolute inset-0 flex items-center justify-center group"
+                                >
+                                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/70 border border-white/20 text-white group-hover:scale-105 group-hover:bg-indigo-600 transition-all">
+                                    <Play className="h-5 w-5 ml-0.5" />
+                                  </span>
+                                </button>
+                              )}
+
+                              <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-xs text-zinc-200 font-mono tabular-nums">
+                                <span>
+                                  {formatTimecode(duration)} · {clip.aspectRatio}
+                                </span>
+                                <span
+                                  className={
+                                    scoreValue >= 90
+                                      ? 'font-semibold text-emerald-400'
+                                      : scoreValue >= 75
+                                        ? 'font-semibold text-amber-300'
+                                        : 'text-zinc-200'
+                                  }
+                                >
+                                  {scoreValue}/100
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="p-4 space-y-2">
+                              {clip.gaming && (
+                                <p className="text-xs text-zinc-400 tabular-nums">
+                                  <span className="font-medium text-emerald-400">
+                                    {categoryLabel}
+                                  </span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{tierLabel}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    {GAMING_LAYOUT_LABELS[clip.gaming.layoutMode]}
+                                  </span>
+                                </p>
+                              )}
+
+                              {!clip.gaming && clip.longVideo && (
+                                <p className="text-xs text-zinc-400 tabular-nums">
+                                  <span className="font-medium text-blue-400">
+                                    {categoryLabel}
+                                  </span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{tierLabel}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    {SMART_CROP_LABELS[clip.longVideo.smartCropMode]}
+                                  </span>
+                                </p>
+                              )}
+
+                              <h3 className="text-sm font-semibold text-zinc-100 leading-snug">
+                                {clip.title}
+                              </h3>
+
+                              <p className="text-xs text-zinc-400 leading-relaxed line-clamp-3">
+                                {clip.reason}
+                              </p>
+
+                              {hashtags.length > 0 && (
+                                <p className="text-[11px] font-mono text-zinc-500 truncate">
+                                  {hashtags.join(' ')}
+                                </p>
+                              )}
+
+                              <p className="pt-0.5 text-xs font-mono text-zinc-500 tabular-nums">
+                                {formatTimecode(clip.startTime)} —{' '}
+                                {formatTimecode(clip.endTime)}
+                                {clip.longVideo?.titleSuggestions &&
+                                clip.longVideo.titleSuggestions.length > 1
+                                  ? ` · ${clip.longVideo.titleSuggestions.length} títulos sugeridos`
+                                  : ''}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-4 py-3">
                             <button
                               type="button"
-                              onClick={() => setPreviewClip(clip)}
-                              aria-label={`Visualizar ${clip.title}`}
-                              className="absolute inset-0 flex items-center justify-center group"
+                              onClick={() => onOpenEditor(clip.id)}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0"
                             >
-                              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/70 border border-white/20 text-white group-hover:scale-105 group-hover:bg-indigo-600 transition-all">
-                                <Play className="h-5 w-5 ml-0.5" />
-                              </span>
+                              <Sliders className="h-3.5 w-3.5" />
+                              Editar Corte
                             </button>
-                          )}
 
-                          <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-xs text-zinc-200 font-mono tabular-nums">
-                            <span>
-                              {formatTimecode(duration)} · {clip.aspectRatio}
-                            </span>
-                            <span>Score {clip.score}</span>
+                            {clip.renderStatus === 'ready' && (
+                              <a
+                                href={`/api/v1/clips/${clip.id}/download`}
+                                className="inline-flex items-center justify-center rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
+                                aria-label={`Baixar ${clip.title}`}
+                                title="Baixar MP4"
+                              >
+                                <Download className="h-4 w-4" />
+                              </a>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteClip(clip.id)}
+                              className="inline-flex items-center justify-center rounded-lg border border-zinc-800 p-2 text-zinc-400 hover:bg-red-950/50 hover:text-red-400 transition-colors"
+                              aria-label={`Excluir ${clip.title}`}
+                              title="Excluir corte"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
                           </div>
                         </div>
-
-                        <div className="p-4">
-                          <h3 className="text-sm font-semibold text-zinc-100 leading-snug">
-                            {clip.title}
-                          </h3>
-                          <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed line-clamp-3">
-                            {clip.reason}
-                          </p>
-                          <p className="mt-2.5 text-xs font-mono text-zinc-500 tabular-nums">
-                            {formatTimecode(clip.startTime)} —{' '}
-                            {formatTimecode(clip.endTime)}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-4 py-3">
-                        <button
-                          type="button"
-                          onClick={() => onOpenEditor(clip.id)}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          <Sliders className="h-3.5 w-3.5" />
-                          Editar Corte
-                        </button>
-
-                        {clip.renderStatus === 'ready' && (
-                          <a
-                            href={`/api/v1/clips/${clip.id}/download`}
-                            className="inline-flex items-center justify-center rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
-                            aria-label={`Baixar ${clip.title}`}
-                            title="Baixar MP4"
-                          >
-                            <Download className="h-4 w-4" />
-                          </a>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteClip(clip.id)}
-                          className="inline-flex items-center justify-center rounded-lg border border-zinc-800 p-2 text-zinc-400 hover:bg-red-950/50 hover:text-red-400 transition-colors"
-                          aria-label={`Excluir ${clip.title}`}
-                          title="Excluir corte"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )
           ) : (

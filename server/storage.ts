@@ -15,6 +15,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
   position: 'bottom',
   wordHighlight: true,
   uppercase: true,
+  animation: 'pop',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -45,6 +46,9 @@ const STORAGE_CATEGORIES = [
   'clips',
   'subtitles',
   'thumbnails',
+  'gaming_analysis',
+  'longvideo_analysis',
+  'job_checkpoints',
 ] as const;
 
 export class LocalStorageDriver implements StorageDriver {

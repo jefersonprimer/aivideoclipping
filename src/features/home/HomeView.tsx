@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { ArrowRight } from 'lucide-react';
-import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
+import { QuickVideoInput } from '../../components/QuickVideoInput';
 
 interface HomeViewProps {
   projectsCount: number;
@@ -20,55 +20,6 @@ export function HomeView({
   onQuickImportUrl,
   onQuickCreateDemo,
 }: HomeViewProps) {
-  const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [importingUrl, setImportingUrl] = useState(false);
-  const [creatingDemo, setCreatingDemo] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleFile = async (file: File) => {
-    setUploading(true);
-    setUploadProgress(0);
-    setError(null);
-    try {
-      await onQuickImportFile(file, setUploadProgress);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao enviar vídeo.');
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleUrl = async (url: string) => {
-    setImportingUrl(true);
-    setError(null);
-    try {
-      await onQuickImportUrl(url);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Erro ao importar vídeo pelo link.'
-      );
-    } finally {
-      setImportingUrl(false);
-    }
-  };
-
-  const handleDemo = async () => {
-    setCreatingDemo(true);
-    setError(null);
-    try {
-      await onQuickCreateDemo();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Erro ao gerar vídeo de demonstração.'
-      );
-    } finally {
-      setCreatingDemo(false);
-    }
-  };
-
   return (
     <div className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-4xl flex-col items-center justify-center px-6 py-12 text-center">
       <div className="w-full space-y-8">
@@ -81,16 +32,10 @@ export function HomeView({
           </p>
         </div>
 
-        <VideoSourceDropzone
-          compact
-          uploading={uploading}
-          uploadProgress={uploadProgress}
-          importingUrl={importingUrl}
-          creatingDemo={creatingDemo}
-          error={error}
-          onSelectFile={(file) => void handleFile(file)}
-          onImportUrl={(url) => void handleUrl(url)}
-          onCreateDemo={() => void handleDemo()}
+        <QuickVideoInput
+          onQuickImportFile={onQuickImportFile}
+          onQuickImportUrl={onQuickImportUrl}
+          onQuickCreateDemo={onQuickCreateDemo}
         />
 
         {projectsCount > 0 && (

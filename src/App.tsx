@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Film,
   FolderKanban,
+  LayoutDashboard,
   Menu,
   Plus,
   Scissors,
@@ -12,6 +14,7 @@ import { NewProjectModal } from './components/NewProjectModal';
 import { DashboardView } from './features/dashboard/DashboardView';
 import { ClipEditorView } from './features/editor/ClipEditorView';
 import { HomeView } from './features/home/HomeView';
+import { ProjectsView } from './features/projects/ProjectsView';
 import { ProjectWorkspace } from './features/projects/ProjectWorkspace';
 import { SettingsView } from './features/settings/SettingsView';
 import { api } from './lib/api';
@@ -20,6 +23,7 @@ import type { AppSettings, EnrichedProject } from './types/studio';
 type RouteState =
   | { view: 'home' }
   | { view: 'dashboard' }
+  | { view: 'projects' }
   | { view: 'project'; projectId: string }
   | { view: 'editor'; clipId: string; projectId?: string }
   | { view: 'settings' };
@@ -28,6 +32,9 @@ function parsePathToRoute(pathname: string): RouteState {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/dashboard') {
     return { view: 'dashboard' };
+  }
+  if (clean === '/projects') {
+    return { view: 'projects' };
   }
   if (clean === '/settings') {
     return { view: 'settings' };
@@ -49,6 +56,8 @@ function routeToPath(route: RouteState): string {
       return '/';
     case 'dashboard':
       return '/dashboard';
+    case 'projects':
+      return '/projects';
     case 'project':
       return `/projects/${encodeURIComponent(route.projectId)}`;
     case 'editor':
@@ -127,7 +136,7 @@ export default function App() {
     await api.projects.delete(projectId);
     setProjects((prev) => prev.filter((p) => p.id !== projectId));
     if (route.view === 'project' && route.projectId === projectId) {
-      navigate({ view: 'dashboard' });
+      navigate({ view: 'projects' });
     }
   };
 
@@ -221,13 +230,23 @@ export default function App() {
     {
       id: 'dashboard',
       label: 'Dashboard',
-      icon: FolderKanban,
+      icon: LayoutDashboard,
+      active: route.view === 'dashboard',
+      onClick: () => {
+        navigate({ view: 'dashboard' });
+        setMobileMenuOpen(false);
+      },
+    },
+    {
+      id: 'projects',
+      label: 'Projetos',
+      icon: Film,
       active:
-        route.view === 'dashboard' ||
+        route.view === 'projects' ||
         route.view === 'project' ||
         route.view === 'editor',
       onClick: () => {
-        navigate({ view: 'dashboard' });
+        navigate({ view: 'projects' });
         setMobileMenuOpen(false);
       },
     },
@@ -365,7 +384,15 @@ export default function App() {
                 <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
                   Enviar vídeo
                 </span>
-              ) : (
+              ) : route.view === 'dashboard' ? (
+                <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
+                  Dashboard
+                </span>
+              ) : route.view === 'projects' ? (
+                <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
+                  Projetos
+                </span>
+              ) : route.view === 'settings' ? (
                 <>
                   <button
                     type="button"
@@ -373,6 +400,20 @@ export default function App() {
                     className="hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     Dashboard
+                  </button>
+                  <span aria-hidden="true">/</span>
+                  <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
+                    Configurações
+                  </span>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate({ view: 'projects' })}
+                    className="hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Projetos
                   </button>
                   {route.view === 'project' && (
                     <>
@@ -404,14 +445,6 @@ export default function App() {
                       )}
                       <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
                         Editor de Cortes
-                      </span>
-                    </>
-                  )}
-                  {route.view === 'settings' && (
-                    <>
-                      <span aria-hidden="true">/</span>
-                      <span className="font-medium text-zinc-200 whitespace-nowrap shrink-0">
-                        Configurações
                       </span>
                     </>
                   )}
@@ -463,7 +496,22 @@ export default function App() {
                 navigate({ view: 'project', projectId })
               }
               onNewProject={() => setNewProjectOpen(true)}
-              onGoToUpload={() => navigate({ view: 'home' })}
+              onViewAllProjects={() => navigate({ view: 'projects' })}
+              onDeleteProject={handleDeleteProject}
+              onQuickImportFile={handleQuickImportFile}
+              onQuickImportUrl={handleQuickImportUrl}
+              onQuickCreateDemo={handleQuickCreateDemo}
+            />
+          )}
+
+          {route.view === 'projects' && (
+            <ProjectsView
+              projects={projects}
+              loading={loadingProjects}
+              onOpenProject={(projectId) =>
+                navigate({ view: 'project', projectId })
+              }
+              onNewProject={() => setNewProjectOpen(true)}
               onDeleteProject={handleDeleteProject}
             />
           )}
@@ -472,7 +520,7 @@ export default function App() {
             <ProjectWorkspace
               projectId={route.projectId}
               settings={settings}
-              onBack={() => navigate({ view: 'dashboard' })}
+              onBack={() => navigate({ view: 'projects' })}
               onOpenEditor={(clipId) =>
                 navigate({
                   view: 'editor',
@@ -492,7 +540,7 @@ export default function App() {
                 if (targetProjectId) {
                   navigate({ view: 'project', projectId: targetProjectId });
                 } else {
-                  navigate({ view: 'dashboard' });
+                  navigate({ view: 'projects' });
                 }
               }}
               onClipUpdated={() => void loadProjects()}

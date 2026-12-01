@@ -6,9 +6,12 @@ import type {
   EnhancementOptions,
   EnrichedProject,
   FramingMode,
+  GamingConfig,
+  LongVideoConfig,
   MediaFile,
   ProcessingJob,
   Project,
+  SmartCropMode,
   SplitScreenConfig,
   SmartLayoutConfig,
   SubtitleStyle,
@@ -131,6 +134,8 @@ export const api = {
         sourceStartTime: number;
         sourceEndTime: number;
         momentsPrompt?: string;
+        gaming?: GamingConfig;
+        longVideo?: LongVideoConfig;
         autoHook?: AutoHookConfig;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
@@ -143,6 +148,29 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    batchExportClips: async (projectId: string, clipIds?: string[]): Promise<void> => {
+      const res = await fetch(`/api/v1/projects/${projectId}/clips/batch-export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clipIds }),
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `Erro ao exportar pacote ZIP (${res.status})`);
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="([^"]+)"/i);
+      const filename = match?.[1] || `clips-${projectId}.zip`;
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    },
     updateTranscript: (projectId: string, segments: TranscriptSegment[]) =>
       request<{ transcript: Transcript }>(`/api/v1/projects/${projectId}/transcript`, {
         method: 'PATCH',
@@ -192,6 +220,9 @@ export const api = {
       id: string,
       payload: {
         title?: string;
+        selectedTitleIndex?: number;
+        titleSuggestions?: string[];
+        smartCropMode?: SmartCropMode;
         startTime?: number;
         endTime?: number;
         aspectRatio?: AspectRatio;
@@ -206,6 +237,16 @@ export const api = {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+      }),
+    regenerateTitles: (id: string) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}/regenerate-titles`, {
+        method: 'POST',
+      }),
+    applySmartCrop: (id: string, smartCropMode: SmartCropMode) =>
+      request<{ clip: Clip }>(`/api/v1/clips/${id}/smart-crop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ smartCropMode }),
       }),
     detectSplitScreen: (
       id: string,

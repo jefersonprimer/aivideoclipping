@@ -9,6 +9,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
@@ -22,6 +23,7 @@ import {
   type Clip,
   type FramingMode,
   type MediaFile,
+  type SmartCropMode,
   type SplitPersonSettings,
   type SplitScreenConfig,
   type SmartLayoutConfig,
@@ -32,6 +34,14 @@ import {
   type TranscriptSegment,
   type TranscriptWord,
 } from '../../types/studio';
+
+const SMART_CROP_MODES: Array<{ id: SmartCropMode; label: string }> = [
+  { id: 'smart_dynamic', label: 'Smart Dynamic Crop' },
+  { id: 'single_speaker', label: 'Single Speaker' },
+  { id: 'multiple_speakers', label: 'Multiple Speakers' },
+  { id: 'active_speaker', label: 'Active Speaker' },
+  { id: 'manual', label: 'Manual Crop' },
+];
 
 function createDefaultSplitScreen(): SplitScreenConfig {
   return {
@@ -183,10 +193,13 @@ export function ClipEditorView({
 
   // Editable clip state
   const [title, setTitle] = useState('');
+  const [titleSuggestions, setTitleSuggestions] = useState<string[]>([]);
+  const [selectedTitleIndex, setSelectedTitleIndex] = useState(0);
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(10);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
   const [framingMode, setFramingMode] = useState<FramingMode>('center');
+  const [smartCropMode, setSmartCropMode] = useState<SmartCropMode>('smart_dynamic');
   const [cropOffsetX, setCropOffsetX] = useState(0.5);
   const [splitScreen, setSplitScreen] = useState<SplitScreenConfig>(
     createDefaultSplitScreen
@@ -210,6 +223,8 @@ export function ClipEditorView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [detectingSplit, setDetectingSplit] = useState(false);
+  const [regeneratingTitles, setRegeneratingTitles] = useState(false);
+  const [applyingSmartCrop, setApplyingSmartCrop] = useState(false);
   const [selectingCamera, setSelectingCamera] = useState(false);
 
   // Player & Timeline state
@@ -234,10 +249,21 @@ export function ClipEditorView({
       setSegments(data.transcript?.segments ?? []);
 
       setTitle(data.clip.title);
+      setTitleSuggestions(data.clip.longVideo?.titleSuggestions ?? []);
+      setSelectedTitleIndex(data.clip.longVideo?.selectedTitleIndex ?? 0);
       setStartTime(data.clip.startTime);
       setEndTime(data.clip.endTime);
       setAspectRatio(data.clip.aspectRatio);
       setFramingMode(data.clip.framingMode);
+      setSmartCropMode(
+        data.clip.smartCropMode ??
+          data.clip.longVideo?.smartCropMode ??
+          (data.clip.framingMode === 'split_screen'
+            ? 'multiple_speakers'
+            : data.clip.framingMode === 'smart_layout'
+              ? 'smart_dynamic'
+              : 'manual')
+      );
       setCropOffsetX(data.clip.cropOffsetX);
       setSplitScreen(data.clip.splitScreen ?? createDefaultSplitScreen());
       setSmartLayout(data.clip.smartLayout ?? {
@@ -443,6 +469,51 @@ export function ClipEditorView({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
 
+  const handleRegenerateTitles = async () => {
+    if (!clip) return;
+    setRegeneratingTitles(true);
+    setError(null);
+    try {
+      const { clip: updated } = await api.clips.regenerateTitles(clip.id);
+      setClip(updated);
+      setTitle(updated.title);
+      setTitleSuggestions(updated.longVideo?.titleSuggestions ?? [updated.title]);
+      setSelectedTitleIndex(updated.longVideo?.selectedTitleIndex ?? 0);
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao regenerar sugestões de título.'
+      );
+    } finally {
+      setRegeneratingTitles(false);
+    }
+  };
+
+  const handleApplySmartCrop = async (nextMode: SmartCropMode) => {
+    if (!clip) return;
+    setSmartCropMode(nextMode);
+    setApplyingSmartCrop(true);
+    setError(null);
+    try {
+      const { clip: updated } = await api.clips.applySmartCrop(clip.id, nextMode);
+      setClip(updated);
+      setSmartCropMode(updated.smartCropMode ?? nextMode);
+      setFramingMode(updated.framingMode);
+      setAspectRatio(updated.aspectRatio);
+      setCropOffsetX(updated.cropOffsetX);
+      if (updated.splitScreen) setSplitScreen(updated.splitScreen);
+      if (updated.smartLayout) setSmartLayout(updated.smartLayout);
+      setPreviewMode('live');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao aplicar Smart Crop.'
+      );
+    } finally {
+      setApplyingSmartCrop(false);
+    }
+  };
+
   const handleSave = async (): Promise<Clip | null> => {
     if (!clip) return null;
     setSaving(true);
@@ -451,8 +522,17 @@ export function ClipEditorView({
       if (transcript) {
         await api.projects.updateTranscript(clip.projectId, segments);
       }
+      const nextSuggestions =
+        titleSuggestions.length > 0
+          ? titleSuggestions.map((item, idx) =>
+              idx === selectedTitleIndex && title.trim() ? title.trim() : item
+            )
+          : undefined;
       const { clip: updated } = await api.clips.update(clip.id, {
         title,
+        selectedTitleIndex: nextSuggestions ? selectedTitleIndex : undefined,
+        titleSuggestions: nextSuggestions,
+        smartCropMode,
         startTime,
         endTime,
         aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
@@ -463,6 +543,10 @@ export function ClipEditorView({
         subtitleStyle,
       });
       setClip(updated);
+      if (updated.longVideo?.titleSuggestions) {
+        setTitleSuggestions(updated.longVideo.titleSuggestions);
+        setSelectedTitleIndex(updated.longVideo.selectedTitleIndex ?? 0);
+      }
       if (updated.splitScreen) {
         setSplitScreen(updated.splitScreen);
       }
@@ -735,22 +819,72 @@ export function ClipEditorView({
                 (() => {
                   const relative = Math.max(0, currentTime - startTime);
                   const interval = smartLayout.intervals.find((item) => relative >= item.start && relative < item.end);
-                  const full = interval?.mode === 'camera_full';
-                  const contentRegion = { x: 0, y: 0, width: 1, height: 1 };
-                  return <div className="flex h-full w-full flex-col cursor-pointer" onClick={togglePlay}>
-                    <div className={`relative w-full overflow-hidden bg-black ${full ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
-                      <video ref={videoRef} src={`/api/v1/media/${media.id}/stream`}
-                        onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
-                        onPlay={() => { setIsPlaying(true); if (!full && bottomVideoRef.current && videoRef.current) { bottomVideoRef.current.currentTime = videoRef.current.currentTime; void bottomVideoRef.current.play().catch(() => undefined); } }}
-                        onPause={() => { setIsPlaying(false); bottomVideoRef.current?.pause(); }} onTimeUpdate={handleTimeUpdate}
-                        style={computeSmartRegionStyle(smartLayout.camera, media.width, media.height, full ? 1080 / 1920 : 1080 / 720)} />
+                  const mode = interval?.mode ?? 'stacked';
+                  const fullCam = mode === 'camera_full';
+                  const fullGameplay = mode === 'gameplay_full';
+                  const fx = interval?.focus?.x ?? 0.5;
+                  const fy = interval?.focus?.y ?? 0.5;
+                  const gpWidth = Math.min(1, (media.height * 9) / (16 * Math.max(1, media.width)));
+                  const focusRegion = {
+                    x: Math.max(0, Math.min(1 - gpWidth, fx - gpWidth / 2)),
+                    y: Math.max(0, Math.min(0.2, fy - 0.5)),
+                    width: gpWidth,
+                    height: 1,
+                  };
+                  const stackedContentRegion = {
+                    x: Math.max(0, Math.min(0.35, fx - 0.325)),
+                    y: 0,
+                    width: 0.65,
+                    height: 1,
+                  };
+                  return (
+                    <div className="flex h-full w-full flex-col cursor-pointer" onClick={togglePlay}>
+                      {fullGameplay ? (
+                        <div className="relative h-full w-full overflow-hidden bg-black">
+                          <video
+                            ref={videoRef}
+                            src={`/api/v1/media/${media.id}/stream`}
+                            onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                            onPlay={() => setIsPlaying(true)}
+                            onPause={() => setIsPlaying(false)}
+                            onTimeUpdate={handleTimeUpdate}
+                            style={computeSmartRegionStyle(focusRegion, media.width, media.height, 1080 / 1920)}
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <div className={`relative w-full overflow-hidden bg-black ${fullCam ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
+                            <video
+                              ref={videoRef}
+                              src={`/api/v1/media/${media.id}/stream`}
+                              onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                              onPlay={() => {
+                                setIsPlaying(true);
+                                if (!fullCam && bottomVideoRef.current && videoRef.current) {
+                                  bottomVideoRef.current.currentTime = videoRef.current.currentTime;
+                                  void bottomVideoRef.current.play().catch(() => undefined);
+                                }
+                              }}
+                              onPause={() => { setIsPlaying(false); bottomVideoRef.current?.pause(); }}
+                              onTimeUpdate={handleTimeUpdate}
+                              style={computeSmartRegionStyle(smartLayout.camera, media.width, media.height, fullCam ? 1080 / 1920 : 1080 / 720)}
+                            />
+                          </div>
+                          {!fullCam && (
+                            <div className="relative h-[62.5%] w-full overflow-hidden bg-black">
+                              <video
+                                ref={bottomVideoRef}
+                                muted
+                                src={`/api/v1/media/${media.id}/stream`}
+                                onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                                style={computeSmartRegionStyle(stackedContentRegion, media.width, media.height, 1080 / 1200)}
+                              />
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
-                    {!full && <div className="relative h-[62.5%] w-full overflow-hidden bg-black">
-                      <video ref={bottomVideoRef} muted src={`/api/v1/media/${media.id}/stream`}
-                        onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
-                        style={computeSmartRegionStyle(contentRegion, media.width, media.height, 1080 / 1200)} />
-                    </div>}
-                  </div>;
+                  );
                 })()
               ) : framingMode === 'split_screen' ? (
                 <>
@@ -1068,16 +1202,76 @@ export function ClipEditorView({
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
             {inspectorTab === 'trim' && (
               <>
-                <div>
-                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                    Título do corte
-                  </label>
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-zinc-400">
+                      Título do corte
+                    </label>
+                    <button
+                      type="button"
+                      disabled={regeneratingTitles}
+                      onClick={() => void handleRegenerateTitles()}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 disabled:opacity-50"
+                    >
+                      {regeneratingTitles ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3" />
+                      )}
+                      {titleSuggestions.length > 0
+                        ? 'Regenerar 3 títulos'
+                        : 'Sugerir 3 títulos'}
+                    </button>
+                  </div>
                   <input
                     type="text"
                     value={title}
-                    onChange={(e) => setTitle(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTitle(val);
+                      if (titleSuggestions.length > 0) {
+                        setTitleSuggestions((prev) =>
+                          prev.map((item, idx) =>
+                            idx === selectedTitleIndex ? val : item
+                          )
+                        );
+                      }
+                    }}
                     className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
                   />
+
+                  {titleSuggestions.length > 0 && (
+                    <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-[#09090B] p-2.5">
+                      <span className="block text-[11px] font-medium text-zinc-400">
+                        3 sugestões de título (clique para selecionar)
+                      </span>
+                      <div className="space-y-1">
+                        {titleSuggestions.map((suggestion, idx) => {
+                          const active = idx === selectedTitleIndex;
+                          return (
+                            <button
+                              key={`${idx}-${suggestion}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedTitleIndex(idx);
+                                setTitle(suggestion);
+                              }}
+                              className={`flex w-full items-start gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                active
+                                  ? 'bg-indigo-500/20 text-indigo-100 border border-indigo-500/40'
+                                  : 'text-zinc-300 hover:bg-zinc-900 border border-transparent'
+                              }`}
+                            >
+                              <span className="font-mono text-[10px] text-zinc-500 pt-0.5 shrink-0">
+                                #{idx + 1}
+                              </span>
+                              <span className="leading-snug">{suggestion}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -1161,11 +1355,38 @@ export function ClipEditorView({
                   <label className="block text-xs font-medium text-zinc-400 mb-1.5">
                     Enquadramento
                   </label>
+                  <div className="mb-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>Smart Crop (IA)</span>
+                      {applyingSmartCrop && (
+                        <span className="inline-flex items-center gap-1 text-indigo-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Ajustando...
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      value={smartCropMode}
+                      disabled={applyingSmartCrop}
+                      onChange={(e) =>
+                        void handleApplySmartCrop(e.target.value as SmartCropMode)
+                      }
+                      className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none cursor-pointer disabled:opacity-60"
+                    >
+                      {SMART_CROP_MODES.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => {
                         setFramingMode('center');
+                        setSmartCropMode('manual');
                         setCropOffsetX(0.5);
                       }}
                       className={`rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
@@ -1178,7 +1399,10 @@ export function ClipEditorView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setFramingMode('manual')}
+                      onClick={() => {
+                        setFramingMode('manual');
+                        setSmartCropMode('manual');
+                      }}
                       className={`rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         framingMode === 'manual'
                           ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
@@ -1191,6 +1415,7 @@ export function ClipEditorView({
                       type="button"
                       onClick={() => {
                         setFramingMode('split_screen');
+                        setSmartCropMode('multiple_speakers');
                         setAspectRatio('9:16');
                         if (!splitScreen.autoDetected && !detectingSplit) {
                           void handleDetectSplitScreen();
@@ -1206,7 +1431,11 @@ export function ClipEditorView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => { setFramingMode('smart_layout'); setAspectRatio('9:16'); }}
+                      onClick={() => {
+                        setFramingMode('smart_layout');
+                        setSmartCropMode('smart_dynamic');
+                        setAspectRatio('9:16');
+                      }}
                       className={`rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         framingMode === 'smart_layout' ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300' : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
                       }`}
@@ -1451,9 +1680,11 @@ export function ClipEditorView({
                         {smartLayout.intervals.map((interval, index) => (
                           <div key={`${interval.start}-${index}`} className="flex items-center gap-1.5 text-[10px]">
                             <span className="w-20 font-mono text-zinc-500">{formatTimecode(interval.start)}–{formatTimecode(interval.end)}</span>
-                            <select value={interval.mode} onChange={(event) => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: event.target.value as 'stacked' | 'camera_full' } : item) }))}
+                            <select value={interval.mode} onChange={(event) => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: event.target.value as 'stacked' | 'camera_full' | 'gameplay_full' } : item) }))}
                               className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-zinc-300">
-                              <option value="stacked">Webcam + conteúdo</option><option value="camera_full">Criador em tela cheia</option>
+                              <option value="stacked">Webcam + conteúdo</option>
+                              <option value="gameplay_full">Gameplay em tela cheia</option>
+                              <option value="camera_full">Criador em tela cheia</option>
                             </select>
                             <button type="button" title="Usar webcam + conteúdo neste trecho" onClick={() => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: 'stacked' } : item) }))} className="px-1 text-zinc-500 hover:text-zinc-200">↺</button>
                           </div>
@@ -1469,11 +1700,29 @@ export function ClipEditorView({
                   )}
                 </div>
 
-                <div className="rounded-lg border border-zinc-800/80 bg-[#09090B] p-3.5 text-xs text-zinc-400 space-y-1">
+                <div className="rounded-lg border border-zinc-800/80 bg-[#09090B] p-3.5 text-xs text-zinc-400 space-y-2">
                   <p className="font-medium text-zinc-200">
-                    Justificativa da seleção ({clip.score}/100)
+                    Justificativa da seleção ({clip.longVideo?.viralityScore ?? clip.gaming?.viralityScore ?? clip.score}/100)
                   </p>
                   <p className="leading-relaxed">{clip.reason}</p>
+                  {clip.longVideo?.summary && (
+                    <p className="text-[11px] leading-relaxed text-zinc-400">
+                      Resumo: {clip.longVideo.summary}
+                    </p>
+                  )}
+                  {(clip.longVideo?.hashtags?.length || clip.gaming?.hashtags?.length) ? (
+                    <p className="font-mono text-[11px] text-zinc-500">
+                      {(clip.longVideo?.hashtags ?? clip.gaming?.hashtags ?? []).join(' ')}
+                    </p>
+                  ) : null}
+                  {clip.longVideo?.keywords?.length ? (
+                    <p className="text-[11px] text-zinc-500">
+                      Palavras-chave: {clip.longVideo.keywords.join(' · ')}
+                    </p>
+                  ) : null}
+                  <p className="text-[10px] text-zinc-500 pt-0.5">
+                    Estimativa multimodal baseada em ganchos, áudio, fala e dinamismo visual — não garante viralização.
+                  </p>
                 </div>
               </>
             )}
@@ -1618,6 +1867,39 @@ export function ClipEditorView({
                         }`}
                       >
                         {pos.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">
+                    Animação da legenda
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'pop', label: 'Pop' },
+                        { id: 'fade', label: 'Fade' },
+                        { id: 'none', label: 'Nenhuma' },
+                      ] as const
+                    ).map((anim) => (
+                      <button
+                        key={anim.id}
+                        type="button"
+                        onClick={() =>
+                          setSubtitleStyle((s) => ({
+                            ...s,
+                            animation: anim.id,
+                          }))
+                        }
+                        className={`rounded-lg border py-1.5 text-xs font-medium transition-colors ${
+                          (subtitleStyle.animation ?? 'pop') === anim.id
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                            : 'border-zinc-800 bg-[#09090B] text-zinc-400'
+                        }`}
+                      >
+                        {anim.label}
                       </button>
                     ))}
                   </div>

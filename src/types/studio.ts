@@ -12,17 +12,138 @@ export type JobStatus =
 export type AspectRatio = '9:16' | '16:9' | '1:1';
 export type FramingMode = 'center' | 'manual' | 'split_screen' | 'smart_layout';
 
+export type GamingMomentCategory =
+  | 'clutch'
+  | 'funny'
+  | 'rage'
+  | 'reaction'
+  | 'epic'
+  | 'interesting';
+
+export type GamingVerticalLayout =
+  | 'smart_dynamic'
+  | 'facecam_gameplay'
+  | 'gameplay_full'
+  | 'facecam_full';
+
+export type GamingContentType =
+  | 'gameplay_with_facecam'
+  | 'gameplay_only'
+  | 'react_stream'
+  | 'talking_stream';
+
+export type GamingDurationPreset = 'auto' | '15-30' | '30-45' | '45-60' | '60-90';
+export type GamingIntensity = 'low' | 'medium' | 'high';
+export type GamingFacecamMode = 'auto' | 'always' | 'off';
+
+export interface GamingConfig {
+  enabled: boolean;
+  durationPreset: GamingDurationPreset;
+  verticalLayout: GamingVerticalLayout;
+  intensity: GamingIntensity;
+  categories: GamingMomentCategory[];
+  useFacecam: GamingFacecamMode;
+  autoDynamicLayout: boolean;
+}
+
+export interface GamingClipMetadata {
+  category: GamingMomentCategory;
+  viralityScore: number;
+  viralityTier: 'excelente' | 'alto' | 'bom' | 'moderado';
+  description: string;
+  hashtags: string[];
+  contentType: GamingContentType;
+  layoutMode: GamingVerticalLayout;
+  audioPeakDb?: number;
+  visualMotionScore?: number;
+  facecamReactionScore?: number;
+}
+
+export interface SmartLayoutFocusRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface SmartLayoutInterval {
   start: number;
   end: number;
-  mode: 'stacked' | 'camera_full';
+  mode: 'stacked' | 'camera_full' | 'gameplay_full';
   confidence?: number;
+  focus?: SmartLayoutFocusRegion;
 }
 
 export interface SmartLayoutConfig {
   camera: { x: number; y: number; width: number; height: number };
   intervals: SmartLayoutInterval[];
   autoDetected: boolean;
+  facecamDetected?: boolean;
+  facecamConfidence?: number;
+  contentType?: GamingContentType | LongVideoContentType;
+}
+
+export type LongVideoContentType =
+  | 'podcast'
+  | 'interview'
+  | 'react'
+  | 'live'
+  | 'conversation'
+  | 'opinion'
+  | 'documentary'
+  | 'educational'
+  | 'entertainment'
+  | 'gameplay'
+  | 'lecture'
+  | 'visual';
+
+export type LongVideoMomentCategory =
+  | 'interesting'
+  | 'funny'
+  | 'controversial'
+  | 'emotional'
+  | 'educational'
+  | 'storytelling'
+  | 'epic';
+
+export type LongVideoDurationPreset =
+  | 'auto'
+  | '15-30'
+  | '30-45'
+  | '45-60'
+  | '60-90'
+  | '90-180';
+
+export type SmartCropMode =
+  | 'single_speaker'
+  | 'multiple_speakers'
+  | 'active_speaker'
+  | 'smart_dynamic'
+  | 'manual';
+
+export interface LongVideoConfig {
+  enabled: boolean;
+  autoMode: boolean;
+  durationPreset: LongVideoDurationPreset;
+  categories: LongVideoMomentCategory[];
+  intensity: 'low' | 'medium' | 'high';
+  smartCropMode: SmartCropMode;
+  generateTitles: boolean;
+}
+
+export interface LongVideoClipMetadata {
+  category: LongVideoMomentCategory;
+  viralityScore: number;
+  viralityTier: 'excelente' | 'alto' | 'bom' | 'moderado';
+  hookScore: number;
+  contentType: LongVideoContentType;
+  smartCropMode: SmartCropMode;
+  titleSuggestions: string[];
+  selectedTitleIndex: number;
+  summary: string;
+  description: string;
+  hashtags: string[];
+  keywords: string[];
 }
 export type SubtitlePosition = 'top' | 'middle' | 'bottom';
 export type SubtitlePresetId =
@@ -95,6 +216,7 @@ export interface SubtitleStyle {
   position: SubtitlePosition;
   wordHighlight: boolean;
   uppercase: boolean;
+  animation?: 'none' | 'pop' | 'fade';
 }
 
 export interface TranscriptWord {
@@ -157,6 +279,9 @@ export interface Clip {
   cropOffsetX: number;
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
+  smartCropMode?: SmartCropMode;
+  gaming?: GamingClipMetadata;
+  longVideo?: LongVideoClipMetadata;
   autoHook?: AutoHookConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
@@ -234,6 +359,7 @@ export const SUBTITLE_PRESETS: SubtitlePreset[] = [
       position: 'bottom',
       wordHighlight: true,
       uppercase: true,
+      animation: 'pop',
     },
   },
   {
@@ -253,6 +379,7 @@ export const SUBTITLE_PRESETS: SubtitlePreset[] = [
       position: 'bottom',
       wordHighlight: true,
       uppercase: false,
+      animation: 'fade',
     },
   },
   {
@@ -291,6 +418,7 @@ export const SUBTITLE_PRESETS: SubtitlePreset[] = [
       position: 'bottom',
       wordHighlight: false,
       uppercase: false,
+      animation: 'none',
     },
   },
 ];

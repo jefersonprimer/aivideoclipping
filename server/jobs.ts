@@ -7,7 +7,6 @@ import {
   analyzeAudioEnergyForClips,
   analyzeTranscriptForClips,
   synthesizeSpeechDub,
-  transcribeAudioWithTimestamps,
   translateSegmentsForClip,
 } from './ai.ts';
 import {
@@ -19,15 +18,32 @@ import {
 } from './ffmpeg.ts';
 import { detectSplitScreenTracks } from './splitScreen.ts';
 import { analyzeAdaptiveFraming, type AdaptiveFramingPlan } from './adaptiveFraming.ts';
-import { localSpeakerProvider, WorkerUnavailableError } from './providers.ts';
+import { localSpeakerProvider } from './providers.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './smartLayout.ts';
+import {
+  applySpeakerLabelsToSegments,
+  transcribeMediaRangeWithCache,
+} from './core/AudioTranscriptionService.ts';
+import { analyzeGamingContent } from './gaming/GamingContentAnalyzer.ts';
+import { rankGamingMoments } from './gaming/GamingMomentRanker.ts';
+import { generateGamingClipBoundaries } from './gaming/GamingClipGenerator.ts';
+import { generateGamingMetadata } from './gaming/GamingMetadataGenerator.ts';
+import { buildSmartGamingLayout } from './gaming/SmartGamingLayout.ts';
+import { generateLongVideoCandidates } from './longvideo/ClipGenerationService.ts';
 import { db, storage } from './storage.ts';
 import type {
+  AspectRatio,
   Clip,
+  FramingMode,
+  GamingClipMetadata,
+  LongVideoClipMetadata,
   MediaFile,
   ProcessOptions,
   ProcessingJob,
   Project,
+  SmartCropMode,
+  SmartLayoutConfig,
+  SplitScreenConfig,
   Transcript,
   TranscriptSegment,
 } from './types.ts';
@@ -105,6 +121,23 @@ function updateJob(
   Object.assign(job, patch);
   db.commit();
   jobEmitter.emit(`job:${job.id}`, { ...job });
+  const cpRel = path.join('job_checkpoints', job.projectId, `${job.id}.json`);
+  void storage
+    .saveBuffer(
+      cpRel,
+      Buffer.from(
+        JSON.stringify({
+          jobId: job.id,
+          projectId: job.projectId,
+          status: job.status,
+          progress: job.progress,
+          message: job.message,
+          updatedAt: new Date().toISOString(),
+        }),
+        'utf-8'
+      )
+    )
+    .catch(() => undefined);
   return job;
 }
 
@@ -206,7 +239,9 @@ async function runPipeline(
     const sourceEndTime = Math.max(sourceStartTime + 2, Math.min(media.durationSec, options.sourceEndTime ?? media.durationSec));
     const sourceDuration = Math.max(2, sourceEndTime - sourceStartTime);
 
-    let transcript: Transcript | undefined;
+    let transcript: Transcript | undefined = state.transcripts.find(
+      (t) => t.projectId === project.id && t.mediaId === media.id
+    );
     let usedAudioEnergyFallback = false;
     let candidates: Array<{
       start: number;
@@ -214,9 +249,204 @@ async function runPipeline(
       title: string;
       reason: string;
       score: number;
+      aspectRatio?: AspectRatio;
+      framingMode?: FramingMode;
+      cropOffsetX?: number;
+      smartCropMode?: SmartCropMode;
+      splitScreen?: SplitScreenConfig;
+      smartLayout?: SmartLayoutConfig;
+      gaming?: GamingClipMetadata;
+      longVideo?: LongVideoClipMetadata;
     }> = [];
 
-    if (!media.hasAudio) {
+    const isGamingMode = Boolean(options.gaming?.enabled);
+    const isLongVideoMode = !isGamingMode && Boolean(options.longVideo?.enabled);
+
+    if (media.hasAudio) {
+      const txResult = await withStageMetrics(job.id, 'transcrição / cache compartilhado', () =>
+        transcribeMediaRangeWithCache({
+          projectId: project.id,
+          mediaId: media.id,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+          language: project.language || 'pt-BR',
+          startTime: sourceStartTime,
+          endTime: sourceEndTime,
+          onStatus: (progress, message) => {
+            updateJob(job, { status: 'transcribing', progress, message });
+          },
+        })
+      );
+      transcript = txResult.transcript;
+
+      if (txResult.workerOffline) {
+        if (isGamingMode || isLongVideoMode) {
+          console.warn(
+            `[${isGamingMode ? 'gaming' : 'longvideo'}] Worker de transcrição offline; prosseguindo com análise multimodal audiovisual.`
+          );
+        } else {
+          usedAudioEnergyFallback = true;
+          updateJob(job, {
+            status: 'analyzing',
+            progress: 56,
+            message: 'Worker de transcrição offline. Analisando picos de energia do áudio...',
+          });
+          const fallbackAudioPath = storage.getFilePath(
+            path.join('audio', project.id, `.fallback-${crypto.randomUUID()}.mp3`)
+          );
+          try {
+            await extractAudio(originalPath, fallbackAudioPath, sourceStartTime, sourceDuration);
+            const energyCandidates = await withStageMetrics(job.id, 'analisar energia do áudio / ffmpeg', () =>
+              analyzeAudioEnergyForClips(fallbackAudioPath, sourceDuration, {
+                targetClips: options.targetClips,
+                minDurationSec: options.minDurationSec,
+                maxDurationSec: options.maxDurationSec,
+              })
+            );
+            candidates = energyCandidates
+              .map((item) => ({
+                ...item,
+                start: Number((item.start + sourceStartTime).toFixed(2)),
+                end: Number((item.end + sourceStartTime).toFixed(2)),
+              }))
+              .filter(
+                (item) =>
+                  item.start >= sourceStartTime &&
+                  item.end <= sourceEndTime &&
+                  item.end > item.start
+              );
+          } finally {
+            await fs.promises.unlink(fallbackAudioPath).catch(() => undefined);
+          }
+        }
+      }
+    }
+
+    checkCancelled(job.id);
+
+    const selectedSegments = (transcript?.segments ?? [])
+      .filter((segment) => segment.end > sourceStartTime && segment.start < sourceEndTime)
+      .map((segment) => {
+        const start = Math.max(sourceStartTime, segment.start);
+        const end = Math.min(sourceEndTime, segment.end);
+        return {
+          ...segment,
+          start: start - sourceStartTime,
+          end: end - sourceStartTime,
+          words: segment.words
+            .filter((word) => word.end > sourceStartTime && word.start < sourceEndTime)
+            .map((word) => ({
+              ...word,
+              start: Math.max(sourceStartTime, word.start) - sourceStartTime,
+              end: Math.min(sourceEndTime, word.end) - sourceStartTime,
+            })),
+        };
+      });
+
+    if (isGamingMode && options.gaming) {
+      updateJob(job, {
+        status: 'analyzing',
+        progress: 52,
+        message: 'Executando análise multimodal Gaming (áudio, facecam e gameplay)...',
+      });
+
+      const gamingConfig = options.gaming;
+      const gamingAnalysis = await withStageMetrics(job.id, 'analisar conteúdo gaming multimodal', () =>
+        analyzeGamingContent({
+          projectId: project.id,
+          mediaId: media.id,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+          startTime: sourceStartTime,
+          endTime: sourceEndTime,
+          segments: selectedSegments,
+          useFacecamMode: gamingConfig.useFacecam,
+        })
+      );
+
+      checkCancelled(job.id);
+
+      const ranked = rankGamingMoments(gamingAnalysis, selectedSegments, {
+        categories: gamingConfig.categories,
+        intensity: gamingConfig.intensity,
+        momentsPrompt: options.momentsPrompt,
+      });
+
+      const selectedGaming = generateGamingClipBoundaries(
+        gamingAnalysis,
+        ranked,
+        selectedSegments,
+        {
+          targetClips: options.targetClips,
+          durationPreset: gamingConfig.durationPreset,
+          minDurationSec: options.minDurationSec,
+          maxDurationSec: options.maxDurationSec,
+          intensity: gamingConfig.intensity,
+        }
+      );
+
+      for (let i = 0; i < selectedGaming.length; i++) {
+        const sel = selectedGaming[i];
+        const absStart = Number((sel.start + sourceStartTime).toFixed(2));
+        const absEnd = Number((sel.end + sourceStartTime).toFixed(2));
+        const meta = await generateGamingMetadata(sel, i, gamingAnalysis.contentType);
+        const layout = buildSmartGamingLayout({
+          analysis: gamingAnalysis,
+          clipStart: absStart,
+          clipEnd: absEnd,
+          gamingConfig,
+          segments: transcript?.segments ?? [],
+        });
+
+        candidates.push({
+          start: absStart,
+          end: absEnd,
+          title: meta.title,
+          reason: meta.reason,
+          score: sel.viralityScore,
+          gaming: {
+            category: sel.category,
+            viralityScore: sel.viralityScore,
+            viralityTier: sel.viralityTier,
+            description: meta.description,
+            hashtags: meta.hashtags,
+            contentType: gamingAnalysis.contentType,
+            layoutMode: layout.effectiveLayoutMode,
+            audioPeakDb: sel.audioPeakDb,
+            visualMotionScore: sel.visualMotionScore,
+            facecamReactionScore: sel.facecamReactionScore,
+          },
+          smartLayout: layout.smartLayout,
+        });
+      }
+    } else if (isLongVideoMode && options.longVideo) {
+      updateJob(job, {
+        status: 'analyzing',
+        progress: 54,
+        message: 'Analisando ganchos, contexto, áudio e cenas em todo o vídeo...',
+      });
+
+      const result = await withStageMetrics(job.id, 'analisar e gerar cortes Clip Long Video', () =>
+        generateLongVideoCandidates({
+          projectId: project.id,
+          mediaId: media.id,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+          sourceStartTime,
+          sourceEndTime,
+          segments: selectedSegments,
+          allTranscriptSegments: transcript?.segments ?? [],
+          targetClips: options.targetClips,
+          minDurationSec: options.minDurationSec,
+          maxDurationSec: options.maxDurationSec,
+          fallbackAspectRatio: options.aspectRatio,
+          momentsPrompt: options.momentsPrompt,
+          config: options.longVideo!,
+        })
+      );
+
+      candidates = result.candidates;
+    } else if (!media.hasAudio) {
       updateJob(job, {
         status: 'analyzing',
         progress: 45,
@@ -258,166 +488,33 @@ async function runPipeline(
           score: 70,
         });
       }
-    } else {
-      // Check if we already have a transcript for this media file
-      transcript = state.transcripts.find(
-        (t) => t.projectId === project.id && t.mediaId === media.id
-      );
+    } else if (!usedAudioEnergyFallback) {
+      updateJob(job, {
+        status: 'analyzing',
+        progress: 56,
+        message: 'Identificando os melhores momentos com gancho e conclusão...',
+      });
 
-      const rangeAlreadyTranscribed = Boolean(transcript && (
-        !transcript.coverage || transcript.coverage.some((range) => range.start <= sourceStartTime && range.end >= sourceEndTime)
+      if (!transcript) {
+        throw new Error('Transcrição indisponível para o trecho selecionado.');
+      }
+
+      const selectedCandidates = await withStageMetrics(job.id, 'selecionar momentos no trecho', () => analyzeTranscriptForClips(
+        selectedSegments,
+        sourceDuration,
+        {
+          targetClips: options.targetClips,
+          minDurationSec: options.minDurationSec,
+          maxDurationSec: options.maxDurationSec,
+          language: project.language || 'pt-BR',
+          prompt: options.momentsPrompt,
+        }
       ));
-
-      if (!rangeAlreadyTranscribed) {
-        updateJob(job, {
-          status: 'transcribing',
-          progress: 22,
-          message: `Extraindo áudio do trecho ${sourceStartTime.toFixed(0)}s–${sourceEndTime.toFixed(0)}s...`,
-        });
-        const rangeAudioPath = storage.getFilePath(path.join('audio', project.id, `.range-${crypto.randomUUID()}.mp3`));
-        try {
-          await withStageMetrics(job.id, 'extrair áudio selecionado / ffmpeg', () =>
-            extractAudio(originalPath, rangeAudioPath, sourceStartTime, sourceDuration)
-          );
-          checkCancelled(job.id);
-          updateJob(job, {
-            status: 'transcribing', progress: 38,
-            message: `Transcrevendo o trecho selecionado (${Math.round(sourceDuration)}s)...`,
-          });
-          let localSegments: TranscriptSegment[] | null = null;
-          try {
-            localSegments = await withStageMetrics(job.id, 'transcrever trecho / faster-whisper', () =>
-              transcribeAudioWithTimestamps(rangeAudioPath, project.language || 'pt-BR', sourceDuration)
-            );
-          } catch (error) {
-            if (!(error instanceof WorkerUnavailableError)) {
-              throw error;
-            }
-            usedAudioEnergyFallback = true;
-            console.warn('[ai] Worker de transcrição indisponível; usando análise por energia de áudio:', error.message);
-            checkCancelled(job.id);
-            updateJob(job, {
-              status: 'analyzing',
-              progress: 56,
-              message: 'Worker de transcrição offline. Analisando picos de energia do áudio...',
-            });
-            const energyCandidates = await withStageMetrics(job.id, 'analisar energia do áudio / ffmpeg', () =>
-              analyzeAudioEnergyForClips(rangeAudioPath, sourceDuration, {
-                targetClips: options.targetClips,
-                minDurationSec: options.minDurationSec,
-                maxDurationSec: options.maxDurationSec,
-              })
-            );
-            candidates = energyCandidates.map((item) => ({
-              ...item,
-              start: Number((item.start + sourceStartTime).toFixed(2)),
-              end: Number((item.end + sourceStartTime).toFixed(2)),
-            })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
-          }
-
-          if (localSegments) {
-            const segments = localSegments.map((segment) => ({
-              ...segment,
-              id: `seg-${crypto.randomUUID().slice(0, 8)}`,
-              start: segment.start + sourceStartTime,
-              end: segment.end + sourceStartTime,
-              words: segment.words.map((word) => ({ ...word, start: word.start + sourceStartTime, end: word.end + sourceStartTime })),
-            }));
-
-            if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true') {
-              try {
-                const localTurns = await withStageMetrics(job.id, 'diarização trecho / pyannote', () => localSpeakerProvider.diarize(rangeAudioPath));
-                applySpeakerLabels(segments, localTurns.map((turn) => ({ ...turn, start: turn.start + sourceStartTime, end: turn.end + sourceStartTime })));
-              } catch (error) {
-                console.warn('Diarização local ignorada:', error instanceof Error ? error.message : error);
-              }
-            }
-
-            const keptSegments = (transcript?.segments ?? []).filter((segment) => segment.end <= sourceStartTime || segment.start >= sourceEndTime);
-            const coverage = [...(transcript?.coverage ?? []), { start: sourceStartTime, end: sourceEndTime }]
-              .sort((a, b) => a.start - b.start)
-              .reduce<Array<{ start: number; end: number }>>((merged, range) => {
-                const last = merged[merged.length - 1];
-                if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
-                else merged.push({ ...range });
-                return merged;
-              }, []);
-            const now = new Date().toISOString();
-            transcript = {
-              id: transcript?.id ?? `tr-${crypto.randomUUID().slice(0, 8)}`,
-              projectId: project.id, mediaId: media.id,
-              language: project.language || 'pt-BR',
-              segments: [...keptSegments, ...segments].sort((a, b) => a.start - b.start),
-              coverage,
-              createdAt: transcript?.createdAt ?? now,
-              updatedAt: now,
-            };
-            const existingIndex = state.transcripts.findIndex((item) => item.projectId === project.id && item.mediaId === media.id);
-            if (existingIndex >= 0) state.transcripts[existingIndex] = transcript;
-            else state.transcripts.push(transcript);
-            const transcriptRelPath = path.join('transcripts', project.id, 'transcript.json');
-            await storage.saveBuffer(transcriptRelPath, Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8'));
-            db.commit();
-          }
-        } finally {
-          await fs.promises.unlink(rangeAudioPath).catch(() => undefined);
-        }
-      } else {
-        updateJob(job, {
-          status: 'transcribing',
-          progress: 45,
-          message: 'Reutilizando transcrição existente do vídeo...',
-        });
-      }
-
-      checkCancelled(job.id);
-
-      if (!usedAudioEnergyFallback) {
-        updateJob(job, {
-          status: 'analyzing',
-          progress: 56,
-          message: 'Identificando os melhores momentos com gancho e conclusão...',
-        });
-
-        if (!transcript) {
-          throw new Error('Transcrição indisponível para o trecho selecionado.');
-        }
-
-        const selectedSegments = transcript.segments
-          .filter((segment) => segment.end > sourceStartTime && segment.start < sourceEndTime)
-          .map((segment) => {
-            const start = Math.max(sourceStartTime, segment.start);
-            const end = Math.min(sourceEndTime, segment.end);
-            return {
-              ...segment,
-              start: start - sourceStartTime,
-              end: end - sourceStartTime,
-              words: segment.words
-                .filter((word) => word.end > sourceStartTime && word.start < sourceEndTime)
-                .map((word) => ({
-                  ...word,
-                  start: Math.max(sourceStartTime, word.start) - sourceStartTime,
-                  end: Math.min(sourceEndTime, word.end) - sourceStartTime,
-                })),
-            };
-          });
-        const selectedCandidates = await withStageMetrics(job.id, 'selecionar momentos no trecho', () => analyzeTranscriptForClips(
-          selectedSegments,
-          sourceDuration,
-          {
-            targetClips: options.targetClips,
-            minDurationSec: options.minDurationSec,
-            maxDurationSec: options.maxDurationSec,
-            language: project.language || 'pt-BR',
-            prompt: options.momentsPrompt,
-          }
-        ));
-        candidates = selectedCandidates.map((item) => ({
-          ...item,
-          start: Number((item.start + sourceStartTime).toFixed(2)),
-          end: Number((item.end + sourceStartTime).toFixed(2)),
-        })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
-      }
+      candidates = selectedCandidates.map((item) => ({
+        ...item,
+        start: Number((item.start + sourceStartTime).toFixed(2)),
+        end: Number((item.end + sourceStartTime).toFixed(2)),
+      })).filter((item) => item.start >= sourceStartTime && item.end <= sourceEndTime && item.end > item.start);
     }
 
     checkCancelled(job.id);
@@ -437,9 +534,21 @@ async function runPipeline(
     }
     state.clips = state.clips.filter((c) => c.projectId !== project.id);
 
+    const defaultFramingMode: FramingMode = isGamingMode ? 'smart_layout' : options.framingMode;
+    const defaultAspectRatio: AspectRatio =
+      defaultFramingMode === 'split_screen' || defaultFramingMode === 'smart_layout'
+        ? '9:16'
+        : options.aspectRatio;
+
     const createdClips: Clip[] = candidates.map((cand) => {
       const id = `clip-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
+      const framingMode = cand.framingMode ?? defaultFramingMode;
+      const aspectRatio =
+        cand.aspectRatio ??
+        (framingMode === 'split_screen' || framingMode === 'smart_layout'
+          ? '9:16'
+          : defaultAspectRatio);
       return {
         id,
         projectId: project.id,
@@ -449,10 +558,14 @@ async function runPipeline(
         score: cand.score,
         startTime: cand.start,
         endTime: cand.end,
-        aspectRatio:
-          options.framingMode === 'split_screen' || options.framingMode === 'smart_layout' ? '9:16' : options.aspectRatio,
-        framingMode: options.framingMode,
-        cropOffsetX: 0.5,
+        aspectRatio,
+        framingMode,
+        cropOffsetX: cand.cropOffsetX ?? 0.5,
+        splitScreen: cand.splitScreen,
+        smartLayout: cand.smartLayout,
+        smartCropMode: cand.smartCropMode,
+        gaming: cand.gaming,
+        longVideo: cand.longVideo,
         autoHook: options.autoHook ? { ...options.autoHook } : undefined,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
@@ -488,9 +601,13 @@ async function runPipeline(
       status: 'completed',
       progress: 100,
       completedAt: new Date().toISOString(),
-      message: usedAudioEnergyFallback
-        ? `Processamento concluído: ${createdClips.length} cortes gerados por energia de áudio.`
-        : `Processamento concluído: ${createdClips.length} cortes prontos.`,
+      message: isGamingMode
+        ? `Processamento Gaming concluído: ${createdClips.length} cortes virais prontos.`
+        : isLongVideoMode
+          ? `Clip Long Video concluído: ${createdClips.length} cortes preparados.`
+          : usedAudioEnergyFallback
+            ? `Processamento concluído: ${createdClips.length} cortes gerados por energia de áudio.`
+            : `Processamento concluído: ${createdClips.length} cortes prontos.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Erro desconhecido';
@@ -539,7 +656,7 @@ export async function renderClipAsset(
         await extractAudio(originalPath, rangeAudioPath, clip.startTime, clip.endTime - clip.startTime);
         const localTurns = await localSpeakerProvider.diarize(rangeAudioPath);
         speakerTurns = localTurns.map((turn) => ({ ...turn, start: turn.start + clip.startTime, end: turn.end + clip.startTime }));
-        applySpeakerLabels(transcript.segments, speakerTurns);
+        applySpeakerLabelsToSegments(transcript.segments, speakerTurns);
         transcript.updatedAt = new Date().toISOString();
         db.commit();
       } catch (error) {
