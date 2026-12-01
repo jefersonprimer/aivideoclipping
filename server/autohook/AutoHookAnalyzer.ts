@@ -61,22 +61,22 @@ function classifySentenceHookAngle(text: string): {
   bonus: number;
 } {
   const lower = text.toLowerCase();
-  if (/\?|\b(por que|como|qual|será|você sabia|adivinha|o que acontece)\b/.test(lower)) {
+  if (/\?|\b(por que|como|qual|será|você sabia|adivinha|o que acontece|why|how|what if|did you know)\b/.test(lower)) {
     return { angle: 'curiosity', hookType: 'curiosidade', bonus: 26 };
   }
-  if (/\b(segredo|descobri|revelação|ninguém conta|verdade|na verdade|bastidores)\b/.test(lower)) {
+  if (/\b(segredo|descobri|revelação|ninguém conta|verdade|na verdade|bastidores|secret|truth|actually|nobody tells|revealed)\b/.test(lower)) {
     return { angle: 'impact', hookType: 'revelação', bonus: 28 };
   }
-  if (/\b(nunca|jamais|maior erro|pare de|impossível|mudando tudo|mudou tudo|absurdo|choque)\b/.test(lower)) {
+  if (/\b(nunca|jamais|maior erro|pare de|impossível|mudando tudo|mudou tudo|absurdo|choque|never|biggest mistake|stop doing|impossible|changing everything|changed everything)\b/.test(lower)) {
     return { angle: 'impact', hookType: 'impacto', bonus: 25 };
   }
-  if (/\b(engraçad|ri|rir|piada|pior|perrengue|mico|zoeira)\b/.test(lower)) {
+  if (/\b(engraçad|ri|rir|piada|pior|perrengue|mico|zoeira|funny|hilarious|worst|laugh)\b/.test(lower)) {
     return { angle: 'curiosity', hookType: 'humor', bonus: 22 };
   }
-  if (/\b(aconteceu|lembro|história|um dia|quando eu|de repente|inesperado)\b/.test(lower)) {
+  if (/\b(aconteceu|lembro|história|um dia|quando eu|de repente|inesperado|happened|remember|story|suddenly|unexpected)\b/.test(lower)) {
     return { angle: 'curiosity', hookType: 'história', bonus: 21 };
   }
-  if (/\b(acho que|na minha opinião|discordo|polêmic|erro|problema)\b/.test(lower)) {
+  if (/\b(acho que|na minha opinião|discordo|polêmic|erro|problema|i think|in my opinion|unpopular|mistake|problem)\b/.test(lower)) {
     return { angle: 'impact', hookType: 'opinião', bonus: 19 };
   }
   return { angle: 'summary', hookType: 'impacto', bonus: 10 };
@@ -159,41 +159,47 @@ export async function analyzeClipForAutoHook(params: {
     }
   }
 
-  const safeAudio: AudioEventTimeline = audio ?? {
-    durationSec,
-    baselineRmsDb: -24,
-    speechActiveRatio: windowSegs.length ? 0.65 : 0.1,
-    events: Array.from({ length: Math.max(2, Math.ceil(durationSec)) }, (_, t) => ({
-      t,
-      rmsDb: -24,
-      peakDb: -12,
-      voiceDb: -22,
-      spikeScore: 15,
-      screamBurst: false,
-      laughterCadence: false,
-      energyScore: 35,
-      isSilence: false,
-    })),
-    silenceGaps: [],
-  };
+  const safeAudio: AudioEventTimeline =
+    audio && Array.isArray(audio.events) && audio.events.length > 0
+      ? audio
+      : {
+          durationSec,
+          baselineRmsDb: -24,
+          speechActiveRatio: windowSegs.length ? 0.65 : 0.1,
+          events: Array.from({ length: Math.max(2, Math.ceil(durationSec)) }, (_, t) => ({
+            t,
+            rmsDb: -24,
+            peakDb: -12,
+            voiceDb: -22,
+            spikeScore: 15,
+            screamBurst: false,
+            laughterCadence: false,
+            energyScore: 35,
+            isSilence: false,
+          })),
+          silenceGaps: [],
+        };
 
-  const safeScene: SceneTimeline = scene ?? {
-    durationSec,
-    avgMotionScore: 18,
-    staticRatio: 0.4,
-    sceneChanges: [],
-    sceneCutRatePerMin: 2,
-    events: Array.from({ length: Math.max(2, Math.ceil(durationSec)) }, (_, t) => ({
-      t,
-      motionScore: 18,
-      sceneCutScore: 10,
-      isSceneCut: false,
-      avgLumaDelta: 8,
-      focusX: 0.5,
-      focusY: 0.48,
-      isStatic: false,
-    })),
-  };
+  const safeScene: SceneTimeline =
+    scene && Array.isArray(scene.events) && scene.events.length > 0
+      ? scene
+      : {
+          durationSec,
+          avgMotionScore: 18,
+          staticRatio: 0.4,
+          sceneChanges: [],
+          sceneCutRatePerMin: 2,
+          events: Array.from({ length: Math.max(2, Math.ceil(durationSec)) }, (_, t) => ({
+            t,
+            motionScore: 18,
+            sceneCutScore: 10,
+            isSceneCut: false,
+            avgLumaDelta: 8,
+            focusX: 0.5,
+            focusY: 0.48,
+            isStatic: false,
+          })),
+        };
 
   const hookTimeline = detectHooksTimeline({
     durationSec: safeScene.durationSec,

@@ -764,7 +764,7 @@ export function AutoHookPanel({
                   ))}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 pt-1">
+                <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-5">
                   <div>
                     <label className="block text-[11px] text-zinc-400 mb-1">
                       Velocidade
@@ -789,6 +789,28 @@ export function AutoHookPanel({
                   </div>
                   <div>
                     <label className="block text-[11px] text-zinc-400 mb-1">
+                      Direção
+                    </label>
+                    <select
+                      value={anim.direction}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          animation: {
+                            ...anim,
+                            direction: e.target.value as 'up' | 'down' | 'center',
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-200"
+                    >
+                      <option value="up">Para cima</option>
+                      <option value="down">Para baixo</option>
+                      <option value="center">Centro</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
                       Entrada (ms)
                     </label>
                     <input
@@ -803,6 +825,28 @@ export function AutoHookPanel({
                           animation: {
                             ...anim,
                             introMs: Math.max(80, Math.min(1500, Number(e.target.value) || 260)),
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2 py-1.5 font-mono text-xs text-zinc-200 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Saída (ms)
+                    </label>
+                    <input
+                      type="number"
+                      min={60}
+                      max={1200}
+                      step={20}
+                      value={anim.outroMs}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          animation: {
+                            ...anim,
+                            outroMs: Math.max(60, Math.min(1200, Number(e.target.value) || 200)),
                           },
                         })
                       }
@@ -1070,6 +1114,79 @@ export function AutoHookPanel({
                     />
                   </div>
                 </div>
+
+                <div className="grid grid-cols-2 gap-3 pt-1 sm:grid-cols-4">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Cor da borda
+                    </label>
+                    <input
+                      type="color"
+                      value={bg.borderColor || typo.accentColor}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          background: { ...bg, borderColor: e.target.value },
+                        })
+                      }
+                      className="h-8 w-full cursor-pointer rounded border border-zinc-800 bg-[#141416]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Raio ({bg.borderRadius}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={28}
+                      value={bg.borderRadius}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          background: { ...bg, borderRadius: Number(e.target.value) },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Padding H ({bg.paddingX}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={8}
+                      max={56}
+                      value={bg.paddingX}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          background: { ...bg, paddingX: Number(e.target.value) },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Padding V ({bg.paddingY}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={4}
+                      max={36}
+                      value={bg.paddingY}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          background: { ...bg, paddingY: Number(e.target.value) },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* Typography Controls */}
@@ -1092,8 +1209,12 @@ export function AutoHookPanel({
                       }
                       className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-200"
                     >
-                      <option value="DejaVu Sans">Sans Moderna</option>
-                      <option value="DejaVu Serif">Serif Editorial</option>
+                      <option value="DejaVu Sans">DejaVu Sans</option>
+                      <option value="DejaVu Serif">DejaVu Serif</option>
+                      <option value="Liberation Sans">Liberation Sans</option>
+                      <option value="Liberation Serif">Liberation Serif</option>
+                      <option value="Noto Sans">Noto Sans</option>
+                      <option value="JetBrains Mono">JetBrains Mono</option>
                     </select>
                   </div>
                   <div>
@@ -1147,6 +1268,113 @@ export function AutoHookPanel({
                         })
                       }
                       className="h-8 w-full cursor-pointer rounded border border-zinc-800 bg-[#141416]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1 sm:grid-cols-5">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Peso
+                    </label>
+                    <select
+                      value={typo.fontWeight}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          typography: {
+                            ...typo,
+                            fontWeight: e.target.value as 'medium' | 'bold' | 'extrabold',
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-200"
+                    >
+                      <option value="medium">Médio</option>
+                      <option value="bold">Negrito</option>
+                      <option value="extrabold">Extra forte</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Espaçamento ({typo.letterSpacing}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={6}
+                      step={0.5}
+                      value={typo.letterSpacing}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          typography: {
+                            ...typo,
+                            letterSpacing: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Contorno ({typo.outlineWidth}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={6}
+                      step={1}
+                      value={typo.outlineWidth}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          typography: {
+                            ...typo,
+                            outlineWidth: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Cor contorno
+                    </label>
+                    <input
+                      type="color"
+                      value={typo.outlineColor}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          typography: { ...typo, outlineColor: e.target.value },
+                        })
+                      }
+                      className="h-8 w-full cursor-pointer rounded border border-zinc-800 bg-[#141416]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      Sombra texto ({typo.shadowDepth}px)
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={6}
+                      step={1}
+                      value={typo.shadowDepth}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          typography: {
+                            ...typo,
+                            shadowDepth: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-indigo-500 mt-2"
                     />
                   </div>
                 </div>

@@ -20,6 +20,7 @@ import {
 } from './HeadlineAnimationEngine.ts';
 import { generateAutoHookHeadlines } from './HeadlineGenerator.ts';
 import {
+  buildDefaultAutoHookConfig,
   getAutoHookTemplate,
   recommendAutoHookTemplate,
   sanitizeAutoHookConfig,
@@ -272,6 +273,7 @@ export function buildAutoHookAssLayer(params: {
     maxCharsPerLine: layout.maxCharsPerLine,
     primaryAssColor: primaryAss,
     accentAssColor: accentAss,
+    italicAccent: tpl.typography.italicAccent,
     styleName: 'Hook',
   });
 
@@ -487,32 +489,33 @@ export async function prepareAutoHookForClip(params: {
       })
     : sanitizedBase.styleId;
 
-  const styledConfig = sanitizedBase.autoSelectTemplate
-    ? sanitizeAutoHookConfig(
-        {
-          ...sanitizedBase,
-          styleId: effectiveStyleId,
+  const merged = sanitizedBase.autoSelectTemplate
+    ? buildDefaultAutoHookConfig(effectiveStyleId, {
+        enabled: sanitizedBase.enabled,
+        autoSelectTemplate: true,
+        mode: sanitizedBase.mode,
+        headlineText: baseConfig?.headlineText,
+        timing: baseConfig?.timing,
+        introVisual: {
+          ...sanitizedBase.introVisual!,
+          frameTimestampSec: analysis.bestFrameTime,
         },
-        undefined
-      )
-    : sanitizedBase;
-
-  // Keep explicit user visual overrides (animation/background/typography/timing/placement)
-  const merged = sanitizeAutoHookConfig({
-    ...styledConfig,
-    enabled: sanitizedBase.enabled,
-    autoSelectTemplate: sanitizedBase.autoSelectTemplate,
-    mode: sanitizedBase.mode,
-    placement: baseConfig?.placement ?? styledConfig.placement,
-    timing: baseConfig?.timing ?? styledConfig.timing,
-    animation: baseConfig?.animation ?? styledConfig.animation,
-    typography: baseConfig?.typography ?? styledConfig.typography,
-    background: baseConfig?.background ?? styledConfig.background,
-    introVisual: {
-      ...styledConfig.introVisual!,
-      frameTimestampSec: analysis.bestFrameTime,
-    },
-  });
+      })
+    : sanitizeAutoHookConfig({
+        ...sanitizedBase,
+        enabled: sanitizedBase.enabled,
+        autoSelectTemplate: false,
+        mode: sanitizedBase.mode,
+        placement: baseConfig?.placement ?? sanitizedBase.placement,
+        timing: baseConfig?.timing ?? sanitizedBase.timing,
+        animation: baseConfig?.animation ?? sanitizedBase.animation,
+        typography: baseConfig?.typography ?? sanitizedBase.typography,
+        background: baseConfig?.background ?? sanitizedBase.background,
+        introVisual: {
+          ...sanitizedBase.introVisual!,
+          frameTimestampSec: analysis.bestFrameTime,
+        },
+      });
 
   const smartPos = computeSmartHookPosition({
     faces: analysis.faces,

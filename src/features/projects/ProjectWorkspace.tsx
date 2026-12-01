@@ -62,14 +62,19 @@ import {
   formatTimecode,
   getThumbnailUrl,
 } from '../../lib/api';
+import { AutoHookPanel } from '../autohook/AutoHookPanel';
+import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
+import {
+  buildClientAutoHookConfig,
+  getClientAutoHookTemplate,
+} from '../autohook/autoHookPresets';
 import {
   SUBTITLE_PRESETS,
   type AppSettings,
   type AspectRatio,
   type AudioEnhancementPreset,
   type AutoBrollMode,
-  type AutoHookPlacement,
-  type AutoHookStyleId,
+  type AutoHookConfig,
   type BRollSuggestionMode,
   type Clip,
   type ColorEnhancementPreset,
@@ -178,16 +183,6 @@ const VIRALITY_TIER_LABELS: Record<
   bom: 'Bom potencial',
   moderado: 'Potencial moderado',
 };
-
-const AUTO_HOOK_CARDS: Array<{
-  id: AutoHookStyleId;
-  name: string;
-}> = [
-  { id: 'editorial', name: 'Editorial' },
-  { id: 'statement', name: 'Statement' },
-  { id: 'sunset', name: 'Sunset' },
-  { id: 'classic', name: 'Classic' },
-];
 
 const TRANSLATION_LANGUAGES = [
   { value: 'en-US', label: 'Inglês' },
@@ -357,11 +352,15 @@ export function ProjectWorkspace({
   );
   const [momentsPrompt, setMomentsPrompt] = useState('');
   const [showPromptTip, setShowPromptTip] = useState(false);
-  const [autoHookEnabled, setAutoHookEnabled] = useState(false);
-  const [autoHookStyleId, setAutoHookStyleId] =
-    useState<AutoHookStyleId>('classic');
-  const [autoHookPlacement, setAutoHookPlacement] =
-    useState<AutoHookPlacement>('headline');
+  const [autoHookConfig, setAutoHookConfig] = useState<AutoHookConfig>(() =>
+    buildClientAutoHookConfig('classic', { enabled: false })
+  );
+  const [favoriteHookHeadlines, setFavoriteHookHeadlines] = useState<string[]>(
+    () => settings.favoriteHookHeadlines ?? []
+  );
+  const [generatingHookSuggestions, setGeneratingHookSuggestions] =
+    useState(false);
+  const [analyzingHookPosition, setAnalyzingHookPosition] = useState(false);
   const [motionGraphics, setMotionGraphics] = useState(false);
   const [aiEmojis, setAiEmojis] = useState(false);
   const [autoBroll, setAutoBroll] = useState(false);
@@ -939,11 +938,7 @@ export function ProjectWorkspace({
               }
             : undefined,
         talkingEdit: isTalkingMode ? talkingConfig : undefined,
-        autoHook: {
-          enabled: autoHookEnabled,
-          styleId: autoHookStyleId,
-          placement: autoHookPlacement,
-        },
+        autoHook: autoHookConfig,
         enhancements: {
           motionGraphics,
           aiEmojis: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
@@ -1053,6 +1048,129 @@ export function ProjectWorkspace({
       );
     } finally {
       setSavingTranscript(false);
+    }
+  };
+
+  const handleToggleFavoriteHookHeadline = async (headline: string) => {
+    const clean = headline.trim();
+    if (!clean) return;
+    const exists = favoriteHookHeadlines.includes(clean);
+    const next = exists
+      ? favoriteHookHeadlines.filter((item) => item !== clean)
+      : [clean, ...favoriteHookHeadlines].slice(0, 60);
+    setFavoriteHookHeadlines(next);
+    try {
+      const res = await api.settings.update({ favoriteHookHeadlines: next });
+      setFavoriteHookHeadlines(res.settings.favoriteHookHeadlines ?? next);
+    } catch {
+      // Keep local optimistic state
+    }
+  };
+
+  const handleGenerateWorkspaceHookSuggestions = async () => {
+    if (!media) return;
+    setGeneratingHookSuggestions(true);
+    setError(null);
+    try {
+      const moduleHint = gamingEnabled
+        ? 'gaming'
+        : longVideoEnabled
+          ? 'clip_long_video'
+          : talkingEditEnabled
+            ? 'talking_edit'
+            : 'standard';
+      const res = await api.autoHook.suggestForProject(projectId, {
+        sourceStartTime,
+        sourceEndTime,
+        aspectRatio: effectiveAspectRatio,
+        framingMode,
+        subtitlePosition: captionPosition,
+        subtitlesEnabled: captionsEnabled && Boolean(media.hasAudio),
+        moduleHint,
+        baseConfig: autoHookConfig,
+        seed: Math.floor(Math.random() * 8) + 1,
+      });
+      setAutoHookConfig((prev) =>
+        buildClientAutoHookConfig(
+          prev.autoSelectTemplate ? res.recommendedStyleId : prev.styleId,
+          {
+            ...prev,
+            enabled: true,
+            suggestions: res.suggestions,
+            selectedSuggestionIndex: 0,
+            headlineText:
+              res.suggestions[0]?.text ||
+              res.autoHook.headlineText ||
+              prev.headlineText,
+            position: res.autoHook.position ?? prev.position,
+            analysisSummary: res.autoHook.analysisSummary ?? prev.analysisSummary,
+          }
+        )
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar sugestões de headline com IA.'
+      );
+    } finally {
+      setGeneratingHookSuggestions(false);
+    }
+  };
+
+  const handleAnalyzeWorkspaceHookPosition = async () => {
+    if (!media) return;
+    setAnalyzingHookPosition(true);
+    setError(null);
+    try {
+      const moduleHint = gamingEnabled
+        ? 'gaming'
+        : longVideoEnabled
+          ? 'clip_long_video'
+          : talkingEditEnabled
+            ? 'talking_edit'
+            : 'standard';
+      const res = await api.autoHook.suggestForProject(projectId, {
+        sourceStartTime,
+        sourceEndTime,
+        aspectRatio: effectiveAspectRatio,
+        framingMode,
+        subtitlePosition: captionPosition,
+        subtitlesEnabled: captionsEnabled && Boolean(media.hasAudio),
+        moduleHint,
+        baseConfig: {
+          ...autoHookConfig,
+          enabled: true,
+          placement: 'smart_face',
+        },
+      });
+      setAutoHookConfig((prev) =>
+        buildClientAutoHookConfig(
+          prev.autoSelectTemplate ? res.recommendedStyleId : prev.styleId,
+          {
+            ...prev,
+            enabled: true,
+            placement: 'smart_face',
+            position: res.autoHook.position ?? prev.position,
+            analysisSummary: res.autoHook.analysisSummary ?? prev.analysisSummary,
+            suggestions:
+              prev.suggestions && prev.suggestions.length > 0
+                ? prev.suggestions
+                : res.suggestions,
+            headlineText: prev.headlineText?.trim()
+              ? prev.headlineText
+              : res.autoHook.headlineText,
+          }
+        )
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao analisar melhor posição livre de rosto.'
+      );
+    } finally {
+      setAnalyzingHookPosition(false);
     }
   };
 
@@ -3034,142 +3152,101 @@ export function ProjectWorkspace({
 
                   {/* Auto Hook Section */}
                   <div className="space-y-4 border-t border-zinc-800/80 pt-5">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            autoHookEnabled
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <svg
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            className="h-4 w-4"
-                            aria-hidden="true"
-                          >
-                            <circle cx="15" cy="6" r="2.2" />
-                            <path d="M15 8.2V15a5 5 0 0 1-10 0v-2.2" />
-                            <path d="M5 12.8 3.2 14.6" />
-                          </svg>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium text-zinc-100">
-                            Auto hook
-                          </span>
-                          <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
-                            Beta
-                          </span>
-                        </div>
-                      </div>
+                    <AutoHookPanel
+                      value={autoHookConfig}
+                      onChange={setAutoHookConfig}
+                      disabled={isJobRunning}
+                      favoriteHeadlines={favoriteHookHeadlines}
+                      onToggleFavoriteHeadline={(h) =>
+                        void handleToggleFavoriteHookHeadline(h)
+                      }
+                      onGenerateSuggestions={
+                        media ? handleGenerateWorkspaceHookSuggestions : undefined
+                      }
+                      generatingSuggestions={generatingHookSuggestions}
+                      onAnalyzeFacePosition={
+                        media ? handleAnalyzeWorkspaceHookPosition : undefined
+                      }
+                      analyzingPosition={analyzingHookPosition}
+                      fallbackHeadline={project.name}
+                    />
 
-                      <div className="flex items-center gap-3">
-                        <select
-                          value={autoHookPlacement}
-                          disabled={isJobRunning}
-                          aria-label="Posição do Auto hook"
-                          onChange={(e) =>
-                            setAutoHookPlacement(
-                              e.target.value as AutoHookPlacement
-                            )
-                          }
-                          className="bg-transparent text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer disabled:opacity-60"
-                        >
-                          <option value="headline" className="bg-[#141416]">
-                            Headline
-                          </option>
-                          <option value="center" className="bg-[#141416]">
-                            Centralizado
-                          </option>
-                        </select>
-
-                        <SwitchToggle
-                          checked={autoHookEnabled}
-                          onChange={(next) => setAutoHookEnabled(next)}
-                          label="Ativar Auto hook"
-                        />
-                      </div>
-                    </div>
-
-                    {autoHookEnabled && (
-                      <div className="grid grid-cols-2 gap-3 pl-0 sm:grid-cols-4 sm:pl-11">
-                        {AUTO_HOOK_CARDS.map((card) => {
-                          const selected = autoHookStyleId === card.id;
-                          return (
-                            <button
-                              key={card.id}
-                              type="button"
-                              disabled={isJobRunning}
-                              onClick={() => setAutoHookStyleId(card.id)}
-                              className="group text-center space-y-2 focus:outline-none cursor-pointer"
+                    {autoHookConfig.enabled && (
+                      <div className="sm:pl-11">
+                        <div className="rounded-xl border border-zinc-800 bg-[#09090B] p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-zinc-300">
+                              Pré-visualização em tempo real ({effectiveAspectRatio})
+                            </span>
+                            <span className="font-mono text-[11px] text-zinc-500">
+                              {getClientAutoHookTemplate(autoHookConfig.styleId).name} ·{' '}
+                              {autoHookConfig.mode === 'visual_intro'
+                                ? 'Intro visual'
+                                : 'Overlay'}{' '}
+                              · arraste para ajustar
+                            </span>
+                          </div>
+                          <div className="flex justify-center">
+                            <div
+                              className={`relative overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 ${
+                                effectiveAspectRatio === '9:16'
+                                  ? 'aspect-[9/16] w-48'
+                                  : effectiveAspectRatio === '1:1'
+                                    ? 'aspect-square w-60'
+                                    : 'aspect-video w-full max-w-md'
+                              }`}
                             >
-                              <div
-                                className={`relative flex h-32 w-full flex-col overflow-hidden rounded-xl p-2.5 text-left transition-all ${
-                                  selected
-                                    ? 'border-2 border-white ring-1 ring-white/25'
-                                    : 'border border-zinc-800 group-hover:border-zinc-700'
-                                } ${
-                                  card.id === 'editorial'
-                                    ? 'justify-end bg-gradient-to-b from-stone-600/40 via-stone-800/70 to-stone-950'
-                                    : card.id === 'statement'
-                                      ? 'justify-end bg-gradient-to-br from-blue-900/50 via-zinc-900 to-black'
-                                      : 'items-center justify-start bg-gradient-to-b from-sky-700/35 via-zinc-800/70 to-amber-950/60'
-                                }`}
-                              >
-                                {card.id === 'editorial' && (
-                                  <div className="space-y-0.5">
-                                    <span className="block text-[9px] font-medium text-zinc-300">
-                                      O poder
-                                    </span>
-                                    <span className="block font-serif text-sm italic font-bold leading-none text-lime-200">
-                                      silencioso
-                                    </span>
-                                    <span className="block text-[9px] text-zinc-300">
-                                      da atenção
-                                    </span>
-                                  </div>
-                                )}
-
-                                {card.id === 'statement' && (
-                                  <div className="space-y-0.5">
-                                    <span className="block text-[9px] text-zinc-300">
-                                      Pare de esperar.
-                                    </span>
-                                    <span className="block text-xs font-bold leading-tight text-white">
-                                      Comece agora.
-                                    </span>
-                                  </div>
-                                )}
-
-                                {card.id === 'sunset' && (
-                                  <div className="mt-1 rounded-md bg-pink-500 px-2 py-1 text-center text-[9px] font-extrabold leading-tight tracking-tight text-white shadow">
-                                    GANCHO AUTOMÁTICO
-                                  </div>
-                                )}
-
-                                {card.id === 'classic' && (
-                                  <div className="mt-1 rounded-md bg-white px-2 py-1 text-center text-[9px] font-extrabold leading-tight tracking-tight text-zinc-950 shadow">
-                                    GANCHO AUTOMÁTICO
-                                  </div>
-                                )}
-                              </div>
-                              <p
-                                className={`text-xs ${
-                                  selected
-                                    ? 'font-medium text-zinc-100'
-                                    : 'text-zinc-400 group-hover:text-zinc-200'
-                                }`}
-                              >
-                                {card.name}
-                              </p>
-                            </button>
-                          );
-                        })}
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt="Pré-visualização do Auto Hook"
+                                  className="h-full w-full object-cover opacity-80"
+                                />
+                              ) : (
+                                <div className="h-full w-full bg-gradient-to-b from-zinc-900 to-zinc-950" />
+                              )}
+                              <AutoHookPreviewOverlay
+                                autoHook={autoHookConfig}
+                                fallbackTitle={project.name}
+                                aspectRatio={effectiveAspectRatio}
+                                forceVisible
+                                interactive
+                                showFaceGuide
+                                onChangePosition={(nextPos) =>
+                                  setAutoHookConfig((prev) => ({
+                                    ...prev,
+                                    placement: 'custom',
+                                    position: {
+                                      ...(prev.position ?? {
+                                        x: 0.5,
+                                        y: 0.16,
+                                        maxWidthPct: 86,
+                                        autoFaceAvoidance: false,
+                                      }),
+                                      ...nextPos,
+                                      autoFaceAvoidance: false,
+                                    },
+                                  }))
+                                }
+                              />
+                              {captionsEnabled && media?.hasAudio && (
+                                <div
+                                  className={`pointer-events-none absolute left-3 right-3 text-center ${
+                                    captionPosition === 'top'
+                                      ? 'top-3'
+                                      : captionPosition === 'middle'
+                                        ? 'top-1/2 -translate-y-1/2'
+                                        : 'bottom-3'
+                                  }`}
+                                >
+                                  <span className="inline-block rounded bg-black/70 px-2 py-0.5 text-[10px] font-bold text-yellow-300">
+                                    Legenda sincronizada
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -3839,8 +3916,12 @@ export function ProjectWorkspace({
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Auto hook</span>
                       <span className="text-zinc-200 text-right">
-                        {autoHookEnabled
-                          ? `${AUTO_HOOK_CARDS.find((c) => c.id === autoHookStyleId)?.name ?? 'Classic'} · ${autoHookPlacement === 'center' ? 'Centro' : 'Headline'}`
+                        {autoHookConfig.enabled
+                          ? `${getClientAutoHookTemplate(autoHookConfig.styleId).name} · ${
+                              autoHookConfig.mode === 'visual_intro'
+                                ? 'Intro visual'
+                                : 'Overlay'
+                            } · ${(autoHookConfig.timing?.durationSec ?? 3).toFixed(1)}s`
                           : 'Desativado'}
                       </span>
                     </div>
@@ -4214,6 +4295,15 @@ export function ProjectWorkspace({
                               {hashtags.length > 0 && (
                                 <p className="text-[11px] font-mono text-zinc-500 truncate">
                                   {hashtags.join(' ')}
+                                </p>
+                              )}
+
+                              {clip.autoHook?.enabled && (
+                                <p className="text-[11px] text-indigo-300/90 truncate">
+                                  Auto Hook ({getClientAutoHookTemplate(clip.autoHook.styleId).name}):{' '}
+                                  <span className="text-zinc-200">
+                                    {clip.autoHook.headlineText || clip.title}
+                                  </span>
                                 </p>
                               )}
 

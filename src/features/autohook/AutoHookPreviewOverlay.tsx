@@ -116,12 +116,20 @@ export function AutoHookPreviewOverlay({
   let transformExpr = 'translate(-50%, -50%)';
   const shift = Math.round(14 * (1 - introProgress) * (anim.intensity || 1));
   if (anim.type === 'slide_up') {
-    transformExpr = `translate(-50%, calc(-50% + ${shift}px))`;
+    const dirSign = anim.direction === 'down' ? -1 : 1;
+    transformExpr = `translate(-50%, calc(-50% + ${shift * dirSign}px))`;
   } else if (anim.type === 'slide_down') {
-    transformExpr = `translate(-50%, calc(-50% - ${shift}px))`;
+    const dirSign = anim.direction === 'up' ? 1 : -1;
+    transformExpr = `translate(-50%, calc(-50% + ${shift * dirSign}px))`;
   } else if (anim.type === 'zoom_in') {
     const s = 0.8 + 0.2 * introProgress;
-    transformExpr = `translate(-50%, -50%) scale(${s.toFixed(3)})`;
+    const verticalOffset =
+      anim.direction === 'up'
+        ? Math.round(8 * (1 - introProgress))
+        : anim.direction === 'down'
+          ? -Math.round(8 * (1 - introProgress))
+          : 0;
+    transformExpr = `translate(-50%, calc(-50% + ${verticalOffset}px)) scale(${s.toFixed(3)})`;
   } else if (anim.type === 'scale_pop') {
     const s =
       introProgress < 0.65
@@ -284,7 +292,9 @@ export function AutoHookPreviewOverlay({
             textAlign: typo.align,
             fontFamily: typo.fontFamily.includes('Serif')
               ? 'Georgia, Cambria, "Times New Roman", serif'
-              : 'inherit',
+              : typo.fontFamily.includes('Mono')
+                ? '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace'
+                : '"DejaVu Sans", "Liberation Sans", "Noto Sans", system-ui, sans-serif',
             fontSize: `${previewFontSize}px`,
             fontWeight:
               typo.fontWeight === 'medium'
@@ -296,7 +306,7 @@ export function AutoHookPreviewOverlay({
             lineHeight: 1.2,
             color: typo.color,
             textShadow:
-              bg.type === 'transparent' || typo.outlineWidth > 0
+              bg.type === 'transparent' || typo.outlineWidth > 0 || typo.shadowDepth > 0
                 ? `0 ${Math.max(1, typo.shadowDepth)}px ${Math.max(
                     2,
                     typo.outlineWidth * 1.4
@@ -321,6 +331,24 @@ export function AutoHookPreviewOverlay({
               className="absolute left-3 right-3 top-0 h-0.5 rounded-full"
               style={{ backgroundColor: typo.accentColor }}
             />
+          )}
+          {tpl.graphicElement === 'highlight_pill' && (
+            <span
+              className="absolute left-4 right-4 bottom-0.5 h-0.5 rounded-full opacity-75"
+              style={{ backgroundColor: typo.accentColor }}
+            />
+          )}
+          {tpl.graphicElement === 'cinema_frame' && (
+            <>
+              <span
+                className="absolute left-2 top-1 h-2 w-2 border-t border-l opacity-75"
+                style={{ borderColor: typo.accentColor }}
+              />
+              <span
+                className="absolute right-2 bottom-1 h-2 w-2 border-b border-r opacity-75"
+                style={{ borderColor: typo.accentColor }}
+              />
+            </>
           )}
           {tpl.graphicElement === 'podcast_mic_dot' && (
             <span

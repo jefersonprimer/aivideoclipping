@@ -407,6 +407,25 @@ export const api = {
           body: JSON.stringify(payload ?? {}),
         }
       ),
+    previewClip: (clipId: string, payload?: { autoHook?: Partial<AutoHookConfig> }) =>
+      request<{
+        plan: {
+          headlineText: string;
+          templateName: string;
+          mode: 'overlay' | 'visual_intro';
+          startOffsetSec: number;
+          durationSec: number;
+          endSec: number;
+          aspectRatio: AspectRatio;
+          position: { x: number; y: number; maxWidthPct: number; zoneReason: string };
+          cssTransformHint: string;
+        };
+        introFrameUrl?: string;
+      }>(`/api/v1/clips/${clipId}/autohook/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
   },
 };
 

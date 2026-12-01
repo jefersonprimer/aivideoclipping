@@ -63,6 +63,7 @@ export function buildAssHookDialogueLines(params: {
   maxCharsPerLine: number;
   primaryAssColor: string;
   accentAssColor: string;
+  italicAccent?: boolean;
   styleName?: string;
 }): string[] {
   const {
@@ -78,6 +79,7 @@ export function buildAssHookDialogueLines(params: {
     maxCharsPerLine,
     primaryAssColor,
     accentAssColor,
+    italicAccent = false,
     styleName = 'Hook',
   } = params;
 
@@ -98,10 +100,12 @@ export function buildAssHookDialogueLines(params: {
     if (inputLines.length === 0) return '';
     const lastIdx = inputLines.length - 1;
     const lastWords = inputLines[lastIdx].split(' ');
-    if (lastWords.length >= 2 && accentAssColor !== primaryAssColor) {
+    if (lastWords.length >= 2 && (accentAssColor !== primaryAssColor || italicAccent)) {
       const head = lastWords.slice(0, -1).map(escapeAssText).join(' ');
       const tail = escapeAssText(lastWords[lastWords.length - 1]);
-      const builtLast = `${head} {\\c${accentAssColor}}${tail}{\\c${primaryAssColor}}`;
+      const openTags = `${italicAccent ? '\\i1' : ''}\\c${accentAssColor}`;
+      const closeTags = `${italicAccent ? '\\i0' : ''}\\c${primaryAssColor}`;
+      const builtLast = `${head} {${openTags}}${tail}{${closeTags}}`;
       return [...inputLines.slice(0, lastIdx).map(escapeAssText), builtLast].join('\\N');
     }
     return inputLines.map(escapeAssText).join('\\N');
@@ -154,21 +158,35 @@ export function buildAssHookDialogueLines(params: {
 
   const styledBody = highlightLastWord(lines);
   const shiftPx = Math.round(38 * intensity);
+  const dirOffsetY =
+    animation.direction === 'down'
+      ? -shiftPx
+      : animation.direction === 'center'
+        ? 0
+        : shiftPx;
   let motionTag = `\\pos(${xPx},${yPx})\\fad(${introMs},${outroMs})`;
 
   switch (animation.type) {
     case 'fade_in':
       motionTag = `\\pos(${xPx},${yPx})\\fad(${introMs},${outroMs})`;
       break;
-    case 'slide_up':
-      motionTag = `\\move(${xPx},${yPx + shiftPx},${xPx},${yPx},0,${introMs})\\fad(${Math.round(introMs * 0.6)},${outroMs})`;
+    case 'slide_up': {
+      const fromY = animation.direction === 'down' ? Math.max(24, yPx - shiftPx) : yPx + shiftPx;
+      motionTag = `\\move(${xPx},${fromY},${xPx},${yPx},0,${introMs})\\fad(${Math.round(introMs * 0.6)},${outroMs})`;
       break;
-    case 'slide_down':
-      motionTag = `\\move(${xPx},${Math.max(24, yPx - shiftPx)},${xPx},${yPx},0,${introMs})\\fad(${Math.round(introMs * 0.6)},${outroMs})`;
+    }
+    case 'slide_down': {
+      const fromY = animation.direction === 'up' ? yPx + shiftPx : Math.max(24, yPx - shiftPx);
+      motionTag = `\\move(${xPx},${fromY},${xPx},${yPx},0,${introMs})\\fad(${Math.round(introMs * 0.6)},${outroMs})`;
       break;
+    }
     case 'zoom_in': {
       const startScale = Math.round(78 / intensity);
-      motionTag = `\\pos(${xPx},${yPx})\\fscx${Math.max(45, startScale)}\\fscy${Math.max(45, startScale)}\\t(0,${introMs},\\fscx100\\fscy100)\\fad(${Math.round(introMs * 0.5)},${outroMs})`;
+      const moveOrPos =
+        dirOffsetY !== 0
+          ? `\\move(${xPx},${Math.max(24, yPx + Math.round(dirOffsetY * 0.35))},${xPx},${yPx},0,${introMs})`
+          : `\\pos(${xPx},${yPx})`;
+      motionTag = `${moveOrPos}\\fscx${Math.max(45, startScale)}\\fscy${Math.max(45, startScale)}\\t(0,${introMs},\\fscx100\\fscy100)\\fad(${Math.round(introMs * 0.5)},${outroMs})`;
       break;
     }
     case 'scale_pop': {

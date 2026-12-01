@@ -28,6 +28,9 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { api, formatTimecode } from '../../lib/api';
+import { AutoHookPanel } from '../autohook/AutoHookPanel';
+import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
+import { buildClientAutoHookConfig } from '../autohook/autoHookPresets';
 import {
   AUDIO_PRESET_LABELS,
   COLOR_PRESET_LABELS,
@@ -39,6 +42,7 @@ import {
   SUBTITLE_PRESETS,
   type AspectRatio,
   type AudioEnhancementPreset,
+  type AutoHookConfig,
   type BRollSuggestionMode,
   type Clip,
   type ColorEnhancementPreset,
@@ -269,6 +273,15 @@ export function ClipEditorView({
   const [talkingEdit, setTalkingEdit] = useState<TalkingEditClipMetadata | null>(
     null
   );
+  const [autoHook, setAutoHook] = useState<AutoHookConfig>(() =>
+    buildClientAutoHookConfig('classic', { enabled: false })
+  );
+  const [favoriteHookHeadlines, setFavoriteHookHeadlines] = useState<string[]>([]);
+  const [generatingHookSuggestions, setGeneratingHookSuggestions] = useState(false);
+  const [analyzingHookPosition, setAnalyzingHookPosition] = useState(false);
+  const [showHookFaceGuide, setShowHookFaceGuide] = useState(true);
+  const [pinHookPreview, setPinHookPreview] = useState(true);
+  const [hookPreviewIntroUrl, setHookPreviewIntroUrl] = useState<string | null>(null);
   const [musicTracks, setMusicTracks] = useState<MusicLibraryTrack[]>([]);
   const [compareView, setCompareView] = useState<'after' | 'before'>('after');
   const [previewingMusic, setPreviewingMusic] = useState(false);
@@ -281,7 +294,7 @@ export function ClipEditorView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
-    'trim' | 'talking' | 'subtitles' | 'transcript'
+    'trim' | 'autohook' | 'talking' | 'subtitles' | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [saving, setSaving] = useState(false);
@@ -337,6 +350,14 @@ export function ClipEditorView({
       });
       setSubtitleStyle(data.clip.subtitleStyle);
       setTalkingEdit(data.clip.talkingEdit ?? null);
+      setAutoHook(
+        data.clip.autoHook
+          ? buildClientAutoHookConfig(data.clip.autoHook.styleId, data.clip.autoHook)
+          : buildClientAutoHookConfig('classic', {
+              enabled: false,
+              headlineText: data.clip.title,
+            })
+      );
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -354,10 +375,35 @@ export function ClipEditorView({
       .listLibrary()
       .then((res) => setMusicTracks(res.tracks ?? []))
       .catch(() => undefined);
+    void api.settings
+      .get()
+      .then((res) => setFavoriteHookHeadlines(res.settings.favoriteHookHeadlines ?? []))
+      .catch(() => undefined);
     return () => {
       audioPreviewRef.current?.pause();
     };
   }, [loadData]);
+
+  useEffect(() => {
+    if (!clip || !autoHook.enabled || autoHook.mode !== 'visual_intro') {
+      setHookPreviewIntroUrl(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void api.autoHook
+        .previewClip(clip.id, { autoHook })
+        .then((res) => {
+          setHookPreviewIntroUrl(res.introFrameUrl ?? null);
+        })
+        .catch(() => undefined);
+    }, 260);
+    return () => clearTimeout(timer);
+  }, [
+    clip?.id,
+    autoHook.enabled,
+    autoHook.mode,
+    autoHook.introVisual?.frameTimestampSec,
+  ]);
 
   useEffect(() => {
     if (framingMode !== 'smart_layout') setSelectingCamera(false);
@@ -641,6 +687,7 @@ export function ClipEditorView({
         splitScreen,
         smartLayout,
         subtitleStyle,
+        autoHook,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -654,6 +701,9 @@ export function ClipEditorView({
       if (updated.talkingEdit) {
         setTalkingEdit(updated.talkingEdit);
       }
+      if (updated.autoHook) {
+        setAutoHook(buildClientAutoHookConfig(updated.autoHook.styleId, updated.autoHook));
+      }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
       onClipUpdated();
@@ -663,6 +713,111 @@ export function ClipEditorView({
       return null;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleFavoriteHookHeadline = async (headline: string) => {
+    const clean = headline.trim();
+    if (!clean) return;
+    const exists = favoriteHookHeadlines.includes(clean);
+    const next = exists
+      ? favoriteHookHeadlines.filter((item) => item !== clean)
+      : [clean, ...favoriteHookHeadlines].slice(0, 60);
+    setFavoriteHookHeadlines(next);
+    try {
+      const res = await api.settings.update({ favoriteHookHeadlines: next });
+      setFavoriteHookHeadlines(res.settings.favoriteHookHeadlines ?? next);
+    } catch {
+      // keep optimistic local state
+    }
+  };
+
+  const handleRegenerateAutoHook = async () => {
+    if (!clip) return;
+    setGeneratingHookSuggestions(true);
+    setError(null);
+    try {
+      const seed = Math.floor(Math.random() * 8) + 1;
+      const res = await api.autoHook.regenerateForClip(clip.id, { seed });
+      setClip(res.clip);
+      setAutoHook((prev) =>
+        buildClientAutoHookConfig(prev.styleId, {
+          ...prev,
+          enabled: true,
+          suggestions: res.suggestions,
+          selectedSuggestionIndex: 0,
+          headlineText: res.suggestions[0]?.text || prev.headlineText,
+          analysisSummary: res.clip.autoHook?.analysisSummary ?? prev.analysisSummary,
+        })
+      );
+      setPreviewMode('live');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar sugestões de headline para o Auto Hook.'
+      );
+    } finally {
+      setGeneratingHookSuggestions(false);
+    }
+  };
+
+  const handleAnalyzeAutoHookPosition = async () => {
+    if (!clip) return;
+    setAnalyzingHookPosition(true);
+    setError(null);
+    try {
+      const res = await api.autoHook.analyzeClip(clip.id, {
+        placement: 'smart_face',
+        autoSelectTemplate: autoHook.autoSelectTemplate,
+      });
+      setClip(res.clip);
+      setAutoHook((prev) =>
+        buildClientAutoHookConfig(
+          prev.autoSelectTemplate ? res.autoHook.styleId : prev.styleId,
+          {
+            ...prev,
+            placement: 'smart_face',
+            position: res.autoHook.position,
+            analysisSummary: res.autoHook.analysisSummary ?? prev.analysisSummary,
+            suggestions:
+              prev.suggestions && prev.suggestions.length > 0
+                ? prev.suggestions
+                : res.autoHook.suggestions,
+            headlineText: prev.headlineText?.trim()
+              ? prev.headlineText
+              : res.autoHook.headlineText,
+          }
+        )
+      );
+      setShowHookFaceGuide(true);
+      setPreviewMode('live');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao analisar posicionamento inteligente do Auto Hook.'
+      );
+    } finally {
+      setAnalyzingHookPosition(false);
+    }
+  };
+
+  const handleTestAutoHookOpening = () => {
+    const startAt = startTime + (autoHook.timing?.startOffsetSec ?? 0);
+    setPreviewMode('live');
+    setCompareView('after');
+    seekToAbsolute(startAt);
+    const video = videoRef.current;
+    if (video) {
+      void video.play().catch(() => undefined);
+    }
+    const bot = bottomVideoRef.current;
+    if (bot && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
+      bot.currentTime = startAt;
+      void bot.play().catch(() => undefined);
     }
   };
 
@@ -877,6 +1032,7 @@ export function ClipEditorView({
 
   const activeOpeningHook = useMemo(() => {
     if (
+      autoHook.enabled ||
       compareView === 'before' ||
       !talkingEdit?.hooks.enabled ||
       talkingEdit.hooks.keepOriginal ||
@@ -885,7 +1041,7 @@ export function ClipEditorView({
       return null;
     }
     return talkingEdit.hooks.suggestions[talkingEdit.hooks.selectedIndex] ?? null;
-  }, [compareView, talkingEdit?.hooks, relPlayheadSec]);
+  }, [autoHook.enabled, compareView, talkingEdit?.hooks, relPlayheadSec]);
 
   if (loading) {
     return (
@@ -1495,6 +1651,57 @@ export function ClipEditorView({
                     )}
                 </>
               )}
+
+              {/* Visual Intro Card Frame Preview (Mode 2) */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                autoHook.enabled &&
+                autoHook.mode === 'visual_intro' &&
+                hookPreviewIntroUrl &&
+                ((pinHookPreview && inspectorTab === 'autohook' && !isPlaying) ||
+                  (relPlayheadSec >= (autoHook.timing?.startOffsetSec ?? 0) &&
+                    relPlayheadSec <=
+                      (autoHook.timing?.startOffsetSec ?? 0) +
+                        (autoHook.timing?.durationSec ?? 3))) && (
+                  <img
+                    src={hookPreviewIntroUrl}
+                    alt="Intro visual do Auto Hook"
+                    className="pointer-events-none absolute inset-0 z-10 h-full w-full object-cover brightness-75"
+                  />
+                )}
+
+              {/* Interactive Auto Hook Live Preview Overlay */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                autoHook.enabled && (
+                  <AutoHookPreviewOverlay
+                    autoHook={autoHook}
+                    fallbackTitle={title}
+                    aspectRatio={aspectRatio}
+                    relPlayheadSec={relPlayheadSec}
+                    forceVisible={pinHookPreview && inspectorTab === 'autohook' && !isPlaying}
+                    interactive={inspectorTab === 'autohook'}
+                    showFaceGuide={showHookFaceGuide && inspectorTab === 'autohook'}
+                    onChangePosition={(nextPos) =>
+                      setAutoHook((prev) => ({
+                        ...prev,
+                        placement: 'custom',
+                        position: {
+                          ...(prev.position ?? {
+                            x: 0.5,
+                            y: 0.16,
+                            maxWidthPct: 86,
+                            autoFaceAvoidance: false,
+                          }),
+                          ...nextPos,
+                          autoFaceAvoidance: false,
+                        },
+                      }))
+                    }
+                  />
+                )}
             </div>
           </div>
 
@@ -1793,12 +2000,13 @@ export function ClipEditorView({
           <div className="border-b border-zinc-800 p-3">
             <div
               className={`grid gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1 ${
-                talkingEdit ? 'grid-cols-4' : 'grid-cols-3'
+                talkingEdit ? 'grid-cols-5' : 'grid-cols-4'
               }`}
             >
               {(
                 [
                   { id: 'trim', label: 'Recorte' },
+                  { id: 'autohook', label: 'Auto Hook' },
                   ...(talkingEdit
                     ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
                     : []),
@@ -2348,6 +2556,66 @@ export function ClipEditorView({
                   </p>
                 </div>
               </>
+            )}
+
+            {inspectorTab === 'autohook' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#09090B] p-2.5">
+                  <button
+                    type="button"
+                    disabled={!autoHook.enabled}
+                    onClick={handleTestAutoHookOpening}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1.5 text-[11px] font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
+                  >
+                    <Play className="h-3 w-3" />
+                    Testar abertura
+                  </button>
+
+                  <div className="flex items-center gap-3 text-[11px] text-zinc-300">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={pinHookPreview}
+                        onChange={(e) => setPinHookPreview(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-white"
+                      />
+                      Fixar preview
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showHookFaceGuide}
+                        onChange={(e) => setShowHookFaceGuide(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-white"
+                      />
+                      Guia de rosto
+                    </label>
+                  </div>
+                </div>
+
+                <AutoHookPanel
+                  value={autoHook}
+                  onChange={(next) => {
+                    setAutoHook(next);
+                    setPreviewMode('live');
+                    setCompareView('after');
+                  }}
+                  compact
+                  favoriteHeadlines={favoriteHookHeadlines}
+                  onToggleFavoriteHeadline={(h) => void handleToggleFavoriteHookHeadline(h)}
+                  onGenerateSuggestions={handleRegenerateAutoHook}
+                  generatingSuggestions={generatingHookSuggestions}
+                  onAnalyzeFacePosition={handleAnalyzeAutoHookPosition}
+                  analyzingPosition={analyzingHookPosition}
+                  fallbackHeadline={title}
+                />
+
+                {autoHook.enabled && (
+                  <p className="text-[11px] leading-relaxed text-zinc-500">
+                    Arraste a headline diretamente no vídeo acima para reposicionar ou ajuste pela barra lateral da caixa para redimensionar. Clique em Salvar ou Renderizar MP4 para aplicar no vídeo final.
+                  </p>
+                )}
+              </div>
             )}
 
             {inspectorTab === 'talking' && talkingEdit && (

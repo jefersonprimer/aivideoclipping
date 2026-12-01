@@ -76,6 +76,10 @@ import {
 import { prepareAutoHookForClip } from './server/autohook/AutoHookCompositionService.ts';
 import { analyzeClipForAutoHook } from './server/autohook/AutoHookAnalyzer.ts';
 import { generateAutoHookHeadlines } from './server/autohook/HeadlineGenerator.ts';
+import {
+  computeHookPreviewPlan,
+  extractHookIntroFrame,
+} from './server/autohook/HookPreviewRenderer.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -2167,6 +2171,64 @@ async function bootstrap() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Falha ao analisar posicionamento inteligente do Auto Hook.',
+      });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/autohook/preview', async (req, res) => {
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
+      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+      const body = (req.body ?? {}) as { autoHook?: Partial<AutoHookConfig> };
+      const effectiveAutoHook = sanitizeAutoHookConfig(
+        body.autoHook ?? clip.autoHook ?? {},
+        clip.autoHook
+      );
+      const plan = computeHookPreviewPlan({
+        autoHook: effectiveAutoHook,
+        fallbackTitle: clip.title,
+        aspectRatio: clip.aspectRatio,
+        clipDurationSec: Math.max(1, clip.endTime - clip.startTime),
+      });
+
+      let introFrameUrl: string | undefined;
+      if (effectiveAutoHook.mode === 'visual_intro' && media) {
+        const mediaPath = storage.getFilePath(media.relativePath);
+        if (fs.existsSync(mediaPath)) {
+          const ts = Math.max(
+            0,
+            Math.min(
+              Math.max(0, media.durationSec - 0.1),
+              clip.startTime + (effectiveAutoHook.introVisual?.frameTimestampSec ?? 0.5)
+            )
+          );
+          const relThumb = await extractHookIntroFrame({
+            projectId: clip.projectId,
+            clipId: clip.id,
+            mediaPath,
+            timestampSec: ts,
+          }).catch(() => undefined);
+          if (relThumb) {
+            const parts = relThumb.split('/');
+            if (parts.length >= 3) {
+              introFrameUrl = `/api/v1/thumbnails/${parts[1]}/${parts[2]}?t=${Date.now()}`;
+            }
+          }
+        }
+      }
+
+      res.json({ plan, introFrameUrl });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao gerar pré-visualização instantânea do Auto Hook.',
       });
     }
   });

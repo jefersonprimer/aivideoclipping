@@ -48,8 +48,8 @@ export function detectHooksTimeline(params: {
   const timeline: SecondHookSignal[] = [];
 
   for (let sec = 0; sec < totalSec; sec++) {
-    const a = audio.events[sec];
-    const v = scene.events[sec];
+    const a = audio?.events?.[sec];
+    const v = scene?.events?.[sec];
     const segs = segments.filter((s) => s.end > sec - 0.3 && s.start < sec + 2.2);
     const text = segs.map((s) => s.text.trim()).join(' ').trim();
 
@@ -64,7 +64,7 @@ export function detectHooksTimeline(params: {
     }
 
     // Acoustic hook cues (vocal jump, laughter, sudden surge after quiet setup)
-    const prevSilence = sec >= 1 && audio.events[sec - 1]?.isSilence;
+    const prevSilence = sec >= 1 && audio?.events?.[sec - 1]?.isSilence;
     if (prevSilence && a && !a.isSilence && a.energyScore >= 32) {
       score += 18;
       reasons.push('entrada vocal forte após pausa');
@@ -81,7 +81,7 @@ export function detectHooksTimeline(params: {
     }
 
     // Visual hook cues (non-choppy visual impact or motion onset)
-    const nearbyCuts = scene.events
+    const nearbyCuts = (scene?.events ?? [])
       .slice(Math.max(0, sec - 2), Math.min(totalSec, sec + 3))
       .filter((e) => e.isSceneCut).length;
 
