@@ -51,6 +51,7 @@ const STORAGE_CATEGORIES = [
   'longvideo_analysis',
   'talking_analysis',
   'music_library',
+  'audio_enhanced',
   'broll_assets',
   'job_checkpoints',
 ] as const;

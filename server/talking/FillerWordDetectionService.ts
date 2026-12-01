@@ -20,12 +20,12 @@ const MULTILANG_FILLER_RULES: FillerRule[] = [
   },
   {
     tokens: ['tipo'],
-    meaningfulContextRegex: /\b(um|uma|esse|este|aquele|cada|outro|qualquer|mesmo|todo)\s+tipo(\s+de)?\b/i,
+    meaningfulContextRegex: /\b(um|uma|esse|este|aquele|cada|outro|qualquer|mesmo|todo|que|qual|algum|nenhum)\s+tipo(\s+de)?\b|\btipo\s+de\b/i,
     label: 'Vício de linguagem ("tipo")',
   },
   {
     tokens: ['então'],
-    meaningfulContextRegex: /^\s*então\b.{12,}\b(porque|por isso|acontece|vamos|podemos)\b/i,
+    meaningfulContextRegex: /^\s*então\b.{12,}\b(porque|por isso|acontece|vamos|podemos)\b|\b(e|mas|então)\s+então\b|\bentão\s+(vamos|podemos|você|a gente|eu|ele)\b/i,
     label: 'Marcador de preenchimento ("então")',
   },
   {
@@ -62,10 +62,14 @@ const MULTILANG_FILLER_RULES: FillerRule[] = [
     tokens: ['basically', 'literally'],
     label: 'Overused filler',
   },
-  // Spanish fillers
+  // Spanish & French fillers
   {
     tokens: ['eh', 'este', 'pues'],
     label: 'Muletilla ("este/eh/pues")',
+  },
+  {
+    tokens: ['euh', 'ben'],
+    label: 'Hésitation vocale ("euh/ben")',
   },
 ];
 

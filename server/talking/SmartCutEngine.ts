@@ -264,8 +264,8 @@ export function remapSegmentsAfterCuts(
               };
             });
 
-    const keptWords = words
-      .map((w) => {
+    const keptWordEntries = words
+      .map((w, origIdx) => {
         const relS = Math.max(0, w.start - clipStart);
         const relE = Math.min(clipEnd - clipStart, w.end - clipStart);
         const mid = (relS + relE) / 2;
@@ -275,11 +275,60 @@ export function remapSegmentsAfterCuts(
         if (!insideKept || relE <= relS) return null;
         const es = mapSourceTimeToEditedTime(relS, kept);
         const ee = Math.max(es + 0.05, mapSourceTimeToEditedTime(relE, kept));
-        return { word: w.word, start: es, end: ee };
+        return { origIdx, word: { word: w.word, start: es, end: ee } };
       })
-      .filter((w): w is { word: string; start: number; end: number } => w !== null);
+      .filter(
+        (item): item is { origIdx: number; word: { word: string; start: number; end: number } } =>
+          item !== null
+      );
 
-    if (!keptWords.length) continue;
+    if (!keptWordEntries.length) continue;
+
+    const keptWords = keptWordEntries.map((item) => item.word);
+    const origToNewIdx = new Map<number, number>();
+    keptWordEntries.forEach((item, newIdx) => {
+      origToNewIdx.set(item.origIdx, newIdx);
+    });
+
+    const remappedEmojis = Array.isArray(seg.emojis)
+      ? seg.emojis
+          .map((emo) => {
+            let newWordIdx: number | undefined;
+            if (emo.position === 'start') {
+              newWordIdx = 0;
+            } else if (emo.position === 'end') {
+              newWordIdx = keptWords.length - 1;
+            } else if (Number.isInteger(emo.wordIndex)) {
+              const exact = origToNewIdx.get(Number(emo.wordIndex));
+              if (exact !== undefined) {
+                newWordIdx = exact;
+              } else {
+                // Find closest surviving word at or before the original word index
+                const prevEntry = keptWordEntries
+                  .filter((k) => k.origIdx <= Number(emo.wordIndex))
+                  .pop();
+                newWordIdx = prevEntry
+                  ? origToNewIdx.get(prevEntry.origIdx)
+                  : 0;
+              }
+            } else {
+              newWordIdx = keptWords.length - 1;
+            }
+
+            const clampedIdx = Math.max(0, Math.min(keptWords.length - 1, newWordIdx ?? 0));
+            const newTs =
+              emo.position === 'start'
+                ? keptWords[0].start
+                : keptWords[clampedIdx].end;
+
+            return {
+              ...emo,
+              wordIndex: clampedIdx,
+              timestamp: Number(newTs.toFixed(3)),
+            };
+          })
+          .filter((e) => Boolean(e.emoji))
+      : undefined;
 
     remapped.push({
       ...seg,
@@ -287,6 +336,7 @@ export function remapSegmentsAfterCuts(
       end: keptWords[keptWords.length - 1].end,
       text: keptWords.map((w) => w.word).join(' '),
       words: keptWords,
+      emojis: remappedEmojis && remappedEmojis.length > 0 ? remappedEmojis : undefined,
     });
   }
 

@@ -94,7 +94,51 @@ export function detectBadTakesForSpeechCleanup(params: {
         continue;
       }
 
-      // Check if next segment is from same speaker restarting cleanly
+      // Check if the immediately preceding segment from the same speaker was the failed attempt
+      const prevSeg = i > 0 ? inRange[i - 1] : undefined;
+      if (
+        prevSeg &&
+        !claimedIds.has(prevSeg.id) &&
+        !isMultiSpeakerConflict(prevSeg, seg) &&
+        seg.start - prevSeg.end <= 4.0
+      ) {
+        const prevTrimmed = prevSeg.text.trim();
+        const prevRelStart = Number(Math.max(0, prevSeg.start - clipStart).toFixed(3));
+        const prevRelEnd = Number(Math.min(duration, prevSeg.end - clipStart).toFixed(3));
+        const prevTokens = tokenizeContent(prevTrimmed);
+        const nextTokens = nextSeg ? tokenizeContent(nextSeg.text) : [];
+        const prevLooksAborted =
+          /(?:\.\.\.|…|-|—)$/.test(prevTrimmed) ||
+          !/[.!?]$/.test(prevTrimmed) ||
+          prevTokens.length <= 10;
+        const overlapsNextAttempt =
+          nextTokens.length > 0 &&
+          jaccardAndPrefixScore(prevTokens, nextTokens).containment >= 0.35;
+
+        if (prevRelEnd - prevRelStart >= 0.25 && (prevLooksAborted || overlapsNextAttempt)) {
+          claimedIds.add(prevSeg.id);
+          changes.push({
+            id: `sc-take-${crypto.randomUUID().slice(0, 6)}`,
+            type: 'bad_take',
+            subType: 'aborted_false_start',
+            originalStartSec: prevRelStart,
+            originalEndSec: prevRelEnd,
+            durationSec: Number((prevRelEnd - prevRelStart).toFixed(3)),
+            originalText: prevTrimmed,
+            resultingText: nextSeg
+              ? `[mantido take final: "${nextSeg.text.trim().slice(0, 72)}"]`
+              : '[tentativa anterior descartada]',
+            reason: 'Tentativa anterior interrompida antes do reinício da fala',
+            confidence: overlapsNextAttempt ? 0.92 : 0.85,
+            status: 'approved',
+            needsUserApproval: false,
+            segmentId: prevSeg.id,
+            speaker: prevSeg.speaker,
+            language,
+          });
+        }
+      }
+
       const match = trimmed.match(RESTART_MARKERS_REGEX);
       const markerText = match?.[0] ?? 'reinício de frase';
       claimedIds.add(seg.id);
@@ -133,11 +177,28 @@ export function detectBadTakesForSpeechCleanup(params: {
     const tokensB = tokenizeContent(nextSeg.text);
     if (!tokensA.length || !tokensB.length) continue;
 
-    const { jaccard, prefixMatchCount, containment } = jaccardAndPrefixScore(tokensA, tokensB);
+    // If nextSeg is an explicit restart marker, let the nextSeg iteration handle both prevSeg + restart cleanly
+    if (RESTART_MARKERS_REGEX.test(nextSeg.text.trim())) {
+      continue;
+    }
+
+    // Also look ahead to a 3rd segment if the speaker made multiple consecutive attempts
+    const thirdSeg = inRange[i + 2];
+    const compareTarget =
+      thirdSeg &&
+      !claimedIds.has(thirdSeg.id) &&
+      !isMultiSpeakerConflict(nextSeg, thirdSeg) &&
+      thirdSeg.start - nextSeg.end <= 4.0 &&
+      /(?:\.\.\.|…|-|—)$/.test(nextSeg.text.trim())
+        ? thirdSeg
+        : nextSeg;
+
+    const targetTokens = compareTarget === thirdSeg ? tokenizeContent(thirdSeg.text) : tokensB;
+    const { jaccard, prefixMatchCount, containment } = jaccardAndPrefixScore(tokensA, targetTokens);
     const endsAborted = /(?:\.\.\.|…|-|—)$/.test(trimmed);
     const lacksTerminalPunct = !/[.!?]$/.test(trimmed);
     const nextIsLongerOrComplete =
-      tokensB.length > tokensA.length || /[.!?]$/.test(nextSeg.text.trim());
+      targetTokens.length > tokensA.length || /[.!?]$/.test(compareTarget.text.trim());
 
     // 2. False start / aborted sentence followed immediately by complete re-take
     const isStrongFalseStart =
@@ -148,7 +209,7 @@ export function detectBadTakesForSpeechCleanup(params: {
     // 3. Repeated full explanation / second take where the final version supersedes the earlier one
     const isDuplicateTake =
       jaccard >= 0.68 ||
-      (containment >= 0.78 && tokensA.length >= 3 && tokensB.length >= tokensA.length);
+      (containment >= 0.78 && tokensA.length >= 3 && targetTokens.length >= tokensA.length);
 
     if (isStrongFalseStart) {
       claimedIds.add(seg.id);
@@ -160,7 +221,7 @@ export function detectBadTakesForSpeechCleanup(params: {
         originalEndSec: relEnd,
         durationSec: Number((relEnd - relStart).toFixed(3)),
         originalText: trimmed,
-        resultingText: `[mantido take completo: "${nextSeg.text.trim().slice(0, 72)}"]`,
+        resultingText: `[mantido take completo: "${compareTarget.text.trim().slice(0, 72)}"]`,
         reason: 'Início de frase interrompido seguido de regravação completa',
         confidence: 0.88,
         status: 'approved',
@@ -175,7 +236,7 @@ export function detectBadTakesForSpeechCleanup(params: {
       // flag as pending so intentional emphasis isn't lost blindly.
       const clearImprovement =
         endsAborted ||
-        tokensB.length >= tokensA.length + 2 ||
+        targetTokens.length >= tokensA.length + 2 ||
         FILLER_STRIP_REGEX.test(trimmed);
       FILLER_STRIP_REGEX.lastIndex = 0;
 
@@ -187,7 +248,7 @@ export function detectBadTakesForSpeechCleanup(params: {
         originalEndSec: relEnd,
         durationSec: Number((relEnd - relStart).toFixed(3)),
         originalText: trimmed,
-        resultingText: `[mantido take final: "${nextSeg.text.trim().slice(0, 72)}"]`,
+        resultingText: `[mantido take final: "${compareTarget.text.trim().slice(0, 72)}"]`,
         reason: clearImprovement
           ? 'Repetição da mesma fala — mantendo versão final mais limpa'
           : 'Frase semelhante repetida — revise para confirmar se não é ênfase intencional',
@@ -200,6 +261,8 @@ export function detectBadTakesForSpeechCleanup(params: {
       });
     }
   }
+
+  changes.sort((a, b) => a.originalStartSec - b.originalStartSec);
 
   return {
     changes,

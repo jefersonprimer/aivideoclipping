@@ -40,6 +40,7 @@ const HESITATION_TOKENS = new Set([
   'er',
   'erm',
   'eh',
+  'euh',
 ]);
 
 const FALSE_START_BIGRAMS = new Set([

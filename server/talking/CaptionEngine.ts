@@ -1,5 +1,7 @@
 import { generateAssContent, getTargetDimensions } from '../ffmpeg.ts';
+import type { EmojiOverlayPlacement } from '../aiemoji/EmojiOverlayPlanner.ts';
 import type {
+  AiEmojiConfig,
   AspectRatio,
   AutoHookConfig,
   MotionGraphicsConfig,
@@ -42,6 +44,9 @@ export function buildTalkingEditAssContent(params: {
   graphics?: TalkingGraphicElement[];
   keptIntervals: KeptIntervalMap[];
   aiEmojis?: boolean;
+  aiEmojiConfig?: AiEmojiConfig;
+  emojiOverlayMode?: 'ass_inline' | 'png_overlay';
+  collectEmojiOverlays?: EmojiOverlayPlacement[];
   motionGraphics?: MotionGraphicsConfig;
   widthOverride?: number;
   heightOverride?: number;
@@ -56,6 +61,9 @@ export function buildTalkingEditAssContent(params: {
     graphics = [],
     keptIntervals,
     aiEmojis,
+    aiEmojiConfig,
+    emojiOverlayMode,
+    collectEmojiOverlays,
     motionGraphics,
     widthOverride,
     heightOverride,
@@ -76,6 +84,9 @@ export function buildTalkingEditAssContent(params: {
       heightOverride,
       motionGraphics,
       motionKeptIntervals: keptIntervals,
+      aiEmojiConfig,
+      emojiOverlayMode,
+      collectEmojiOverlays,
     }
   );
 

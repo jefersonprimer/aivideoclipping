@@ -1,4 +1,6 @@
 import type {
+  AiEmojiCategory,
+  AiEmojiConfig,
   AppSettings,
   AspectRatio,
   AutoHookConfig,
@@ -6,6 +8,8 @@ import type {
   AutoHookStyleId,
   AutoHookSuggestion,
   Clip,
+  EnhanceAudioConfig,
+  EnhanceAudioProgressEvent,
   EnhancementOptions,
   EnrichedProject,
   FramingMode,
@@ -149,6 +153,8 @@ export const api = {
         autoHook?: AutoHookConfig;
         motionGraphics?: MotionGraphicsConfig;
         speechCleanup?: SpeechCleanupConfig;
+        aiEmojiConfig?: Partial<AiEmojiConfig>;
+        enhanceAudio?: Partial<EnhanceAudioConfig>;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
@@ -271,6 +277,8 @@ export const api = {
         autoHook?: Partial<AutoHookConfig>;
         motionGraphics?: Partial<MotionGraphicsConfig>;
         speechCleanup?: Partial<SpeechCleanupConfig>;
+        aiEmojiConfig?: Partial<AiEmojiConfig>;
+        enhanceAudio?: Partial<EnhanceAudioConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
@@ -538,6 +546,104 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+  },
+
+  aiEmojis: {
+    generate: (
+      clipId: string,
+      payload?: { aiEmojiConfig?: Partial<AiEmojiConfig> }
+    ) =>
+      request<{
+        clip: Clip;
+        transcript: Transcript;
+        segments: TranscriptSegment[];
+        aiEmojiConfig: AiEmojiConfig;
+        summary: {
+          totalEmojis: number;
+          analyzedSegments: number;
+          categoriesUsed: AiEmojiCategory[];
+        };
+      }>(`/api/v1/clips/${clipId}/ai-emojis/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    clear: (clipId: string) =>
+      request<{
+        clip: Clip;
+        transcript: Transcript | null;
+        segments: TranscriptSegment[];
+        aiEmojiConfig: AiEmojiConfig;
+      }>(`/api/v1/clips/${clipId}/ai-emojis/clear`, {
+        method: 'POST',
+      }),
+  },
+
+  enhanceAudio: {
+    listBackends: () =>
+      request<{
+        backends: {
+          ffmpeg_adaptive: boolean;
+          rnnoise: boolean;
+          deepfilternet: boolean;
+        };
+      }>('/api/v1/enhance-audio/backends'),
+    subscribeProgress: (
+      clipId: string,
+      onUpdate: (event: EnhanceAudioProgressEvent) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource(`/api/v1/clips/${clipId}/enhance-audio/events`);
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as EnhanceAudioProgressEvent;
+          onUpdate(parsed);
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
+    process: (
+      clipId: string,
+      payload?: { enhanceAudio?: Partial<EnhanceAudioConfig>; force?: boolean }
+    ) =>
+      request<{
+        clip: Clip;
+        enhanceAudio: EnhanceAudioConfig;
+        streamUrl?: string;
+        cancelled?: boolean;
+        backends?: {
+          ffmpeg_adaptive: boolean;
+          rnnoise: boolean;
+          deepfilternet: boolean;
+        };
+      }>(`/api/v1/clips/${clipId}/enhance-audio/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    cancel: (clipId: string) =>
+      request<{
+        cancelled: boolean;
+        clip: Clip;
+        enhanceAudio: EnhanceAudioConfig;
+      }>(`/api/v1/clips/${clipId}/enhance-audio/cancel`, {
+        method: 'POST',
+      }),
+    restore: (clipId: string) =>
+      request<{
+        clip: Clip;
+        enhanceAudio: EnhanceAudioConfig;
+      }>(`/api/v1/clips/${clipId}/enhance-audio/restore`, {
+        method: 'POST',
+      }),
+    getStreamUrl: (clipId: string, cacheHash?: string) =>
+      `/api/v1/clips/${clipId}/enhance-audio/stream${cacheHash ? `?v=${encodeURIComponent(cacheHash)}` : ''}`,
   },
 };
 

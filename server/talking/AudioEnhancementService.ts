@@ -254,6 +254,7 @@ export function buildSpeechPlusMusicGraph(params: {
   durationSec: number;
   audioConfig: TalkingAudioEnhancementConfig;
   musicConfig: TalkingBackgroundMusicConfig;
+  skipVoiceFilters?: boolean;
 }): string[] {
   const {
     voiceInLabel,
@@ -262,9 +263,10 @@ export function buildSpeechPlusMusicGraph(params: {
     durationSec,
     audioConfig,
     musicConfig,
+    skipVoiceFilters = false,
   } = params;
 
-  const voiceFilters = buildVoiceEnhancementFilters(audioConfig);
+  const voiceFilters = skipVoiceFilters ? [] : buildVoiceEnhancementFilters(audioConfig);
   const graph: string[] = [];
 
   const voicePrep = voiceFilters.length

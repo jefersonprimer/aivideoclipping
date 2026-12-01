@@ -45,6 +45,13 @@ import {
   type SpeechCleanupAction,
 } from '../speechcleanup/SpeechCleanupReviewEditor';
 import { buildClientSpeechCleanupConfig } from '../speechcleanup/speechCleanupPresets';
+import { AiEmojiPanel } from '../aiemoji/AiEmojiPanel';
+import {
+  createDefaultClientAiEmojiConfig,
+  sanitizeClientAiEmojiConfig,
+} from '../aiemoji/aiEmojiPresets';
+import { EnhanceAudioPanel } from '../enhanceaudio/EnhanceAudioPanel';
+import { createDefaultClientEnhanceAudioConfig } from '../enhanceaudio/enhanceAudioPresets';
 import {
   AUDIO_PRESET_LABELS,
   COLOR_PRESET_LABELS,
@@ -54,12 +61,14 @@ import {
 } from '../projects/talkingPresets';
 import {
   SUBTITLE_PRESETS,
+  type AiEmojiConfig,
   type AspectRatio,
   type AudioEnhancementPreset,
   type AutoHookConfig,
   type BRollSuggestionMode,
   type Clip,
   type ColorEnhancementPreset,
+  type EnhanceAudioConfig,
   type FramingMode,
   type MediaFile,
   type MotionGraphicsConfig,
@@ -70,6 +79,7 @@ import {
   type SplitScreenConfig,
   type SmartLayoutConfig,
   type SplitTrackKeyframe,
+  type SubtitleEmojiItem,
   type SubtitlePosition,
   type SubtitleStyle,
   type TalkingEditClipMetadata,
@@ -314,19 +324,37 @@ export function ClipEditorView({
     originalText: string;
     cleanedText: string;
   } | null>(null);
+  const [aiEmojiConfig, setAiEmojiConfig] = useState<AiEmojiConfig>(() =>
+    createDefaultClientAiEmojiConfig({ enabled: false })
+  );
+  const [generatingAiEmojis, setGeneratingAiEmojis] = useState(false);
+  const [clearingAiEmojis, setClearingAiEmojis] = useState(false);
+  const [enhanceAudio, setEnhanceAudio] = useState<EnhanceAudioConfig>(() =>
+    createDefaultClientEnhanceAudioConfig()
+  );
+  const [abAudioMode, setAbAudioMode] = useState<'enhanced' | 'original'>('enhanced');
+  const [processingEnhanceAudio, setProcessingEnhanceAudio] = useState(false);
+  const [enhanceProgressPct, setEnhanceProgressPct] = useState(0);
+  const [enhanceProgressMsg, setEnhanceProgressMsg] = useState('');
+  const [audioBackends, setAudioBackends] = useState<{
+    ffmpeg_adaptive: boolean;
+    rnnoise: boolean;
+    deepfilternet: boolean;
+  }>({ ffmpeg_adaptive: true, rnnoise: false, deepfilternet: false });
   const [musicTracks, setMusicTracks] = useState<MusicLibraryTrack[]>([]);
   const [compareView, setCompareView] = useState<'after' | 'before'>('after');
   const [previewingMusic, setPreviewingMusic] = useState(false);
   const [uploadingBrollId, setUploadingBrollId] = useState<string | null>(null);
   const [uploadingCustomMusic, setUploadingCustomMusic] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
 
   // UI state
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
-    'trim' | 'autohook' | 'motion' | 'cleanup' | 'talking' | 'subtitles' | 'transcript'
+    'trim' | 'autohook' | 'motion' | 'cleanup' | 'audio' | 'talking' | 'subtitles' | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [saving, setSaving] = useState(false);
@@ -410,6 +438,22 @@ export function ClipEditorView({
             })
       );
       setCleanupTranscriptText(null);
+      setAiEmojiConfig(
+        data.clip.aiEmojiConfig
+          ? sanitizeClientAiEmojiConfig(data.clip.aiEmojiConfig)
+          : createDefaultClientAiEmojiConfig({
+              enabled: Boolean(data.clip.enhancements?.aiEmojis),
+            })
+      );
+      const loadedEnhance = data.clip.enhanceAudio
+        ? createDefaultClientEnhanceAudioConfig(data.clip.enhanceAudio)
+        : createDefaultClientEnhanceAudioConfig({
+            enabled: Boolean(data.clip.enhancements?.enhanceAudio),
+          });
+      setEnhanceAudio(loadedEnhance);
+      setAbAudioMode(
+        loadedEnhance.enabled && loadedEnhance.cachedRelativePath ? 'enhanced' : 'original'
+      );
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -427,12 +471,19 @@ export function ClipEditorView({
       .listLibrary()
       .then((res) => setMusicTracks(res.tracks ?? []))
       .catch(() => undefined);
+    void api.enhanceAudio
+      .listBackends()
+      .then((res) => {
+        if (res.backends) setAudioBackends(res.backends);
+      })
+      .catch(() => undefined);
     void api.settings
       .get()
       .then((res) => setFavoriteHookHeadlines(res.settings.favoriteHookHeadlines ?? []))
       .catch(() => undefined);
     return () => {
       audioPreviewRef.current?.pause();
+      enhancedAudioRef.current?.pause();
     };
   }, [loadData]);
 
@@ -481,50 +532,112 @@ export function ClipEditorView({
     }
   }, [startTime, endTime, previewMode, framingMode, currentTime]);
 
+  const syncCutSkip = useCallback(
+    (video: HTMLVideoElement): boolean => {
+      if (previewMode !== 'live' || compareView !== 'after') return false;
+      const rel = video.currentTime - startTime;
+      let jumpEndSec: number | null = null;
+
+      if (
+        talkingEdit?.smartCuts.enabled &&
+        talkingEdit.smartCuts.segments.length > 0
+      ) {
+        const insideCut = talkingEdit.smartCuts.segments.find(
+          (s) => s.kind !== 'keep' && s.approved && rel >= s.start && rel < s.end - 0.03
+        );
+        if (insideCut) jumpEndSec = insideCut.end;
+      } else if (
+        speechCleanup.enabled &&
+        speechCleanup.changes.length > 0
+      ) {
+        const insideCleanupCut = speechCleanup.changes.find(
+          (c) =>
+            c.status === 'approved' &&
+            rel >= c.originalStartSec &&
+            rel < c.originalEndSec - 0.03
+        );
+        if (insideCleanupCut) jumpEndSec = insideCleanupCut.originalEndSec;
+      }
+
+      if (jumpEndSec !== null) {
+        const jumpTo = Math.min(endTime - 0.04, startTime + jumpEndSec);
+        video.currentTime = jumpTo;
+        if (bottomVideoRef.current) {
+          bottomVideoRef.current.currentTime = jumpTo;
+        }
+        if (enhancedAudioRef.current) {
+          enhancedAudioRef.current.currentTime = Math.max(0, jumpTo - startTime);
+        }
+        setCurrentTime(jumpTo);
+        return true;
+      }
+      return false;
+    },
+    [previewMode, compareView, startTime, endTime, talkingEdit, speechCleanup]
+  );
+
+  const hasCachedEnhancedAudio = Boolean(
+    enhanceAudio.enabled &&
+    enhanceAudio.cachedRelativePath &&
+    media?.hasAudio
+  );
+  const usingEnhancedAudioTrack =
+    previewMode === 'live' && hasCachedEnhancedAudio && abAudioMode === 'enhanced';
+  const enhancedAudioStreamUrl =
+    clip && hasCachedEnhancedAudio
+      ? api.enhanceAudio.getStreamUrl(clip.id, enhanceAudio.cacheHash)
+      : undefined;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const ea = enhancedAudioRef.current;
+    if (!video || !ea) return;
+    if (usingEnhancedAudioTrack) {
+      const targetRel = Math.max(0, video.currentTime - startTime);
+      if (Math.abs(ea.currentTime - targetRel) > 0.06) {
+        ea.currentTime = targetRel;
+      }
+      if (!video.paused && ea.paused) {
+        void ea.play().catch(() => undefined);
+      }
+    } else if (!ea.paused) {
+      ea.pause();
+    }
+  }, [usingEnhancedAudioTrack, startTime, enhancedAudioStreamUrl]);
+
+  // High-precision 35ms monitor so short filler cuts (<250ms) are skipped cleanly during live cleaned preview
+  useEffect(() => {
+    if (!isPlaying || previewMode !== 'live' || compareView !== 'after') return;
+    const hasCuts =
+      (talkingEdit?.smartCuts.enabled &&
+        talkingEdit.smartCuts.segments.some((s) => s.kind !== 'keep' && s.approved)) ||
+      (speechCleanup.enabled && speechCleanup.changes.some((c) => c.status === 'approved'));
+    if (!hasCuts) return;
+
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        syncCutSkip(video);
+      }
+    }, 35);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, previewMode, compareView, talkingEdit, speechCleanup, syncCutSkip]);
+
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
     if (previewMode === 'live') {
-      if (compareView === 'after') {
-        const rel = video.currentTime - startTime;
-        let jumpEndSec: number | null = null;
-
-        if (
-          talkingEdit?.smartCuts.enabled &&
-          talkingEdit.smartCuts.segments.length > 0
-        ) {
-          const insideCut = talkingEdit.smartCuts.segments.find(
-            (s) => s.kind !== 'keep' && s.approved && rel >= s.start && rel < s.end - 0.04
-          );
-          if (insideCut) jumpEndSec = insideCut.end;
-        } else if (
-          speechCleanup.enabled &&
-          speechCleanup.changes.length > 0
-        ) {
-          const insideCleanupCut = speechCleanup.changes.find(
-            (c) =>
-              c.status === 'approved' &&
-              rel >= c.originalStartSec &&
-              rel < c.originalEndSec - 0.04
-          );
-          if (insideCleanupCut) jumpEndSec = insideCleanupCut.originalEndSec;
-        }
-
-        if (jumpEndSec !== null) {
-          const jumpTo = Math.min(endTime - 0.05, startTime + jumpEndSec);
-          video.currentTime = jumpTo;
-          if (bottomVideoRef.current) {
-            bottomVideoRef.current.currentTime = jumpTo;
-          }
-          setCurrentTime(jumpTo);
-          return;
-        }
+      if (syncCutSkip(video)) {
+        return;
       }
 
       if (video.currentTime >= endTime) {
         video.currentTime = startTime;
         if (bottomVideoRef.current) {
           bottomVideoRef.current.currentTime = startTime;
+        }
+        if (enhancedAudioRef.current) {
+          enhancedAudioRef.current.currentTime = 0;
         }
       } else if (
         bottomVideoRef.current &&
@@ -533,8 +646,21 @@ export function ClipEditorView({
       ) {
         bottomVideoRef.current.currentTime = video.currentTime;
       }
+
+      const ea = enhancedAudioRef.current;
+      if (ea && usingEnhancedAudioTrack) {
+        const expectedRel = Math.max(0, video.currentTime - startTime);
+        if (Math.abs(ea.currentTime - expectedRel) > 0.1) {
+          ea.currentTime = expectedRel;
+        }
+        if (!video.paused && ea.paused) {
+          void ea.play().catch(() => undefined);
+        }
+      }
+
       setCurrentTime(video.currentTime);
     } else {
+      enhancedAudioRef.current?.pause();
       setCurrentTime(startTime + video.currentTime);
     }
   };
@@ -542,6 +668,7 @@ export function ClipEditorView({
   const togglePlay = () => {
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
+    const ea = enhancedAudioRef.current;
     if (!video) return;
     if (video.paused) {
       if (previewMode === 'live' && (video.currentTime < startTime || video.currentTime >= endTime)) {
@@ -551,10 +678,15 @@ export function ClipEditorView({
         bot.currentTime = video.currentTime;
         void bot.play().catch(() => undefined);
       }
+      if (ea && usingEnhancedAudioTrack) {
+        ea.currentTime = Math.max(0, video.currentTime - startTime);
+        void ea.play().catch(() => undefined);
+      }
       void video.play().catch(() => undefined);
     } else {
       video.pause();
       bot?.pause();
+      ea?.pause();
     }
   };
 
@@ -568,6 +700,9 @@ export function ClipEditorView({
     video.currentTime = target;
     if (bottomVideoRef.current && previewMode === 'live') {
       bottomVideoRef.current.currentTime = target;
+    }
+    if (enhancedAudioRef.current && previewMode === 'live') {
+      enhancedAudioRef.current.currentTime = Math.max(0, clamped - startTime);
     }
   };
 
@@ -758,6 +893,8 @@ export function ClipEditorView({
         autoHook,
         motionGraphics,
         speechCleanup,
+        aiEmojiConfig,
+        enhanceAudio,
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
@@ -781,6 +918,12 @@ export function ClipEditorView({
         const dur = Math.max(1, updated.endTime - updated.startTime);
         setSpeechCleanup(buildClientSpeechCleanupConfig(dur, updated.speechCleanup));
       }
+      if (updated.aiEmojiConfig) {
+        setAiEmojiConfig(sanitizeClientAiEmojiConfig(updated.aiEmojiConfig));
+      }
+      if (updated.enhanceAudio) {
+        setEnhanceAudio(createDefaultClientEnhanceAudioConfig(updated.enhanceAudio));
+      }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
       onClipUpdated();
@@ -790,6 +933,75 @@ export function ClipEditorView({
       return null;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleProcessEnhanceAudio = async () => {
+    if (!clip) return;
+    setProcessingEnhanceAudio(true);
+    setEnhanceProgressPct(6);
+    setEnhanceProgressMsg('Iniciando melhoria de áudio...');
+    setError(null);
+    const unsubscribe = api.enhanceAudio.subscribeProgress(clip.id, (ev) => {
+      setEnhanceProgressPct(ev.progressPct);
+      setEnhanceProgressMsg(ev.message);
+    });
+    try {
+      const res = await api.enhanceAudio.process(clip.id, {
+        enhanceAudio: {
+          ...enhanceAudio,
+          enabled: true,
+        },
+      });
+      setClip(res.clip);
+      setEnhanceAudio(createDefaultClientEnhanceAudioConfig(res.enhanceAudio));
+      if (res.backends) {
+        setAudioBackends(res.backends);
+      }
+      if (!res.cancelled) {
+        setPreviewMode('live');
+        setAbAudioMode('enhanced');
+        setEnhanceProgressPct(100);
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao processar melhoria de áudio.'
+      );
+    } finally {
+      unsubscribe();
+      setProcessingEnhanceAudio(false);
+    }
+  };
+
+  const handleCancelEnhanceAudio = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.enhanceAudio.cancel(clip.id);
+      setClip(res.clip);
+      setEnhanceAudio(createDefaultClientEnhanceAudioConfig(res.enhanceAudio));
+      setProcessingEnhanceAudio(false);
+      setEnhanceProgressPct(0);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao cancelar processamento de áudio.'
+      );
+    }
+  };
+
+  const handleRestoreEnhanceAudio = async () => {
+    if (!clip) return;
+    try {
+      const res = await api.enhanceAudio.restore(clip.id);
+      setClip(res.clip);
+      setEnhanceAudio(createDefaultClientEnhanceAudioConfig(res.enhanceAudio));
+      setAbAudioMode('original');
+      enhancedAudioRef.current?.pause();
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao restaurar áudio original.'
+      );
     }
   };
 
@@ -1075,14 +1287,91 @@ export function ClipEditorView({
     }
   };
 
-  // Active subtitle chunk for live preview overlay
+  const handleGenerateAiEmojis = async () => {
+    if (!clip) return;
+    setGeneratingAiEmojis(true);
+    setError(null);
+    try {
+      const res = await api.aiEmojis.generate(clip.id, {
+        aiEmojiConfig: {
+          ...aiEmojiConfig,
+          enabled: true,
+        },
+      });
+      setClip(res.clip);
+      setAiEmojiConfig(sanitizeClientAiEmojiConfig(res.aiEmojiConfig));
+      if (res.transcript) {
+        setTranscript(res.transcript);
+        setSegments(res.transcript.segments);
+      }
+      if (!subtitleStyle.enabled) {
+        setSubtitleStyle((s) => ({ ...s, enabled: true }));
+      }
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar emojis inteligentes nas legendas.'
+      );
+    } finally {
+      setGeneratingAiEmojis(false);
+    }
+  };
+
+  const handleClearAiEmojis = async () => {
+    if (!clip) return;
+    setClearingAiEmojis(true);
+    setError(null);
+    try {
+      const res = await api.aiEmojis.clear(clip.id);
+      setClip(res.clip);
+      setAiEmojiConfig(sanitizeClientAiEmojiConfig(res.aiEmojiConfig));
+      if (res.transcript) {
+        setTranscript(res.transcript);
+        setSegments(res.transcript.segments);
+      } else {
+        setSegments((prev) =>
+          prev.map((seg) =>
+            seg.end > startTime && seg.start < endTime
+              ? { ...seg, emojis: undefined }
+              : seg
+          )
+        );
+      }
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao remover emojis das legendas.'
+      );
+    } finally {
+      setClearingAiEmojis(false);
+    }
+  };
+
+  const handleUpdateSegmentEmojis = (
+    segmentId: string,
+    nextEmojis: SubtitleEmojiItem[] | undefined
+  ) => {
+    setSegments((prev) =>
+      prev.map((seg) => (seg.id === segmentId ? { ...seg, emojis: nextEmojis } : seg))
+    );
+  };
+
+  // Active subtitle chunk for live preview overlay (respecting cleaned cuts in 'after' mode and AI Emojis)
   const activeSubtitleChunk = useMemo(() => {
     if (!subtitleStyle.enabled) return null;
     const chunkSize = aspectRatio === '9:16' ? 3 : 6;
+    const activeApprovedCuts =
+      previewMode === 'live' && compareView === 'after' && speechCleanup.enabled
+        ? speechCleanup.changes.filter((c) => c.status === 'approved')
+        : [];
 
     for (const seg of segments) {
       if (currentTime < seg.start || currentTime > seg.end) continue;
-      const words: TranscriptWord[] =
+      const rawWords: TranscriptWord[] =
         seg.words && seg.words.length > 0
           ? seg.words
           : seg.text
@@ -1098,18 +1387,107 @@ export function ClipEditorView({
                 };
               });
 
-      for (let i = 0; i < words.length; i += chunkSize) {
-        const chunk = words.slice(i, i + chunkSize);
-        if (chunk.length === 0) continue;
-        const cStart = chunk[0].start;
-        const cEnd = chunk[chunk.length - 1].end;
+      const indexedWords =
+        activeApprovedCuts.length > 0
+          ? rawWords
+              .map((w, origIdx) => ({ w, origIdx }))
+              .filter(({ w }) => {
+                const relMid = (w.start + w.end) / 2 - startTime;
+                return !activeApprovedCuts.some(
+                  (c) =>
+                    c.type !== 'pause' &&
+                    relMid >= c.originalStartSec - 0.02 &&
+                    relMid <= c.originalEndSec + 0.02
+                );
+              })
+          : rawWords.map((w, origIdx) => ({ w, origIdx }));
+
+      const visibleEmojis = (seg.emojis ?? []).filter((e) => {
+        if (e.source === 'manual') return true;
+        if (!aiEmojiConfig.enabled) return false;
+        if (e.category && aiEmojiConfig.allowedCategories[e.category] === false) {
+          return false;
+        }
+        return true;
+      });
+
+      for (let i = 0; i < indexedWords.length; i += chunkSize) {
+        const chunkItems = indexedWords.slice(i, i + chunkSize);
+        if (chunkItems.length === 0) continue;
+        const cStart = chunkItems[0].w.start;
+        const cEnd = chunkItems[chunkItems.length - 1].w.end;
         if (currentTime >= cStart - 0.05 && currentTime <= cEnd + 0.15) {
-          return chunk;
+          const origIndices = new Set(chunkItems.map((item) => item.origIdx));
+          const minOrigIdx = chunkItems[0].origIdx;
+          const maxOrigIdx = chunkItems[chunkItems.length - 1].origIdx;
+          const isFirstChunk = i === 0;
+          const isLastChunk = i + chunkSize >= indexedWords.length;
+
+          const startEmojis: SubtitleEmojiItem[] = [];
+          const afterWordEmojis = new Map<number, SubtitleEmojiItem[]>();
+          const endEmojis: SubtitleEmojiItem[] = [];
+
+          for (const em of visibleEmojis) {
+            if (em.position === 'start') {
+              const targetOrig = Math.max(
+                0,
+                Math.min(Math.max(0, rawWords.length - 1), em.wordIndex ?? 0)
+              );
+              if (origIndices.has(targetOrig) || (isFirstChunk && targetOrig < minOrigIdx)) {
+                startEmojis.push(em);
+              }
+            } else if (em.position === 'after_word') {
+              const targetOrig = Math.max(
+                0,
+                Math.min(
+                  Math.max(0, rawWords.length - 1),
+                  em.wordIndex ?? Math.max(0, rawWords.length - 1)
+                )
+              );
+              const localIdx = chunkItems.findIndex((item) => item.origIdx === targetOrig);
+              if (localIdx !== -1) {
+                const list = afterWordEmojis.get(localIdx) ?? [];
+                list.push(em);
+                afterWordEmojis.set(localIdx, list);
+              } else if (isLastChunk && targetOrig > maxOrigIdx) {
+                endEmojis.push(em);
+              }
+            } else {
+              const targetOrig = Math.max(
+                0,
+                Math.min(
+                  Math.max(0, rawWords.length - 1),
+                  em.wordIndex ?? Math.max(0, rawWords.length - 1)
+                )
+              );
+              if (origIndices.has(targetOrig) || (isLastChunk && targetOrig >= maxOrigIdx)) {
+                endEmojis.push(em);
+              }
+            }
+          }
+
+          return {
+            words: chunkItems.map((item) => item.w),
+            startEmojis,
+            afterWordEmojis,
+            endEmojis,
+          };
         }
       }
     }
     return null;
-  }, [segments, currentTime, subtitleStyle.enabled, aspectRatio]);
+  }, [
+    segments,
+    currentTime,
+    subtitleStyle.enabled,
+    aspectRatio,
+    previewMode,
+    compareView,
+    speechCleanup.enabled,
+    speechCleanup.changes,
+    startTime,
+    aiEmojiConfig,
+  ]);
 
   const clipSegments = useMemo(() => {
     return segments.filter((s) => s.end >= startTime && s.start <= endTime);
@@ -1423,6 +1801,7 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
+                    muted={usingEnhancedAudioTrack}
                     src={`/api/v1/media/${media.id}/stream`}
                     onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                     onTimeUpdate={handleTimeUpdate}
@@ -1495,6 +1874,7 @@ export function ClipEditorView({
                         <div className="relative h-full w-full overflow-hidden bg-black">
                           <video
                             ref={videoRef}
+                            muted={usingEnhancedAudioTrack}
                             src={`/api/v1/media/${media.id}/stream`}
                             onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                             onPlay={() => setIsPlaying(true)}
@@ -1508,6 +1888,7 @@ export function ClipEditorView({
                           <div className={`relative w-full overflow-hidden bg-black ${fullCam ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
                             <video
                               ref={videoRef}
+                              muted={usingEnhancedAudioTrack}
                               src={`/api/v1/media/${media.id}/stream`}
                               onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
                               onPlay={() => {
@@ -1547,6 +1928,7 @@ export function ClipEditorView({
                     <div className="relative h-1/2 w-full overflow-hidden border-b border-zinc-800/70 bg-black">
                       <video
                         ref={videoRef}
+                        muted={usingEnhancedAudioTrack}
                         src={`/api/v1/media/${media.id}/stream`}
                         onPlay={() => {
                           setIsPlaying(true);
@@ -1661,65 +2043,24 @@ export function ClipEditorView({
                       </div>
                     </div>
                   )}
-
-                  {/* Live Synchronized Subtitle Preview Overlay */}
-                  {compareView === 'after' && subtitleStyle.enabled && activeSubtitleChunk && (
-                    <div
-                      className={`pointer-events-none absolute left-4 right-4 flex justify-center text-center ${
-                        subtitleStyle.position === 'top'
-                          ? 'top-8'
-                          : subtitleStyle.position === 'middle'
-                            ? 'top-1/2 -translate-y-1/2'
-                            : 'bottom-10'
-                      }`}
-                    >
-                      <div
-                        className="inline-flex flex-wrap justify-center gap-x-1.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
-                        style={{
-                          fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
-                          letterSpacing: `${subtitleStyle.letterSpacing ?? 0}px`,
-                          backgroundColor: subtitleStyle.backgroundBox
-                            ? `${subtitleStyle.backgroundColor}CC`
-                            : 'transparent',
-                          textShadow: subtitleStyle.backgroundBox
-                            ? 'none'
-                            : `0 ${Math.max(1, subtitleStyle.shadowDepth ?? 2)}px ${Math.max(3, (subtitleStyle.outlineWidth ?? 4) * 1.5)}px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
-                        }}
-                      >
-                        {activeSubtitleChunk.map((w, idx) => {
-                          const isCurrentWord =
-                            subtitleStyle.wordHighlight &&
-                            currentTime >= w.start &&
-                            currentTime <= w.end + 0.08;
-                          const displayWord = subtitleStyle.uppercase
-                            ? w.word.toUpperCase()
-                            : w.word;
-                          return (
-                            <span
-                              key={`${w.word}-${idx}`}
-                              style={{
-                                color: isCurrentWord
-                                  ? subtitleStyle.highlightColor
-                                  : subtitleStyle.primaryColor,
-                                transform: isCurrentWord ? 'scale(1.06)' : 'scale(1)',
-                                transition: 'transform 100ms ease',
-                              }}
-                            >
-                              {displayWord}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
                 </>
               ) : (
                 <>
                   <video
                     ref={videoRef}
+                    muted={usingEnhancedAudioTrack}
                     src={`/api/v1/media/${media.id}/stream`}
-                    onPlay={() => setIsPlaying(true)}
-                    onPause={() => setIsPlaying(false)}
+                    onPlay={() => {
+                      setIsPlaying(true);
+                      if (usingEnhancedAudioTrack && enhancedAudioRef.current && videoRef.current) {
+                        enhancedAudioRef.current.currentTime = Math.max(0, videoRef.current.currentTime - startTime);
+                        void enhancedAudioRef.current.play().catch(() => undefined);
+                      }
+                    }}
+                    onPause={() => {
+                      setIsPlaying(false);
+                      enhancedAudioRef.current?.pause();
+                    }}
                     onTimeUpdate={handleTimeUpdate}
                     onClick={togglePlay}
                     className="h-full w-full object-cover cursor-pointer"
@@ -1797,61 +2138,93 @@ export function ClipEditorView({
                       </div>
                     </div>
                   )}
-
-                  {/* Live Synchronized Subtitle Preview Overlay */}
-                  {compareView === 'after' &&
-                    subtitleStyle.enabled &&
-                    activeSubtitleChunk && (
-                      <div
-                        className={`pointer-events-none absolute left-4 right-4 flex justify-center text-center ${
-                          subtitleStyle.position === 'top'
-                            ? 'top-8'
-                            : subtitleStyle.position === 'middle'
-                              ? 'top-1/2 -translate-y-1/2'
-                              : 'bottom-10'
-                        }`}
-                      >
-                        <div
-                          className="inline-flex flex-wrap justify-center gap-x-1.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
-                          style={{
-                            fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
-                            letterSpacing: `${subtitleStyle.letterSpacing ?? 0}px`,
-                            backgroundColor: subtitleStyle.backgroundBox
-                              ? `${subtitleStyle.backgroundColor}CC`
-                              : 'transparent',
-                            textShadow: subtitleStyle.backgroundBox
-                              ? 'none'
-                              : `0 ${Math.max(1, subtitleStyle.shadowDepth ?? 2)}px ${Math.max(3, (subtitleStyle.outlineWidth ?? 4) * 1.5)}px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
-                          }}
-                        >
-                          {activeSubtitleChunk.map((w, idx) => {
-                            const isCurrentWord =
-                              subtitleStyle.wordHighlight &&
-                              currentTime >= w.start &&
-                              currentTime <= w.end + 0.08;
-                            const displayWord = subtitleStyle.uppercase
-                              ? w.word.toUpperCase()
-                              : w.word;
-                            return (
-                              <span
-                                key={`${w.word}-${idx}`}
-                                style={{
-                                  color: isCurrentWord
-                                    ? subtitleStyle.highlightColor
-                                    : subtitleStyle.primaryColor,
-                                  transform: isCurrentWord ? 'scale(1.06)' : 'scale(1)',
-                                  transition: 'transform 100ms ease',
-                                }}
-                              >
-                                {displayWord}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
                 </>
               )}
+
+              {/* Shared Live Synchronized Subtitle + AI Emoji Preview Overlay (all framing modes) */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                subtitleStyle.enabled &&
+                activeSubtitleChunk && (
+                  <div
+                    className={`pointer-events-none absolute left-3 right-3 z-20 flex justify-center text-center ${
+                      subtitleStyle.position === 'top'
+                        ? 'top-8'
+                        : subtitleStyle.position === 'middle'
+                          ? 'top-1/2 -translate-y-1/2'
+                          : 'bottom-10'
+                    }`}
+                  >
+                    <div
+                      className="inline-flex max-w-[94%] flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
+                      style={{
+                        fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
+                        letterSpacing: `${subtitleStyle.letterSpacing ?? 0}px`,
+                        backgroundColor: subtitleStyle.backgroundBox
+                          ? `${subtitleStyle.backgroundColor}CC`
+                          : 'transparent',
+                        textShadow: subtitleStyle.backgroundBox
+                          ? 'none'
+                          : `0 ${Math.max(1, subtitleStyle.shadowDepth ?? 2)}px ${Math.max(3, (subtitleStyle.outlineWidth ?? 4) * 1.5)}px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
+                      }}
+                    >
+                      {activeSubtitleChunk.startEmojis.map((em) => (
+                        <span
+                          key={em.id}
+                          className="inline-block leading-none select-none"
+                          style={{ fontSize: '1.08em', textShadow: 'none' }}
+                        >
+                          {em.emoji}
+                        </span>
+                      ))}
+                      {activeSubtitleChunk.words.map((w, idx) => {
+                        const isCurrentWord =
+                          subtitleStyle.wordHighlight &&
+                          currentTime >= w.start &&
+                          currentTime <= w.end + 0.08;
+                        const displayWord = subtitleStyle.uppercase
+                          ? w.word.toUpperCase()
+                          : w.word;
+                        const inlineAfter =
+                          activeSubtitleChunk.afterWordEmojis.get(idx) ?? [];
+                        return (
+                          <React.Fragment key={`${w.word}-${idx}`}>
+                            <span
+                              style={{
+                                color: isCurrentWord
+                                  ? subtitleStyle.highlightColor
+                                  : subtitleStyle.primaryColor,
+                                transform: isCurrentWord ? 'scale(1.06)' : 'scale(1)',
+                                transition: 'transform 100ms ease',
+                              }}
+                            >
+                              {displayWord}
+                            </span>
+                            {inlineAfter.map((em) => (
+                              <span
+                                key={em.id}
+                                className="inline-block leading-none select-none"
+                                style={{ fontSize: '1.08em', textShadow: 'none' }}
+                              >
+                                {em.emoji}
+                              </span>
+                            ))}
+                          </React.Fragment>
+                        );
+                      })}
+                      {activeSubtitleChunk.endEmojis.map((em) => (
+                        <span
+                          key={em.id}
+                          className="inline-block leading-none select-none"
+                          style={{ fontSize: '1.08em', textShadow: 'none' }}
+                        >
+                          {em.emoji}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
               {/* Visual Intro Card Frame Preview (Mode 2) */}
               {!selectingCamera &&
@@ -1973,11 +2346,39 @@ export function ClipEditorView({
                 </button>
               </div>
 
-              <div className="font-mono text-xs text-zinc-300 tabular-nums">
-                {formatTimecode(Math.max(0, currentTime - startTime))} /{' '}
-                <span className="text-zinc-500">
-                  {formatTimecode(clipDuration)}
-                </span>
+              <div className="flex items-center gap-3">
+                {previewMode === 'live' && hasCachedEnhancedAudio && (
+                  <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAbAudioMode('original')}
+                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                        abAudioMode === 'original'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Original
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAbAudioMode('enhanced')}
+                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                        abAudioMode === 'enhanced'
+                          ? 'bg-emerald-500/20 text-emerald-200'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Áudio IA
+                    </button>
+                  </div>
+                )}
+                <div className="font-mono text-xs text-zinc-300 tabular-nums">
+                  {formatTimecode(Math.max(0, currentTime - startTime))} /{' '}
+                  <span className="text-zinc-500">
+                    {formatTimecode(clipDuration)}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -2297,6 +2698,15 @@ export function ClipEditorView({
             onEnded={() => setPreviewingMusic(false)}
             className="hidden"
           />
+          {enhancedAudioStreamUrl && (
+            <audio
+              ref={enhancedAudioRef}
+              src={enhancedAudioStreamUrl}
+              muted={!usingEnhancedAudioTrack}
+              preload="auto"
+              className="hidden"
+            />
+          )}
           <div className="border-b border-zinc-800 p-3">
             <div className="flex items-center gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-[#09090B] p-1">
               {(
@@ -2305,6 +2715,7 @@ export function ClipEditorView({
                   { id: 'autohook', label: 'Auto Hook' },
                   { id: 'motion', label: 'Motion' },
                   { id: 'cleanup', label: 'Limpeza' },
+                  { id: 'audio', label: 'Áudio IA' },
                   ...(talkingEdit
                     ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
                     : []),
@@ -2966,8 +3377,15 @@ export function ClipEditorView({
                   progressPct={cleanupProgressPct}
                   progressMessage={cleanupProgressMsg}
                   onChange={(next) => {
+                    const hideToggled =
+                      next.hideChangesInTranscript !== speechCleanup.hideChangesInTranscript;
                     setSpeechCleanup(next);
                     setPreviewMode('live');
+                    if (hideToggled && clip && speechCleanup.changes.length > 0) {
+                      void api.clips
+                        .update(clip.id, { speechCleanup: next })
+                        .catch(() => undefined);
+                    }
                   }}
                   onApplyCleanup={() => void handleApplySpeechCleanup()}
                 />
@@ -2996,18 +3414,52 @@ export function ClipEditorView({
                   onPlayCleanedAt={(relSec) => {
                     setPreviewMode('live');
                     setCompareView('after');
-                    seekToAbsolute(startTime + relSec);
+                    let targetRel = Math.max(0, relSec);
+                    const insideCut = speechCleanup.changes.find(
+                      (c) =>
+                        c.status === 'approved' &&
+                        targetRel >= c.originalStartSec &&
+                        targetRel < c.originalEndSec
+                    );
+                    if (insideCut) {
+                      targetRel = insideCut.originalEndSec;
+                    }
+                    seekToAbsolute(startTime + targetRel);
                     void videoRef.current?.play().catch(() => undefined);
                     if (
                       bottomVideoRef.current &&
                       (framingMode === 'split_screen' || framingMode === 'smart_layout')
                     ) {
-                      bottomVideoRef.current.currentTime = startTime + relSec;
+                      bottomVideoRef.current.currentTime = startTime + targetRel;
                       void bottomVideoRef.current.play().catch(() => undefined);
                     }
                   }}
                 />
               </div>
+            )}
+
+            {inspectorTab === 'audio' && (
+              <EnhanceAudioPanel
+                value={enhanceAudio}
+                hasAudio={Boolean(media.hasAudio)}
+                processing={processingEnhanceAudio}
+                progressPct={enhanceProgressPct}
+                progressMessage={enhanceProgressMsg}
+                abMode={abAudioMode}
+                hasCachedEnhancedAudio={hasCachedEnhancedAudio}
+                backends={audioBackends}
+                onChange={(next) => {
+                  setEnhanceAudio(next);
+                  setPreviewMode('live');
+                }}
+                onProcess={() => void handleProcessEnhanceAudio()}
+                onCancel={() => void handleCancelEnhanceAudio()}
+                onRestoreOriginal={() => void handleRestoreEnhanceAudio()}
+                onChangeAbMode={(mode) => {
+                  setPreviewMode('live');
+                  setAbAudioMode(mode);
+                }}
+              />
             )}
 
             {inspectorTab === 'talking' && talkingEdit && (
@@ -4353,6 +4805,20 @@ export function ClipEditorView({
                     />
                   </label>
                 </div>
+
+                <AiEmojiPanel
+                  value={aiEmojiConfig}
+                  segments={clipSegments}
+                  subtitlesEnabled={subtitleStyle.enabled}
+                  hasAudio={Boolean(media?.hasAudio ?? true)}
+                  generating={generatingAiEmojis}
+                  clearing={clearingAiEmojis}
+                  onChange={setAiEmojiConfig}
+                  onGenerate={() => void handleGenerateAiEmojis()}
+                  onClearAll={() => void handleClearAiEmojis()}
+                  onUpdateSegmentEmojis={handleUpdateSegmentEmojis}
+                  onSeekTo={seekToAbsolute}
+                />
               </>
             )}
 
@@ -4367,12 +4833,18 @@ export function ClipEditorView({
                       <input
                         type="checkbox"
                         checked={speechCleanup.hideChangesInTranscript}
-                        onChange={(e) =>
-                          setSpeechCleanup((prev) => ({
-                            ...prev,
+                        onChange={(e) => {
+                          const next = {
+                            ...speechCleanup,
                             hideChangesInTranscript: e.target.checked,
-                          }))
-                        }
+                          };
+                          setSpeechCleanup(next);
+                          if (clip) {
+                            void api.clips
+                              .update(clip.id, { speechCleanup: next })
+                              .catch(() => undefined);
+                          }
+                        }}
                         className="h-3.5 w-3.5 accent-indigo-500"
                       />
                       <span>Ocultar alterações</span>
@@ -4452,6 +4924,7 @@ export function ClipEditorView({
                                       <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-400" />
                                     )}
                                     <span
+                                      title={ch.reason}
                                       className={`truncate ${
                                         ch.status === 'approved'
                                           ? 'line-through text-zinc-400'
@@ -4461,15 +4934,48 @@ export function ClipEditorView({
                                       {ch.originalText || ch.reason}
                                     </span>
                                   </div>
-                                  <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                                    {ch.status === 'approved'
-                                      ? 'Removido'
-                                      : ch.status === 'pending'
-                                        ? 'Pendente'
-                                        : ch.status === 'restored'
-                                          ? 'Restaurado'
-                                          : 'Preservado'}
-                                  </span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {ch.status === 'approved' ? (
+                                      <button
+                                        type="button"
+                                        disabled={loadingCleanupAction}
+                                        onClick={() => void handleSpeechCleanupAction('restore', [ch.id])}
+                                        className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25"
+                                      >
+                                        Restaurar
+                                      </button>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={loadingCleanupAction}
+                                          onClick={() => void handleSpeechCleanupAction('approve', [ch.id])}
+                                          className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                                        >
+                                          Aprovar
+                                        </button>
+                                        {ch.status === 'pending' && (
+                                          <button
+                                            type="button"
+                                            disabled={loadingCleanupAction}
+                                            onClick={() => void handleSpeechCleanupAction('reject', [ch.id])}
+                                            className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700"
+                                          >
+                                            Rejeitar
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                    <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                                      {ch.status === 'approved'
+                                        ? 'Removido'
+                                        : ch.status === 'pending'
+                                          ? 'Pendente'
+                                          : ch.status === 'restored'
+                                            ? 'Restaurado'
+                                            : 'Preservado'}
+                                    </span>
+                                  </div>
                                 </div>
                               ))}
                             </div>

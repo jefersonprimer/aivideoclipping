@@ -39,6 +39,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
+import { ProjectClipsGallery } from './ProjectClipsGallery';
 import { LayoutModal } from './LayoutModal';
 import {
   BUILTIN_RECIPES,
@@ -62,6 +63,11 @@ import {
   formatTimecode,
   getThumbnailUrl,
 } from '../../lib/api';
+import {
+  createDefaultClientEnhanceAudioConfig,
+  NOISE_INTENSITY_OPTIONS,
+} from '../enhanceaudio/enhanceAudioPresets';
+import type { EnhanceAudioNoiseIntensity } from '../../types/studio';
 import { AutoHookPanel } from '../autohook/AutoHookPanel';
 import { AutoHookPreviewOverlay } from '../autohook/AutoHookPreviewOverlay';
 import {
@@ -79,7 +85,12 @@ import {
   PAUSE_MODE_OPTIONS,
 } from '../speechcleanup/speechCleanupPresets';
 import {
+  AI_EMOJI_INTENSITY_OPTIONS,
+  createDefaultClientAiEmojiConfig,
+} from '../aiemoji/aiEmojiPresets';
+import {
   SUBTITLE_PRESETS,
+  type AiEmojiIntensity,
   type AppSettings,
   type AspectRatio,
   type AudioEnhancementPreset,
@@ -386,6 +397,8 @@ export function ProjectWorkspace({
   const setMotionGraphics = (next: boolean) =>
     setMotionGraphicsConfig((prev) => ({ ...prev, enabled: next }));
   const [aiEmojis, setAiEmojis] = useState(false);
+  const [aiEmojiIntensity, setAiEmojiIntensity] =
+    useState<AiEmojiIntensity>('balanced');
   const [autoBroll, setAutoBroll] = useState(false);
   const [autoBrollMode, setAutoBrollMode] =
     useState<AutoBrollMode>('dynamic_cutaway');
@@ -404,6 +417,8 @@ export function ProjectWorkspace({
   const setSpeechCleanupMode = (mode: SpeechCleanupMode) =>
     setSpeechCleanupConfig((prev) => ({ ...prev, audioNoiseMode: mode }));
   const [enhanceAudio, setEnhanceAudio] = useState(false);
+  const [enhanceAudioNoiseIntensity, setEnhanceAudioNoiseIntensity] =
+    useState<EnhanceAudioNoiseIntensity>('medium');
   const [autoSfx, setAutoSfx] = useState(false);
   const [autoZoom, setAutoZoom] = useState(false);
   const [autoTransitions, setAutoTransitions] = useState(false);
@@ -470,9 +485,14 @@ export function ProjectWorkspace({
   const musicUploadRef = useRef<HTMLInputElement | null>(null);
 
   // Workspace sub-tab & results filtering/sorting/batch export
+  const [workspaceMode, setWorkspaceMode] = useState<'clips' | 'configure'>('clips');
   const [activeTab, setActiveTab] = useState<'clips' | 'transcript'>('clips');
+  const [clipSearchQuery, setClipSearchQuery] = useState('');
   const [clipCategoryFilter, setClipCategoryFilter] = useState<
     'all' | GamingMomentCategory | LongVideoMomentCategory
+  >('all');
+  const [clipAspectFilter, setClipAspectFilter] = useState<
+    'all' | '9:16' | '1:1' | '16:9'
   >('all');
   const [clipSortBy, setClipSortBy] = useState<
     'virality' | 'shortest' | 'longest' | 'chronological'
@@ -488,6 +508,7 @@ export function ProjectWorkspace({
   const [previewClip, setPreviewClip] = useState<Clip | null>(null);
   const [isOriginalPlaying, setIsOriginalPlaying] = useState(false);
   const [originalModalOpen, setOriginalModalOpen] = useState(false);
+  const [pendingOriginalSeekSec, setPendingOriginalSeekSec] = useState<number | null>(null);
   const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
   const [activeTrimHandle, setActiveTrimHandle] = useState<'start' | 'end' | 'window' | null>(null);
   const originalVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -522,6 +543,14 @@ export function ProjectWorkspace({
     } finally {
       setLoading(false);
     }
+  }, [projectId]);
+
+  useEffect(() => {
+    setWorkspaceMode('clips');
+    setClipSearchQuery('');
+    setClipCategoryFilter('all');
+    setClipAspectFilter('all');
+    setSelectedClipIds([]);
   }, [projectId]);
 
   useEffect(() => {
@@ -570,6 +599,8 @@ export function ProjectWorkspace({
       (updated) => {
         setActiveJob(updated);
         if (updated.status === 'completed') {
+          setWorkspaceMode('clips');
+          setActiveTab('clips');
           void loadProject();
           onProjectsChanged();
         }
@@ -980,6 +1011,17 @@ export function ProjectWorkspace({
           audioNoiseCleanup: speechCleanup && Boolean(media?.hasAudio),
           audioNoiseMode: speechCleanupMode,
         },
+        aiEmojiConfig: createDefaultClientAiEmojiConfig({
+          enabled: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
+          intensity: aiEmojiIntensity,
+        }),
+        enhanceAudio:
+          enhanceAudio && Boolean(media?.hasAudio)
+            ? createDefaultClientEnhanceAudioConfig({
+                enabled: true,
+                noiseIntensity: enhanceAudioNoiseIntensity,
+              })
+            : undefined,
         enhancements: {
           motionGraphics: motionGraphicsConfig.enabled,
           aiEmojis: aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
@@ -1015,6 +1057,7 @@ export function ProjectWorkspace({
         },
       });
       setActiveJob(job);
+      setWorkspaceMode('configure');
       onProjectsChanged();
     } catch (err) {
       setError(
@@ -1328,14 +1371,45 @@ export function ProjectWorkspace({
   }, [clips]);
 
   const filteredAndSortedClips = useMemo(() => {
-    const base =
-      clipCategoryFilter === 'all'
-        ? clips
-        : clips.filter(
-            (c) =>
-              c.gaming?.category === clipCategoryFilter ||
-              c.longVideo?.category === clipCategoryFilter
-          );
+    const q = clipSearchQuery.trim().toLowerCase();
+    const base = clips.filter((c) => {
+      if (
+        clipCategoryFilter !== 'all' &&
+        c.gaming?.category !== clipCategoryFilter &&
+        c.longVideo?.category !== clipCategoryFilter
+      ) {
+        return false;
+      }
+      if (clipAspectFilter !== 'all' && c.aspectRatio !== clipAspectFilter) {
+        return false;
+      }
+      if (!q) return true;
+
+      const haystack = [
+        c.title,
+        c.reason,
+        c.longVideo?.description,
+        c.longVideo?.summary,
+        ...(c.longVideo?.hashtags ?? []),
+        ...(c.longVideo?.keywords ?? []),
+        c.gaming?.description,
+        ...(c.gaming?.hashtags ?? []),
+        c.autoHook?.headlineText,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+
+      if (haystack.includes(q)) return true;
+
+      return editableSegments.some(
+        (seg) =>
+          seg.end >= c.startTime &&
+          seg.start <= c.endTime &&
+          seg.text.toLowerCase().includes(q)
+      );
+    });
+
     return [...base].sort((a, b) => {
       if (clipSortBy === 'virality') {
         return (
@@ -1351,11 +1425,56 @@ export function ProjectWorkspace({
       }
       return a.startTime - b.startTime;
     });
-  }, [clips, clipCategoryFilter, clipSortBy]);
+  }, [
+    clips,
+    clipCategoryFilter,
+    clipAspectFilter,
+    clipSearchQuery,
+    clipSortBy,
+    editableSegments,
+  ]);
+
+  const activeFeatureCount = useMemo(() => {
+    const flags = [
+      captionsEnabled && Boolean(media?.hasAudio),
+      autoHookConfig.enabled,
+      motionGraphics,
+      aiEmojis && captionsEnabled && Boolean(media?.hasAudio),
+      autoBroll,
+      speechCleanup && Boolean(media?.hasAudio),
+      enhanceAudio && Boolean(media?.hasAudio),
+      autoSfx && Boolean(media?.hasAudio),
+      autoZoom,
+      autoTransitions,
+      autoColorCorrection,
+      voiceDubbing && Boolean(voiceDubbingLanguage) && Boolean(media?.hasAudio),
+      captionTranslation && captionsEnabled && Boolean(media?.hasAudio),
+    ];
+    return flags.filter(Boolean).length;
+  }, [
+    captionsEnabled,
+    media?.hasAudio,
+    autoHookConfig.enabled,
+    motionGraphics,
+    aiEmojis,
+    autoBroll,
+    speechCleanup,
+    enhanceAudio,
+    autoSfx,
+    autoZoom,
+    autoTransitions,
+    autoColorCorrection,
+    voiceDubbing,
+    voiceDubbingLanguage,
+    captionTranslation,
+  ]);
 
   const isJobRunning =
     activeJob !== null &&
     !['completed', 'failed', 'cancelled'].includes(activeJob.status);
+
+  const showClipsGallery =
+    workspaceMode === 'clips' && clips.length > 0 && !isJobRunning;
 
   const selectedPreset =
     SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
@@ -1443,72 +1562,179 @@ export function ProjectWorkspace({
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-7 space-y-8">
-      {/* Top project header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onBack}
-            className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors shrink-0"
-            aria-label="Voltar para dashboard"
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </button>
-          <div className="min-w-0">
-            <h1 className="truncate text-lg sm:text-xl font-semibold tracking-tight text-zinc-100">
-              {project.name}
-            </h1>
-          </div>
-        </div>
-
-        {media && (
-          <div className="flex items-center gap-3 shrink-0">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void handleFileUpload(file);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              disabled={uploading || isJobRunning}
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-[#141416] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Substituir vídeo
-            </button>
-          </div>
-        )}
-      </div>
-
-      {error && (
-        <div
-          className="flex items-center justify-between gap-3 rounded-xl border border-red-900/60 bg-red-950/30 px-4 py-3 text-sm text-red-300"
-          role="alert"
-        >
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
-            <span>{error}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            className="text-red-400 hover:text-red-200"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+    <>
+      {media && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleFileUpload(file);
+            e.target.value = '';
+          }}
+        />
       )}
 
-      {/* Stage 1: Link or Upload Zone if no media yet */}
-      {!media ? (
+      {showClipsGallery ? (
+        <>
+          {error && (
+            <div className="mx-auto max-w-[1440px] px-5 sm:px-6 pt-4">
+              <div
+                className="flex items-center justify-between gap-3 rounded-xl border border-red-900/60 bg-red-950/30 px-4 py-3 text-sm text-red-300"
+                role="alert"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+                  <span>{error}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setError(null)}
+                  className="text-red-400 hover:text-red-200 cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <ProjectClipsGallery
+            project={project}
+            media={media}
+            clips={clips}
+            filteredAndSortedClips={filteredAndSortedClips}
+            activeTab={activeTab}
+            onChangeTab={setActiveTab}
+            clipCategoryFilter={clipCategoryFilter}
+            onChangeCategoryFilter={setClipCategoryFilter}
+            clipSortBy={clipSortBy}
+            onChangeSortBy={setClipSortBy}
+            categoryCounts={categoryCounts}
+            hasGamingClips={hasGamingClips}
+            hasLongVideoClips={hasLongVideoClips}
+            gamingCategories={GAMING_CATEGORIES}
+            longVideoCategories={LONG_VIDEO_CATEGORIES}
+            framingLabels={FRAMING_LABELS}
+            selectedClipIds={selectedClipIds}
+            onToggleSelectClip={handleToggleSelectClip}
+            onSelectAllReady={(ids) => setSelectedClipIds(ids)}
+            onClearSelection={() => setSelectedClipIds([])}
+            batchExporting={batchExporting}
+            onBatchExport={() => void handleBatchExport()}
+            selectedRecipeName={selectedRecipeName}
+            activeFeatureCount={activeFeatureCount}
+            searchQuery={clipSearchQuery}
+            onChangeSearchQuery={setClipSearchQuery}
+            clipAspectFilter={clipAspectFilter}
+            onChangeAspectFilter={setClipAspectFilter}
+            onBack={onBack}
+            onOpenEditor={onOpenEditor}
+            onPreviewClip={setPreviewClip}
+            onDeleteClip={(id) => void handleDeleteClip(id)}
+            onOpenConfigure={() => setWorkspaceMode('configure')}
+            onOpenOriginalModal={() => {
+              setPendingOriginalSeekSec(null);
+              setOriginalModalOpen(true);
+            }}
+            onReplaceVideo={() => fileInputRef.current?.click()}
+            uploading={uploading}
+            isJobRunning={isJobRunning}
+            editableSegments={editableSegments}
+            filteredSegments={filteredSegments}
+            transcriptSearch={transcriptSearch}
+            onChangeTranscriptSearch={setTranscriptSearch}
+            onUpdateSegmentText={(id, text) =>
+              setEditableSegments((prev) =>
+                prev.map((item) => (item.id === id ? { ...item, text } : item))
+              )
+            }
+            onSaveTranscript={() => void handleSaveTranscript()}
+            savingTranscript={savingTranscript}
+            transcriptSaved={transcriptSaved}
+            onSeekOriginalInModal={(seconds) => {
+              setPendingOriginalSeekSec(seconds);
+              setOriginalModalOpen(true);
+            }}
+          />
+        </>
+      ) : (
+        <div className="mx-auto max-w-6xl px-6 py-7 space-y-8">
+          {/* Top project header */}
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (clips.length > 0 && !isJobRunning) {
+                    setWorkspaceMode('clips');
+                  } else {
+                    onBack();
+                  }
+                }}
+                className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors shrink-0 cursor-pointer"
+                aria-label={
+                  clips.length > 0 && !isJobRunning
+                    ? 'Voltar para cortes gerados'
+                    : 'Voltar para projetos'
+                }
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-lg sm:text-xl font-semibold tracking-tight text-zinc-100">
+                  {project.name}
+                </h1>
+              </div>
+            </div>
+
+            {media && (
+              <div className="flex items-center gap-2.5 shrink-0">
+                {clips.length > 0 && !isJobRunning && (
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceMode('clips')}
+                    className="inline-flex items-center gap-2 rounded-lg bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    Ver cortes ({clips.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={uploading || isJobRunning}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-[#141416] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Substituir vídeo
+                </button>
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <div
+              className="flex items-center justify-between gap-3 rounded-xl border border-red-900/60 bg-red-950/30 px-4 py-3 text-sm text-red-300"
+              role="alert"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-red-400 hover:text-red-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Stage 1: Link or Upload Zone if no media yet */}
+          {!media ? (
         <VideoSourceDropzone
           uploading={uploading}
           uploadProgress={uploadProgress}
@@ -3441,33 +3667,55 @@ export function ProjectWorkspace({
                     </div>
 
                     {/* AI Emojis */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            aiEmojis && captionsEnabled && media.hasAudio
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <Smile className="h-4 w-4" />
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              aiEmojis && captionsEnabled && media.hasAudio
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <Smile className="h-4 w-4" />
+                          </div>
+                          <span className="text-sm font-medium text-zinc-100">
+                            AI Emojis
+                          </span>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          AI Emojis
-                        </span>
+
+                        <SwitchToggle
+                          checked={aiEmojis && captionsEnabled && Boolean(media.hasAudio)}
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => {
+                            setAiEmojis(next);
+                            if (next && !captionsEnabled && media.hasAudio) {
+                              setCaptionsEnabled(true);
+                            }
+                          }}
+                          label="Ativar AI Emojis"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={aiEmojis && captionsEnabled && Boolean(media.hasAudio)}
-                        disabled={isJobRunning || !media.hasAudio}
-                        onChange={(next) => {
-                          setAiEmojis(next);
-                          if (next && !captionsEnabled && media.hasAudio) {
-                            setCaptionsEnabled(true);
-                          }
-                        }}
-                        label="Ativar AI Emojis"
-                      />
+                      {aiEmojis && captionsEnabled && media.hasAudio && (
+                        <div className="pl-11 flex items-center gap-1.5">
+                          {AI_EMOJI_INTENSITY_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={isJobRunning}
+                              onClick={() => setAiEmojiIntensity(opt.id)}
+                              className={`flex-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                aiEmojiIntensity === opt.id
+                                  ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200'
+                                  : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* Auto B-roll */}
@@ -3712,28 +3960,50 @@ export function ProjectWorkspace({
                     </div>
 
                     {/* Enhance audio */}
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            enhanceAudio && media.hasAudio
-                              ? 'border-white bg-white text-zinc-950'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
-                          <Volume2 className="h-4 w-4" />
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                              enhanceAudio && media.hasAudio
+                                ? 'border-white bg-white text-zinc-950'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            <Volume2 className="h-4 w-4" />
+                          </div>
+                          <span className="text-sm font-medium text-zinc-100">
+                            Melhorar áudio
+                          </span>
                         </div>
-                        <span className="text-sm font-medium text-zinc-100">
-                          Melhorar áudio
-                        </span>
+
+                        <SwitchToggle
+                          checked={enhanceAudio && Boolean(media.hasAudio)}
+                          disabled={isJobRunning || !media.hasAudio}
+                          onChange={(next) => setEnhanceAudio(next)}
+                          label="Ativar melhoria de áudio"
+                        />
                       </div>
 
-                      <SwitchToggle
-                        checked={enhanceAudio && Boolean(media.hasAudio)}
-                        disabled={isJobRunning || !media.hasAudio}
-                        onChange={(next) => setEnhanceAudio(next)}
-                        label="Ativar melhoria de áudio"
-                      />
+                      {enhanceAudio && media.hasAudio && (
+                        <div className="ml-11 grid grid-cols-3 gap-1.5 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+                          {NOISE_INTENSITY_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={isJobRunning}
+                              onClick={() => setEnhanceAudioNoiseIntensity(opt.id)}
+                              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                enhanceAudioNoiseIntensity === opt.id
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              Ruído {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* Auto SFX */}
@@ -4729,6 +4999,8 @@ export function ProjectWorkspace({
           )}
         </div>
       )}
+        </div>
+      )}
 
       {/* Quick Clip Video Preview Modal */}
       {previewClip && (
@@ -4736,16 +5008,31 @@ export function ProjectWorkspace({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
           role="dialog"
           aria-modal="true"
+          onClick={() => setPreviewClip(null)}
         >
-          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
-              <h3 className="truncate text-sm font-semibold text-zinc-100">
-                {previewClip.title}
-              </h3>
+          <div
+            className="w-full max-w-md rounded-xl border border-zinc-800 bg-[#111114] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800">
+              <div className="min-w-0">
+                <h3 className="truncate text-sm font-semibold text-zinc-100">
+                  {previewClip.title}
+                </h3>
+                <p className="mt-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
+                  {formatTimecode(previewClip.startTime)} –{' '}
+                  {formatTimecode(previewClip.endTime)} · {previewClip.aspectRatio}{' '}
+                  · Pontuação{' '}
+                  {previewClip.longVideo?.viralityScore ??
+                    previewClip.gaming?.viralityScore ??
+                    previewClip.score}
+                  /100
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setPreviewClip(null)}
-                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 shrink-0 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -4755,10 +5042,15 @@ export function ProjectWorkspace({
                 src={`/api/v1/clips/${previewClip.id}/stream?t=${previewClip.renderedAt || ''}`}
                 controls
                 autoPlay
-                className="max-h-[70vh] w-full object-contain"
+                className="max-h-[60vh] w-full object-contain"
               />
             </div>
-            <div className="flex items-center justify-between gap-3 p-4 border-t border-zinc-800">
+            {previewClip.reason && (
+              <div className="px-4 pt-3 text-xs text-zinc-400 leading-relaxed line-clamp-3">
+                {previewClip.reason}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-3 p-4 border-t border-zinc-800 mt-3">
               <button
                 type="button"
                 onClick={() => {
@@ -4766,7 +5058,7 @@ export function ProjectWorkspace({
                   setPreviewClip(null);
                   onOpenEditor(id);
                 }}
-                className="flex-1 rounded-lg border border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors"
+                className="flex-1 rounded-lg border border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer"
               >
                 Abrir no Editor
               </button>
@@ -4800,7 +5092,7 @@ export function ProjectWorkspace({
               <button
                 type="button"
                 onClick={() => setOriginalModalOpen(false)}
-                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -4812,6 +5104,11 @@ export function ProjectWorkspace({
                 controls
                 autoPlay
                 playsInline
+                onLoadedMetadata={(e) => {
+                  if (pendingOriginalSeekSec !== null) {
+                    e.currentTarget.currentTime = pendingOriginalSeekSec;
+                  }
+                }}
                 className="max-h-[75vh] w-full object-contain"
               />
             </div>
@@ -4860,6 +5157,6 @@ export function ProjectWorkspace({
         }}
         onClose={() => setLayoutModalOpen(false)}
       />
-    </div>
+    </>
   );
 }

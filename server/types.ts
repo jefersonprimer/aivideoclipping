@@ -753,6 +753,117 @@ export interface SpeechCleanupConfig {
   lastAppliedAt?: string;
 }
 
+export type AiEmojiCategory =
+  | 'humor'
+  | 'surprise'
+  | 'excitement'
+  | 'sadness'
+  | 'anger'
+  | 'love'
+  | 'confusion'
+  | 'fear'
+  | 'money'
+  | 'approval'
+  | 'embarrassment'
+  | 'shock';
+
+export type AiEmojiIntensity = 'discrete' | 'balanced' | 'expressive';
+export type SubtitleEmojiPosition = 'start' | 'end' | 'after_word';
+
+export interface SubtitleEmojiItem {
+  id: string;
+  emoji: string;
+  position: SubtitleEmojiPosition;
+  wordIndex?: number;
+  timestamp: number;
+  category?: AiEmojiCategory;
+  reason?: string;
+  source?: 'ai' | 'manual';
+}
+
+export interface AiEmojiConfig {
+  enabled: boolean;
+  intensity: AiEmojiIntensity;
+  allowedCategories: Record<AiEmojiCategory, boolean>;
+  lastGeneratedAt?: string;
+  stats?: {
+    totalEmojis: number;
+    analyzedSegments: number;
+    categoriesUsed: AiEmojiCategory[];
+  };
+}
+
+export type EnhanceAudioNoiseIntensity = 'low' | 'medium' | 'high';
+export type EnhanceAudioEngine = 'auto' | 'ffmpeg_adaptive' | 'rnnoise' | 'deepfilternet';
+export type EnhanceAudioStage =
+  | 'idle'
+  | 'analyzing'
+  | 'denoising'
+  | 'enhancing'
+  | 'normalizing'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface EnhanceAudioAnalysis {
+  durationSec: number;
+  sampleRate: number;
+  channels: number;
+  noiseFloorDb: number;
+  speechRmsDb: number;
+  peakDb: number;
+  dynamicRangeDb: number;
+  estimatedSnrDb: number;
+  humRatio: number;
+  hissRatio: number;
+  muffledScore: number;
+  clippingCount: number;
+  silenceRatio: number;
+  noiseTypeLabel: string;
+}
+
+export interface EnhanceAudioAppliedParams {
+  highpassHz: number;
+  denoiseNrDb: number;
+  denoiseFloorDb: number;
+  useAnlmdn: boolean;
+  deMudDb: number;
+  presenceBoostDb: number;
+  airBoostDb: number;
+  deHissDb: number;
+  compressionRatio: number;
+  compressionThresholdDb: number;
+  targetLufs: number;
+}
+
+export interface EnhanceAudioConfig {
+  enabled: boolean;
+  noiseIntensity: EnhanceAudioNoiseIntensity;
+  voiceIntensity: number;
+  volumeDb: number;
+  engine: EnhanceAudioEngine;
+  resolvedEngine?: 'ffmpeg_adaptive' | 'rnnoise' | 'deepfilternet';
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: EnhanceAudioStage;
+  progressMessage?: string;
+  cacheHash?: string;
+  cachedRelativePath?: string;
+  lastProcessedAt?: string;
+  error?: string;
+  analysis?: EnhanceAudioAnalysis;
+  appliedParams?: EnhanceAudioAppliedParams;
+}
+
+export interface EnhanceAudioProgressEvent {
+  clipId: string;
+  status: EnhanceAudioConfig['status'];
+  stage: EnhanceAudioStage;
+  progressPct: number;
+  message: string;
+  engine?: EnhanceAudioConfig['resolvedEngine'];
+}
+
 export interface EnhancementOptions {
   motionGraphics: boolean;
   aiEmojis: boolean;
@@ -827,6 +938,8 @@ export interface TranscriptSegment {
   speaker?: string;
   /** All speakers overlapping this segment, including simultaneous speech. */
   speakers?: string[];
+  /** Synchronized contextual or manual emojis attached to this subtitle segment. */
+  emojis?: SubtitleEmojiItem[];
 }
 
 export interface Transcript {
@@ -881,6 +994,8 @@ export interface Clip {
   autoHook?: AutoHookConfig;
   motionGraphics?: MotionGraphicsConfig;
   speechCleanup?: SpeechCleanupConfig;
+  aiEmojiConfig?: AiEmojiConfig;
+  enhanceAudio?: EnhanceAudioConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;
@@ -951,6 +1066,8 @@ export interface ProcessOptions {
   autoHook?: AutoHookConfig;
   motionGraphics?: MotionGraphicsConfig;
   speechCleanup?: SpeechCleanupConfig;
+  aiEmojiConfig?: AiEmojiConfig;
+  enhanceAudio?: EnhanceAudioConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
 }

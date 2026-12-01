@@ -8,6 +8,7 @@ import {
 } from './splitScreen.ts';
 import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import type {
+  AiEmojiConfig,
   AspectRatio,
   AutoHookConfig,
   EnhancementOptions,
@@ -19,6 +20,14 @@ import type {
   SubtitleStyle,
   TranscriptSegment,
 } from './types.ts';
+import { analyzeSegmentsSyncForFallback } from './aiemoji/AiEmojiAnalyzer.ts';
+import {
+  buildChunkTokensAndPlacements,
+  buildFfmpegEmojiOverlayPlan,
+  getEmojisForChunk,
+  resolveSegmentWords,
+  type EmojiOverlayPlacement,
+} from './aiemoji/EmojiOverlayPlanner.ts';
 import {
   buildAutoHookAssLayer,
   buildAutoHookVideoFilters,
@@ -274,19 +283,6 @@ export function getTargetDimensions(aspectRatio: AspectRatio): { width: number; 
   }
 }
 
-function pickContextualEmoji(text: string): string {
-  const lower = text.toLowerCase();
-  if (/(dinheiro|lucro|venda|preço|caro|barato|invest)/.test(lower)) return '💰';
-  if (/(erro|problema|cuidado|nunca|pior|perigo)/.test(lower)) return '⚠️';
-  if (/(ideia|dica|segredo|aprenda|dica|como)/.test(lower)) return '💡';
-  if (/(sucesso|resultado|crescer|melhor|topo|vitória)/.test(lower)) return '🚀';
-  if (/(incrível|viral|surpreend|insano|melhor)/.test(lower)) return '🔥';
-  if (/(tempo|hora|minuto|rápido|agora)/.test(lower)) return '⏱️';
-  if (/\?/.test(lower)) return '🤔';
-  if (/!/.test(lower)) return '⚡';
-  return '';
-}
-
 export function generateAssContent(
   segments: TranscriptSegment[],
   style: SubtitleStyle,
@@ -302,6 +298,9 @@ export function generateAssContent(
     heightOverride?: number;
     motionGraphics?: MotionGraphicsConfig;
     motionKeptIntervals?: KeptIntervalMap[];
+    aiEmojiConfig?: AiEmojiConfig;
+    emojiOverlayMode?: 'ass_inline' | 'png_overlay';
+    collectEmojiOverlays?: EmojiOverlayPlacement[];
   }
 ): string {
   const baseDims = getTargetDimensions(aspectRatio);
@@ -399,26 +398,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ? '{\\fad(120,90)}'
         : '';
 
-  for (const seg of (style.enabled ? segments : [])) {
+  const inRangeRaw = style.enabled
+    ? segments.filter((s) => s.end > clipStart && s.start < clipEnd)
+    : [];
+  const hasAnyPrecomputedEmojis = inRangeRaw.some(
+    (s) => Array.isArray(s.emojis) && s.emojis.length > 0
+  );
+  const effectiveAiEnabled = options?.aiEmojiConfig
+    ? options.aiEmojiConfig.enabled
+    : Boolean(aiEmojis);
+  const resolvedSegments =
+    effectiveAiEnabled && !hasAnyPrecomputedEmojis && inRangeRaw.length > 0
+      ? analyzeSegmentsSyncForFallback(inRangeRaw, options?.aiEmojiConfig)
+      : inRangeRaw;
+
+  const emojiOverlayMode = options?.emojiOverlayMode ?? 'ass_inline';
+
+  for (const seg of resolvedSegments) {
     if (seg.end <= clipStart || seg.start >= clipEnd) continue;
 
-    const words =
-      seg.words && seg.words.length > 0
-        ? seg.words
-        : seg.text
-            .trim()
-            .split(/\s+/)
-            .filter(Boolean)
-            .map((w, idx, arr) => {
-              const span = (seg.end - seg.start) / Math.max(1, arr.length);
-              return {
-                word: w,
-                start: seg.start + idx * span,
-                end: seg.start + (idx + 1) * span,
-              };
-            });
+    const words = resolveSegmentWords(seg);
 
-    // Group words into compact 3-4 word lines for vertical readability
+    // Group words into compact 3-word lines for vertical readability (6 for landscape/square)
     const chunkSize = aspectRatio === '9:16' ? 3 : 6;
     for (let i = 0; i < words.length; i += chunkSize) {
       const chunk = words.slice(i, i + chunkSize);
@@ -428,10 +429,60 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const chunkEnd = Math.min(clipDuration, chunk[chunk.length - 1].end - clipStart);
       if (chunkEnd <= chunkStart) continue;
 
-      const chunkEmoji = aiEmojis
-        ? pickContextualEmoji(chunk.map((w) => w.word).join(' '))
-        : '';
-      const emojiSuffix = chunkEmoji ? ` ${chunkEmoji}` : '';
+      const chunkEmojis = getEmojisForChunk({
+        segmentEmojis: seg.emojis,
+        chunkStartWordIdx: i,
+        chunkEndWordIdx: i + chunk.length - 1,
+        totalWords: words.length,
+        aiEmojiConfig: options?.aiEmojiConfig,
+        aiEmojisFlag: aiEmojis,
+      });
+
+      const tokenPlan = buildChunkTokensAndPlacements({
+        chunk,
+        style,
+        aspectRatio,
+        frameWidth: width,
+        frameHeight: height,
+        marginV,
+        scaledFontSize,
+        letterSpacing,
+        chunkStartSec: chunkStart,
+        chunkEndSec: chunkEnd,
+        startEmojis: chunkEmojis.startEmojis,
+        afterWordEmojis: chunkEmojis.afterWordEmojis,
+        endEmojis: chunkEmojis.endEmojis,
+        mode: emojiOverlayMode,
+      });
+
+      if (options?.collectEmojiOverlays && tokenPlan.overlays.length > 0) {
+        options.collectEmojiOverlays.push(...tokenPlan.overlays);
+      }
+
+      const renderAssLineTokens = (activeWordIdxInChunk: number | null) =>
+        tokenPlan.lines
+          .map((lineTokens) =>
+            lineTokens
+              .map((tok) => {
+                if (tok.kind === 'emoji') {
+                  return tok.assSpacer ?? tok.text;
+                }
+                const escaped = escapeAssText(tok.text);
+                if (
+                  activeWordIdxInChunk !== null &&
+                  tok.wordIdxInChunk === activeWordIdxInChunk
+                ) {
+                  const activePop =
+                    animMode === 'pop'
+                      ? '\\fscx112\\fscy112\\t(0,80,\\fscx108\\fscy108)'
+                      : '\\fscx108\\fscy108';
+                  return `{\\c${highlightAss}${activePop}}${escaped}{\\c${primaryAss}\\fscx100\\fscy100}`;
+                }
+                return escaped;
+              })
+              .join(' ')
+          )
+          .join('\\N');
 
       if (style.wordHighlight) {
         for (let wIdx = 0; wIdx < chunk.length; wIdx++) {
@@ -444,27 +495,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           const wEnd = Math.min(clipDuration, Math.max(wStart + 0.05, nextStart));
           if (wEnd <= wStart) continue;
 
-          const formattedWords = chunk.map((w, idx) => {
-            const raw = style.uppercase ? w.word.toUpperCase() : w.word;
-            const escaped = escapeAssText(raw);
-            if (idx === wIdx) {
-              const activePop = animMode === 'pop' ? '\\fscx112\\fscy112\\t(0,80,\\fscx108\\fscy108)' : '\\fscx108\\fscy108';
-              return `{\\c${highlightAss}${activePop}}${escaped}{\\c${primaryAss}\\fscx100\\fscy100}`;
-            }
-            return escaped;
-          });
-
           const prefix = animMode === 'fade' ? animTag : '';
           lines.push(
-            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${prefix}${formattedWords.join(' ')}${emojiSuffix}`
+            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${prefix}${renderAssLineTokens(wIdx)}`
           );
         }
       } else {
-        const text = chunk
-          .map((w) => escapeAssText(style.uppercase ? w.word.toUpperCase() : w.word))
-          .join(' ');
         lines.push(
-          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${animTag}${text}${emojiSuffix}`
+          `Dialogue: 0,${formatAssTime(chunkStart)},${formatAssTime(chunkEnd)},Default,,0,0,0,,${animTag}${renderAssLineTokens(null)}`
         );
       }
     }
@@ -506,6 +544,8 @@ export interface RenderClipParams {
   speechKeptIntervals?: SpeechKeptInterval[];
   enhancements?: EnhancementOptions;
   dubAudioPath?: string;
+  enhancedAudioPath?: string;
+  emojiOverlays?: EmojiOverlayPlacement[];
 }
 
 function getAudioFilterList(
@@ -545,15 +585,23 @@ function buildAudioGraphAndArgs(
   enhancements?: EnhancementOptions,
   dubAudioPath?: string,
   speechCleanup?: SpeechCleanupConfig,
-  audioInLabel: string = '[0:a]'
+  audioInLabel: string = '[0:a]',
+  enhancedAudioPath?: string
 ): { extraInputArgs: string[]; extraFilterGraph: string[]; audioOutputArgs: string[] } {
   const hasDub = Boolean(dubAudioPath && fs.existsSync(dubAudioPath));
+  const hasEnhancedAudio = Boolean(!hasDub && hasAudio && enhancedAudioPath && fs.existsSync(enhancedAudioPath));
   if (!hasAudio && !hasDub) {
     return { extraInputArgs: [], extraFilterGraph: [], audioOutputArgs: ['-an'] };
   }
-  const extraInputArgs = hasDub ? ['-i', dubAudioPath!] : [];
-  const audioFilters = getAudioFilterList(enhancements, speechCleanup);
-  const usingCustomLabel = audioInLabel !== '[0:a]';
+  const extraInputArgs = hasDub
+    ? ['-i', dubAudioPath!]
+    : hasEnhancedAudio
+      ? ['-i', enhancedAudioPath!]
+      : [];
+  const audioFilters = hasEnhancedAudio
+    ? []
+    : getAudioFilterList(enhancements, speechCleanup);
+  const usingCustomLabel = audioInLabel !== '[0:a]' || hasEnhancedAudio;
 
   if (hasDub) {
     const extraFilterGraph: string[] = [];
@@ -596,7 +644,7 @@ function buildAudioGraphAndArgs(
       `[abase][sfx]amix=inputs=2:duration=first:normalize=0[aout]`,
     ];
     return {
-      extraInputArgs: [],
+      extraInputArgs,
       extraFilterGraph,
       audioOutputArgs: ['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-shortest'],
     };
@@ -607,7 +655,7 @@ function buildAudioGraphAndArgs(
       ? [`${audioInLabel}${audioFilters.join(',')}[aout]`]
       : [`${audioInLabel}anull[aout]`];
     return {
-      extraInputArgs: [],
+      extraInputArgs,
       extraFilterGraph,
       audioOutputArgs: ['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-shortest'],
     };
@@ -732,14 +780,22 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     params.speechKeptIntervals && params.speechKeptIntervals.length > 0
       ? params.speechKeptIntervals
       : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const hasEnhancedAudio = Boolean(
+    hasAudio &&
+    !(params.dubAudioPath && fs.existsSync(params.dubAudioPath)) &&
+    params.enhancedAudioPath &&
+    fs.existsSync(params.enhancedAudioPath)
+  );
+  const rawAudioInLabel = hasEnhancedAudio ? '[1:a]' : '[0:a]';
   const cutPlan = buildNonDestructiveCutConcatFilters({
     hasAudio,
     keptIntervals,
     softTransitions: params.speechCleanup?.softTransitions ?? true,
+    inAudioLabel: rawAudioInLabel,
   });
   const effectiveDuration = cutPlan.appliedCuts ? cutPlan.editedDurationSec : sourceDuration;
   const vSourceLabel = cutPlan.appliedCuts ? '[vsc_cut]' : '[0:v]';
-  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : '[0:a]';
+  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : rawAudioInLabel;
 
   const hasSubtitles = Boolean(
     (params.subtitleEnabled || params.motionGraphics?.enabled) && assPath && fs.existsSync(assPath)
@@ -805,10 +861,12 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
   }
 
   filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[vadapt]`);
+  const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+  const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
   filters.push(
     ...buildPostVideoEffectsChain(
       '[vadapt]',
-      '[vout]',
+      postOutLabel,
       1080,
       1920,
       effectiveDuration,
@@ -829,13 +887,23 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     params.enhancements,
     params.dubAudioPath,
     params.speechCleanup,
-    aSourceLabel
+    aSourceLabel,
+    params.enhancedAudioPath
   );
+  const emojiPlan = await buildFfmpegEmojiOverlayPlan({
+    placements: params.emojiOverlays ?? [],
+    inVideoLabel: postOutLabel,
+    outVideoLabel: '[vout]',
+    firstInputIndex: 1 + (audioPlan.extraInputArgs.length > 0 ? 1 : 0),
+  });
+  filters.push(...emojiPlan.filterChain);
   filters.push(...audioPlan.extraFilterGraph);
+  const finalVideoMap = emojiPlan.finalLabel;
   const args = [
     '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
     ...audioPlan.extraInputArgs,
-    '-filter_complex', filters.join(';'), '-map', '[vout]',
+    ...emojiPlan.inputArgs,
+    '-filter_complex', filters.join(';'), '-map', finalVideoMap,
     ...audioPlan.audioOutputArgs,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
   ];
@@ -868,14 +936,22 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     params.speechKeptIntervals && params.speechKeptIntervals.length > 0
       ? params.speechKeptIntervals
       : resolveEffectiveKeptIntervals(params.speechCleanup, sourceDuration);
+  const hasEnhancedAudio = Boolean(
+    hasAudio &&
+    !(dubAudioPath && fs.existsSync(dubAudioPath)) &&
+    params.enhancedAudioPath &&
+    fs.existsSync(params.enhancedAudioPath)
+  );
+  const rawAudioInLabel = hasEnhancedAudio ? '[1:a]' : '[0:a]';
   const cutPlan = buildNonDestructiveCutConcatFilters({
     hasAudio,
     keptIntervals,
     softTransitions: params.speechCleanup?.softTransitions ?? true,
+    inAudioLabel: rawAudioInLabel,
   });
   const effectiveDuration = cutPlan.appliedCuts ? cutPlan.editedDurationSec : sourceDuration;
   const vSourceLabel = cutPlan.appliedCuts ? '[vsc_cut]' : '[0:v]';
-  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : '[0:a]';
+  const aSourceLabel = cutPlan.appliedCuts ? '[asc_cut]' : rawAudioInLabel;
 
   const hasSubtitles = Boolean(
     (subtitleEnabled || params.motionGraphics?.enabled) && assPath && fs.existsSync(assPath)
@@ -970,16 +1046,26 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         sceneLabels.push(stacked);
       }
     });
+    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
     filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[slconcat]`);
     filters.push(
-      ...buildPostVideoEffectsChain('[slconcat]', '[vout]', 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' })
+      ...buildPostVideoEffectsChain('[slconcat]', postOutLabel, 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' })
     );
-    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel, params.enhancedAudioPath);
+    const emojiPlan = await buildFfmpegEmojiOverlayPlan({
+      placements: params.emojiOverlays ?? [],
+      inVideoLabel: postOutLabel,
+      outVideoLabel: '[vout]',
+      firstInputIndex: 1 + (audioPlan.extraInputArgs.length > 0 ? 1 : 0),
+    });
+    filters.push(...emojiPlan.filterChain);
     filters.push(...audioPlan.extraFilterGraph);
     const args = [
       '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
       ...audioPlan.extraInputArgs,
-      '-filter_complex', filters.join(';'), '-map', '[vout]',
+      ...emojiPlan.inputArgs,
+      '-filter_complex', filters.join(';'), '-map', emojiPlan.finalLabel,
       ...audioPlan.audioOutputArgs,
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
     ];
@@ -997,14 +1083,23 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       const topPlan = computePersonCropPlan(topPerson, srcWidth, srcHeight);
       const botPlan = computePersonCropPlan(bottomPerson, srcWidth, srcHeight);
 
-      const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
+      const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+      const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
+      const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel, params.enhancedAudioPath);
+      const emojiPlan = await buildFfmpegEmojiOverlayPlan({
+        placements: params.emojiOverlays ?? [],
+        inVideoLabel: postOutLabel,
+        outVideoLabel: '[vout]',
+        firstInputIndex: 1 + (audioPlan.extraInputArgs.length > 0 ? 1 : 0),
+      });
       const filterComplex = [
         ...cutPlan.filters,
         `${vSourceLabel}split=2[s_top][s_bot]`,
         `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
         `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
         `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
-        ...buildPostVideoEffectsChain('[vstack]', '[vout]', 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' }),
+        ...buildPostVideoEffectsChain('[vstack]', postOutLabel, 1080, 1920, effectiveDuration, assPath, hasSubtitles, enhancements, { ...hookCtx, aspectRatio: '9:16' }),
+        ...emojiPlan.filterChain,
         ...audioPlan.extraFilterGraph,
       ].join(';');
 
@@ -1017,10 +1112,11 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         '-i',
         originalPath,
         ...audioPlan.extraInputArgs,
+        ...emojiPlan.inputArgs,
         '-filter_complex',
         filterComplex,
         '-map',
-        '[vout]',
+        emojiPlan.finalLabel,
         ...audioPlan.audioOutputArgs,
         '-c:v',
         'libx264',
@@ -1068,9 +1164,17 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       cropY = Math.round((srcHeight - cropH) / 2);
     }
 
+    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
     const baseFilter = `${vSourceLabel}crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
-    const postEffects = buildPostVideoEffectsChain('[vbase]', '[vout]', outW, outH, effectiveDuration, assPath, hasSubtitles, enhancements, hookCtx);
-    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel);
+    const postEffects = buildPostVideoEffectsChain('[vbase]', postOutLabel, outW, outH, effectiveDuration, assPath, hasSubtitles, enhancements, hookCtx);
+    const audioPlan = buildAudioGraphAndArgs(hasAudio, enhancements, dubAudioPath, params.speechCleanup, aSourceLabel, params.enhancedAudioPath);
+    const emojiPlan = await buildFfmpegEmojiOverlayPlan({
+      placements: params.emojiOverlays ?? [],
+      inVideoLabel: postOutLabel,
+      outVideoLabel: '[vout]',
+      firstInputIndex: 1 + (audioPlan.extraInputArgs.length > 0 ? 1 : 0),
+    });
 
     const args = [
       '-y',
@@ -1081,10 +1185,11 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       '-i',
       originalPath,
       ...audioPlan.extraInputArgs,
+      ...emojiPlan.inputArgs,
       '-filter_complex',
-      [...cutPlan.filters, baseFilter, ...postEffects, ...audioPlan.extraFilterGraph].join(';'),
+      [...cutPlan.filters, baseFilter, ...postEffects, ...emojiPlan.filterChain, ...audioPlan.extraFilterGraph].join(';'),
       '-map',
-      '[vout]',
+      emojiPlan.finalLabel,
       ...audioPlan.audioOutputArgs,
       '-c:v',
       'libx264',

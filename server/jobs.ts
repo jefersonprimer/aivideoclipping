@@ -44,10 +44,17 @@ import {
   createDefaultSpeechCleanupConfig,
   syncTalkingEditFromSpeechCleanup,
 } from './speechcleanup/TranscriptChangeTracker.ts';
+import { analyzeTranscriptForAiEmojis } from './aiemoji/AiEmojiAnalyzer.ts';
+import { createDefaultAiEmojiConfig } from './aiemoji/EmojiCategoryCatalog.ts';
+import type { EmojiOverlayPlacement } from './aiemoji/EmojiOverlayPlanner.ts';
+import { createDefaultEnhanceAudioConfig } from './audioenhance/AudioAnalyzer.ts';
+import { ensureEnhancedAudioForClip } from './audioenhance/EnhanceAudioService.ts';
 import { db, storage } from './storage.ts';
 import type {
+  AiEmojiConfig,
   AspectRatio,
   Clip,
+  EnhanceAudioConfig,
   FramingMode,
   GamingClipMetadata,
   LongVideoClipMetadata,
@@ -716,6 +723,49 @@ async function runPipeline(
         }
       }
 
+      const shouldPrepareAiEmojis = Boolean(
+        options.enhancements?.aiEmojis || options.aiEmojiConfig?.enabled
+      );
+      let preparedAiEmojiConfig: AiEmojiConfig | undefined = options.aiEmojiConfig
+        ? createDefaultAiEmojiConfig({
+            ...options.aiEmojiConfig,
+            enabled: shouldPrepareAiEmojis,
+          })
+        : shouldPrepareAiEmojis
+          ? createDefaultAiEmojiConfig({ enabled: true })
+          : undefined;
+
+      if (shouldPrepareAiEmojis && transcript && transcript.segments.length > 0) {
+        try {
+          const emoResult = await analyzeTranscriptForAiEmojis({
+            segments: transcript.segments,
+            language: transcript.language || project.language || 'pt-BR',
+            config: preparedAiEmojiConfig,
+            clipStart: cand.start,
+            clipEnd: cand.end,
+          });
+          transcript.segments = emoResult.segments;
+          transcript.updatedAt = new Date().toISOString();
+          preparedAiEmojiConfig = emoResult.config;
+        } catch (emoErr) {
+          console.warn(
+            'Preparação automática de AI Emoji ignorada:',
+            emoErr instanceof Error ? emoErr.message : emoErr
+          );
+        }
+      }
+
+      const shouldEnableEnhanceAudio = Boolean(
+        (options.enhanceAudio?.enabled || options.enhancements?.enhanceAudio) && media.hasAudio
+      );
+      const preparedEnhanceAudio: EnhanceAudioConfig | undefined =
+        options.enhanceAudio || shouldEnableEnhanceAudio
+          ? createDefaultEnhanceAudioConfig({
+              ...(options.enhanceAudio ?? {}),
+              enabled: shouldEnableEnhanceAudio,
+            })
+          : undefined;
+
       const nextClip: Clip = {
         id,
         projectId: project.id,
@@ -737,6 +787,8 @@ async function runPipeline(
         autoHook: preparedAutoHook,
         motionGraphics: preparedMotion,
         speechCleanup: preparedSpeechCleanup,
+        aiEmojiConfig: preparedAiEmojiConfig,
+        enhanceAudio: preparedEnhanceAudio,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
         renderStatus: 'rendering',
@@ -749,6 +801,12 @@ async function runPipeline(
       createdClips.push(nextClip);
     }
 
+    if (transcript) {
+      await storage.saveBuffer(
+        path.join('transcripts', project.id, 'transcript.json'),
+        Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8')
+      );
+    }
     state.clips.push(...createdClips);
     db.commit();
 
@@ -908,6 +966,26 @@ export async function renderClipAsset(
       );
     }
 
+    let enhancedAudioPath: string | undefined;
+    if (media.hasAudio && (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)) {
+      try {
+        const enhancedRes = await ensureEnhancedAudioForClip({
+          clip,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+        });
+        if (enhancedRes) {
+          enhancedAudioPath = enhancedRes.wavPath;
+          db.commit();
+        }
+      } catch (eaErr) {
+        console.warn(
+          'Melhoria de áudio IA ignorada na renderização:',
+          eaErr instanceof Error ? eaErr.message : eaErr
+        );
+      }
+    }
+
     if (clip.talkingEdit) {
       const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
       const keptIntervals = clip.talkingEdit.smartCuts.enabled
@@ -949,6 +1027,7 @@ export async function renderClipAsset(
         clip.talkingEdit.exportSettings?.resolution ?? '1080p'
       );
 
+      const emojiOverlays: EmojiOverlayPlacement[] = [];
       const talkingAss = buildTalkingEditAssContent({
         remappedSegments: remappedSegs,
         editedDuration,
@@ -958,7 +1037,10 @@ export async function renderClipAsset(
         hookText: hookTextForRender,
         graphics: clip.talkingEdit.graphics.items,
         keptIntervals,
-        aiEmojis: clip.enhancements?.aiEmojis,
+        aiEmojis: clip.aiEmojiConfig ? clip.aiEmojiConfig.enabled : clip.enhancements?.aiEmojis,
+        aiEmojiConfig: clip.aiEmojiConfig,
+        emojiOverlayMode: 'png_overlay',
+        collectEmojiOverlays: emojiOverlays,
         motionGraphics: clip.motionGraphics,
         widthOverride: exportDims.width,
         heightOverride: exportDims.height,
@@ -992,6 +1074,8 @@ export async function renderClipAsset(
         hookTitle: hookTextForRender,
         motionGraphics: clip.motionGraphics,
         talkingEdit: clip.talkingEdit,
+        enhancedAudioPath,
+        emojiOverlays,
       });
 
       const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
@@ -1020,6 +1104,7 @@ export async function renderClipAsset(
     });
     const effectiveEndTimeForAss = clip.startTime + scRemap.editedDuration;
 
+    const emojiOverlays: EmojiOverlayPlacement[] = [];
     const assContent = generateAssContent(
       scRemap.segments,
       clip.subtitleStyle,
@@ -1028,7 +1113,7 @@ export async function renderClipAsset(
       effectiveEndTimeForAss,
       clip.autoHook,
       effectiveHookTitle,
-      clip.enhancements?.aiEmojis,
+      clip.aiEmojiConfig ? clip.aiEmojiConfig.enabled : clip.enhancements?.aiEmojis,
       {
         motionGraphics: clip.motionGraphics,
         motionKeptIntervals:
@@ -1036,6 +1121,9 @@ export async function renderClipAsset(
           clip.speechCleanup.changes.some((c) => c.status === 'approved')
             ? scRemap.keptIntervals
             : undefined,
+        aiEmojiConfig: clip.aiEmojiConfig,
+        emojiOverlayMode: 'png_overlay',
+        collectEmojiOverlays: emojiOverlays,
       }
     );
     await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
@@ -1101,6 +1189,8 @@ export async function renderClipAsset(
         speechKeptIntervals: scRemap.keptIntervals,
         enhancements: clip.enhancements,
         dubAudioPath,
+        enhancedAudioPath,
+        emojiOverlays,
       });
     } finally {
       if (dubAudioPath) {

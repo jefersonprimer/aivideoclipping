@@ -18,6 +18,10 @@ import type {
   TalkingExportResolution,
 } from '../types.ts';
 import {
+  buildFfmpegEmojiOverlayPlan,
+  type EmojiOverlayPlacement,
+} from '../aiemoji/EmojiOverlayPlanner.ts';
+import {
   buildAutoHookVideoFilters,
   prependVisualIntroIfNeeded,
 } from '../autohook/AutoHookCompositionService.ts';
@@ -87,6 +91,8 @@ export interface RenderTalkingClipParams {
   hookTitle?: string;
   motionGraphics?: MotionGraphicsConfig;
   talkingEdit: TalkingEditClipMetadata;
+  enhancedAudioPath?: string;
+  emojiOverlays?: EmojiOverlayPlacement[];
 }
 
 function buildFramingBaseFilter(params: {
@@ -275,6 +281,13 @@ export async function renderTalkingEditVideo(
   ];
 
   let nextInputIdx = 1;
+  let enhancedAudioIdx: number | null = null;
+  if (hasAudio && params.enhancedAudioPath && fs.existsSync(params.enhancedAudioPath)) {
+    enhancedAudioIdx = nextInputIdx++;
+    inputArgs.push('-i', params.enhancedAudioPath);
+  }
+  const voiceInputLabel = enhancedAudioIdx !== null ? `[${enhancedAudioIdx}:a]` : '[0:a]';
+
   const brollInputEntries = brollInputs.map((b) => {
     const idx = nextInputIdx++;
     if (b.isImage) {
@@ -301,7 +314,7 @@ export async function renderTalkingEditVideo(
     );
     if (hasAudio) {
       filters.push(
-        `[0:a]atrim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},asetpts=PTS-STARTPTS[acut]`
+        `${voiceInputLabel}atrim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},asetpts=PTS-STARTPTS[acut]`
       );
     }
   } else {
@@ -311,7 +324,7 @@ export async function renderTalkingEditVideo(
 
     if (hasAudio) {
       const aSplits = keptIntervals.map((_, i) => `[ac_in${i}]`).join('');
-      filters.push(`[0:a]asplit=${keptIntervals.length}${aSplits}`);
+      filters.push(`${voiceInputLabel}asplit=${keptIntervals.length}${aSplits}`);
     }
     const aParts: string[] = [];
 
@@ -415,6 +428,9 @@ export async function renderTalkingEditVideo(
       fs.existsSync(assPath)
   );
 
+  const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+  const preEmojiLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
+
   if (needsHookVideoBg) {
     const preHookLabel = '[v_pre_ah]';
     if (postVideoFilters.length) {
@@ -422,7 +438,7 @@ export async function renderTalkingEditVideo(
     } else {
       filters.push(`${currentVLabel}null${preHookLabel}`);
     }
-    const afterBgLabel = hasAss && assPath ? '[v_ah_bg]' : '[vout]';
+    const afterBgLabel = hasAss && assPath ? '[v_ah_bg]' : preEmojiLabel;
     filters.push(
       ...buildAutoHookVideoFilters({
         inLabel: preHookLabel,
@@ -438,18 +454,27 @@ export async function renderTalkingEditVideo(
       })
     );
     if (hasAss && assPath) {
-      filters.push(`${afterBgLabel}ass='${escapeFilterPath(assPath)}'[vout]`);
+      filters.push(`${afterBgLabel}ass='${escapeFilterPath(assPath)}'${preEmojiLabel}`);
     }
   } else {
     if (hasAss && assPath) {
       postVideoFilters.push(`ass='${escapeFilterPath(assPath)}'`);
     }
     if (postVideoFilters.length) {
-      filters.push(`${currentVLabel}${postVideoFilters.join(',')}[vout]`);
+      filters.push(`${currentVLabel}${postVideoFilters.join(',')}${preEmojiLabel}`);
     } else {
-      filters.push(`${currentVLabel}null[vout]`);
+      filters.push(`${currentVLabel}null${preEmojiLabel}`);
     }
   }
+
+  const emojiPlan = await buildFfmpegEmojiOverlayPlan({
+    placements: params.emojiOverlays ?? [],
+    inVideoLabel: preEmojiLabel,
+    outVideoLabel: '[vout]',
+    firstInputIndex: nextInputIdx,
+  });
+  inputArgs.push(...emojiPlan.inputArgs);
+  filters.push(...emojiPlan.filterChain);
 
   // 6. Audio Enhancement + Optional Background Music Auto-Ducking
   let audioOutputArgs: string[];
@@ -464,11 +489,13 @@ export async function renderTalkingEditVideo(
         durationSec: editedDuration,
         audioConfig: talkingEdit.audioEnhancement,
         musicConfig: talkingEdit.backgroundMusic,
+        skipVoiceFilters: enhancedAudioIdx !== null,
       })
     );
     audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
   } else {
-    const voiceFilters = buildVoiceEnhancementFilters(talkingEdit.audioEnhancement);
+    const voiceFilters =
+      enhancedAudioIdx !== null ? [] : buildVoiceEnhancementFilters(talkingEdit.audioEnhancement);
     if (voiceFilters.length) {
       filters.push(`[acut]${voiceFilters.join(',')}[aout]`);
       audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
@@ -483,7 +510,7 @@ export async function renderTalkingEditVideo(
     '-filter_complex',
     filters.join(';'),
     '-map',
-    '[vout]',
+    emojiPlan.finalLabel,
     ...audioOutputArgs,
     ...codecArgs,
     '-pix_fmt',

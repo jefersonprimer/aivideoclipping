@@ -310,28 +310,44 @@ test('Scenario 4: Involuntary stutters vs intentional rhetorical repetition ("mu
   assert.ok(emphasis && emphasis.status === 'pending' && emphasis.needsUserApproval, 'Intentional emphasis "muito muito" must be flagged as pending approval');
 });
 
-test('Scenario 5: Bad Takes detection — explicit restarts, aborted starts & ambiguous repetitions', () => {
+test('Scenario 5: Bad Takes detection — explicit restarts, multi-segment restart sequences, aborted starts & ambiguous repetitions', () => {
   const segments: TranscriptSegment[] = [
     {
-      id: 'bt1',
+      id: 'bt0',
       start: 0.2,
-      end: 3.2,
+      end: 2.5,
       speaker: 'Host',
-      text: 'Hoje nós vamos falar sobre... espera, errei, vou começar de novo.',
+      text: 'Hoje vamos aprender a criar um aplicativo...',
+      words: [],
+    },
+    {
+      id: 'bt1',
+      start: 2.7,
+      end: 4.8,
+      speaker: 'Host',
+      text: 'Não, espera, errei. Vou começar de novo.',
+      words: [],
+    },
+    {
+      id: 'bt1_ok',
+      start: 5.0,
+      end: 8.2,
+      speaker: 'Host',
+      text: 'Hoje vou mostrar como criar um aplicativo profissional.',
       words: [],
     },
     {
       id: 'bt2',
-      start: 3.6,
-      end: 6.4,
+      start: 10.6,
+      end: 12.4,
       speaker: 'Host',
       text: 'O segredo da produtividade em equipe...',
       words: [],
     },
     {
       id: 'bt3',
-      start: 6.6,
-      end: 10.5,
+      start: 12.6,
+      end: 16.5,
       speaker: 'Host',
       text: 'O segredo da produtividade em equipe está na clareza das metas.',
       words: [],
@@ -340,17 +356,25 @@ test('Scenario 5: Bad Takes detection — explicit restarts, aborted starts & am
 
   const res = detectBadTakesForSpeechCleanup({
     clipStart: 0,
-    clipEnd: 12,
+    clipEnd: 18,
     segments,
     language: 'pt-BR',
   });
 
   const approvedTakes = res.changes.filter((c) => c.status === 'approved');
-  assert.equal(approvedTakes.length, 2, 'Both explicit restart and aborted false start should be removed');
-  assert.equal(approvedTakes[0].subType, 'explicit_restart');
-  assert.equal(approvedTakes[1].subType, 'aborted_false_start');
-  // Final clean version must NOT be touched
-  assert.equal(res.changes.some((c) => c.segmentId === 'bt3'), false);
+  assert.equal(
+    approvedTakes.length,
+    3,
+    `Expected Tentativa 1 (bt0), Interrupção (bt1), and aborted start (bt2) to be removed, got ${approvedTakes.length}`
+  );
+  assert.equal(approvedTakes[0].segmentId, 'bt0');
+  assert.equal(approvedTakes[0].subType, 'aborted_false_start');
+  assert.equal(approvedTakes[1].segmentId, 'bt1');
+  assert.equal(approvedTakes[1].subType, 'explicit_restart');
+  assert.equal(approvedTakes[2].segmentId, 'bt2');
+  assert.equal(approvedTakes[2].subType, 'aborted_false_start');
+  // Final clean versions must NOT be touched
+  assert.equal(res.changes.some((c) => c.segmentId === 'bt1_ok' || c.segmentId === 'bt3'), false);
 });
 
 test('Scenario 6, 7, 8 & 10: Podcast (2 speakers), Interview, Educational & Overlapping Speech Protection', async () => {

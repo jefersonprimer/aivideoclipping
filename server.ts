@@ -18,6 +18,7 @@ import {
 } from './server/splitScreen.ts';
 import { db, DEFAULT_SUBTITLE_STYLE, storage } from './server/storage.ts';
 import type {
+  AiEmojiConfig,
   AspectRatio,
   AudioEnhancementPreset,
   AutoBrollMode,
@@ -93,6 +94,12 @@ import {
   analyzeSpeechCleanupForClip,
   type SpeechCleanupProgressEvent,
 } from './server/speechcleanup/SpeechCleanupAnalyzer.ts';
+import { analyzeTranscriptForAiEmojis } from './server/aiemoji/AiEmojiAnalyzer.ts';
+import {
+  createDefaultAiEmojiConfig,
+  sanitizeAiEmojiConfig,
+  sanitizeSubtitleEmojis,
+} from './server/aiemoji/EmojiCategoryCatalog.ts';
 import {
   applySpeechCleanupAction,
   buildTrackedTranscriptText,
@@ -101,7 +108,22 @@ import {
   type SpeechCleanupActionType,
 } from './server/speechcleanup/TranscriptChangeTracker.ts';
 import { transcribeMediaRangeWithCache } from './server/core/AudioTranscriptionService.ts';
-import type { SpeechCleanupConfig } from './server/types.ts';
+import type { EnhanceAudioConfig, SpeechCleanupConfig } from './server/types.ts';
+import {
+  createDefaultEnhanceAudioConfig,
+  EnhanceAudioCancelledError,
+  sanitizeEnhanceAudioConfig,
+} from './server/audioenhance/AudioAnalyzer.ts';
+import { detectAvailableAudioBackends } from './server/audioenhance/DenoiserBackends.ts';
+import {
+  cancelEnhanceAudioTask,
+  getLatestEnhanceAudioProgress,
+  isEnhanceAudioProcessing,
+  processEnhanceAudioForClip,
+  resolveExistingEnhancedAudioPath,
+  restoreOriginalAudioForClip,
+  subscribeEnhanceAudioProgress,
+} from './server/audioenhance/EnhanceAudioService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
@@ -124,7 +146,15 @@ function streamVideoWithRange(
   const fileSize = stat.size;
   const ext = path.extname(filePath).toLowerCase();
   const contentType =
-    ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
+    ext === '.wav'
+      ? 'audio/wav'
+      : ext === '.mp3'
+        ? 'audio/mpeg'
+        : ext === '.webm'
+          ? 'video/webm'
+          : ext === '.mov'
+            ? 'video/quicktime'
+            : 'video/mp4';
 
   if (downloadName) {
     const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -1017,13 +1047,44 @@ async function bootstrap() {
         ? rawEnhancements.captionTranslationLanguage
         : 'en-US';
 
+    const rawAiEmoji = body.aiEmojiConfig;
+    const aiEmojiEnabled =
+      typeof rawAiEmoji?.enabled === 'boolean'
+        ? rawAiEmoji.enabled
+        : Boolean(rawEnhancements?.aiEmojis);
+    const aiEmojiConfig: AiEmojiConfig | undefined =
+      rawAiEmoji || rawEnhancements?.aiEmojis
+        ? sanitizeAiEmojiConfig({
+            ...(rawAiEmoji ?? {}),
+            enabled: aiEmojiEnabled,
+          })
+        : undefined;
+
+    const rawEnhanceAudio = body.enhanceAudio as Partial<EnhanceAudioConfig> | undefined;
+    const enhanceAudioEnabled = Boolean(
+      typeof rawEnhanceAudio?.enabled === 'boolean'
+        ? rawEnhanceAudio.enabled
+        : rawEnhancements?.enhanceAudio
+    );
+    const enhanceAudioConfig: EnhanceAudioConfig | undefined =
+      rawEnhanceAudio || enhanceAudioEnabled
+        ? createDefaultEnhanceAudioConfig({
+            ...(rawEnhanceAudio ?? {}),
+            enabled: enhanceAudioEnabled,
+          })
+        : undefined;
+
     const enhancements: EnhancementOptions | undefined =
-      rawEnhancements || motionGraphics?.enabled || speechCleanup?.enabled
+      rawEnhancements ||
+      motionGraphics?.enabled ||
+      speechCleanup?.enabled ||
+      aiEmojiConfig?.enabled ||
+      enhanceAudioConfig?.enabled
         ? {
             motionGraphics: Boolean(
               rawEnhancements?.motionGraphics || motionGraphics?.enabled
             ),
-            aiEmojis: Boolean(rawEnhancements?.aiEmojis),
+            aiEmojis: Boolean(rawEnhancements?.aiEmojis || aiEmojiConfig?.enabled),
             autoBroll: Boolean(rawEnhancements?.autoBroll),
             autoBrollMode:
               rawEnhancements?.autoBrollMode === 'ambient_frame'
@@ -1037,7 +1098,9 @@ async function bootstrap() {
               speechCleanup?.audioNoiseMode === 'noise_only'
                 ? ('noise_only' as SpeechCleanupMode)
                 : ('pauses_and_noise' as SpeechCleanupMode),
-            enhanceAudio: Boolean(rawEnhancements?.enhanceAudio),
+            enhanceAudio: Boolean(
+              rawEnhancements?.enhanceAudio || enhanceAudioConfig?.enabled
+            ),
             autoSfx: Boolean(rawEnhancements?.autoSfx),
             autoZoom: Boolean(rawEnhancements?.autoZoom),
             autoTransitions: Boolean(rawEnhancements?.autoTransitions),
@@ -1384,6 +1447,8 @@ async function bootstrap() {
       autoHook,
       motionGraphics,
       speechCleanup,
+      aiEmojiConfig,
+      enhanceAudio: enhanceAudioConfig,
       enhancements,
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
@@ -1488,6 +1553,17 @@ async function bootstrap() {
       const start = Number(seg.start) || 0;
       const end = Math.max(start + 0.1, Number(seg.end) || start + 1);
       const wordsArray = cleanText.split(/\s+/).filter(Boolean);
+      const rawWords =
+        seg.words && seg.words.length === wordsArray.length
+          ? seg.words.map((w, idx) => {
+              const step = (end - start) / Math.max(1, wordsArray.length);
+              return {
+                word: wordsArray[idx],
+                start: Number(w.start) || start + idx * step,
+                end: Number(w.end) || start + (idx + 1) * step,
+              };
+            })
+          : [];
       const baseSeg: TranscriptSegment = {
         id: String(seg.id),
         start,
@@ -1495,17 +1571,8 @@ async function bootstrap() {
         text: cleanText,
         speaker: seg.speaker,
         speakers: seg.speakers,
-        words:
-          seg.words && seg.words.length === wordsArray.length
-            ? seg.words.map((w, idx) => {
-                const step = (end - start) / Math.max(1, wordsArray.length);
-                return {
-                  word: wordsArray[idx],
-                  start: Number(w.start) || start + idx * step,
-                  end: Number(w.end) || start + (idx + 1) * step,
-                };
-              })
-            : [],
+        words: rawWords,
+        emojis: sanitizeSubtitleEmojis(seg.emojis, rawWords, start, end),
       };
       return baseSeg.words.length === wordsArray.length
         ? baseSeg
@@ -1567,6 +1634,8 @@ async function bootstrap() {
       autoHook?: Partial<AutoHookConfig>;
       motionGraphics?: Partial<MotionGraphicsConfig>;
       speechCleanup?: Partial<SpeechCleanupConfig>;
+      aiEmojiConfig?: Partial<AiEmojiConfig>;
+      enhanceAudio?: Partial<EnhanceAudioConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
@@ -2070,6 +2139,80 @@ async function bootstrap() {
       if (clip.talkingEdit) {
         syncTalkingEditFromSpeechCleanup(clip);
       }
+    }
+
+    if (body.aiEmojiConfig && typeof body.aiEmojiConfig === 'object') {
+      clip.aiEmojiConfig = sanitizeAiEmojiConfig(
+        body.aiEmojiConfig,
+        clip.aiEmojiConfig ??
+          createDefaultAiEmojiConfig({
+            enabled: Boolean(clip.enhancements?.aiEmojis),
+          })
+      );
+      if (clip.enhancements) {
+        clip.enhancements.aiEmojis = clip.aiEmojiConfig.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: clip.aiEmojiConfig.enabled,
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: false,
+          autoSfx: false,
+          autoZoom: false,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+    }
+
+    if (body.enhanceAudio && typeof body.enhanceAudio === 'object') {
+      clip.enhanceAudio = sanitizeEnhanceAudioConfig(
+        body.enhanceAudio,
+        clip.enhanceAudio ??
+          createDefaultEnhanceAudioConfig({
+            enabled: Boolean(clip.enhancements?.enhanceAudio),
+          })
+      );
+      if (clip.enhancements) {
+        clip.enhancements.enhanceAudio = clip.enhanceAudio.enabled;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: clip.enhanceAudio.enabled,
+          autoSfx: false,
+          autoZoom: false,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+    }
+
+    if (
+      (clip.startTime !== prevStart || clip.endTime !== prevEnd) &&
+      clip.enhanceAudio
+    ) {
+      clip.enhanceAudio = {
+        ...clip.enhanceAudio,
+        cacheHash: undefined,
+        cachedRelativePath: undefined,
+        status: clip.enhanceAudio.enabled ? 'idle' : clip.enhanceAudio.status,
+      };
     }
 
     clip.updatedAt = new Date().toISOString();
@@ -2644,6 +2787,369 @@ async function bootstrap() {
       clip,
       speechCleanup: updated,
       transcriptText,
+    });
+  });
+
+  // AI Emoji API: contextual emoji generation & clearing without reprocessing video
+  app.post('/api/v1/clips/:id/ai-emojis/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    if (!transcript) {
+      res.status(404).json({ error: 'Transcrição do projeto não encontrada para gerar emojis.' });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as { aiEmojiConfig?: Partial<AiEmojiConfig> };
+      const project = state.projects.find((p) => p.id === clip.projectId);
+      const baseConfig = sanitizeAiEmojiConfig(
+        {
+          ...(body.aiEmojiConfig ?? {}),
+          enabled: true,
+        },
+        clip.aiEmojiConfig ??
+          createDefaultAiEmojiConfig({
+            enabled: true,
+          })
+      );
+
+      const result = await analyzeTranscriptForAiEmojis({
+        segments: transcript.segments,
+        language: transcript.language || project?.language || 'pt-BR',
+        config: baseConfig,
+        clipStart: clip.startTime,
+        clipEnd: clip.endTime,
+      });
+
+      transcript.segments = result.segments;
+      transcript.updatedAt = new Date().toISOString();
+      await storage.saveBuffer(
+        path.join('transcripts', clip.projectId, 'transcript.json'),
+        Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8')
+      );
+
+      clip.aiEmojiConfig = result.config;
+      if (clip.enhancements) {
+        clip.enhancements.aiEmojis = true;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: true,
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: false,
+          autoSfx: false,
+          autoZoom: false,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      const inRangeSegments = transcript.segments.filter(
+        (s) => s.end > clip.startTime && s.start < clip.endTime
+      );
+      res.json({
+        clip,
+        transcript,
+        segments: inRangeSegments,
+        aiEmojiConfig: result.config,
+        summary: {
+          totalEmojis: result.totalEmojis,
+          analyzedSegments: result.analyzedSegments,
+          categoriesUsed: result.categoriesUsed,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao gerar emojis inteligentes nas legendas.',
+      });
+    }
+  });
+
+  // Enhance Audio API: local adaptive AI noise reduction, vocal DSP, SSE progress, cancel, restore & WAV stream
+  app.get('/api/v1/enhance-audio/backends', async (_req, res) => {
+    try {
+      const backends = await detectAvailableAudioBackends();
+      res.json({ backends });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao detectar motores locais de áudio.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/enhance-audio/events', (req, res) => {
+    const clipId = req.params.id;
+    const clip = db.get().clips.find((c) => c.id === clipId);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const latest = getLatestEnhanceAudioProgress(clipId);
+    if (latest) {
+      res.write(`data: ${JSON.stringify(latest)}\n\n`);
+    }
+
+    const unsubscribe = subscribeEnhanceAudioProgress(clipId, (ev) => {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/clips/:id/enhance-audio/process', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia associada não encontrada.' });
+      return;
+    }
+    if (!media.hasAudio) {
+      res.status(400).json({ error: 'O vídeo selecionado não possui faixa de áudio.' });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as {
+        enhanceAudio?: Partial<EnhanceAudioConfig>;
+        force?: boolean;
+      };
+      const originalPath = storage.getFilePath(media.relativePath);
+      const mergedConfig = sanitizeEnhanceAudioConfig(
+        {
+          ...(body.enhanceAudio ?? {}),
+          enabled: true,
+        },
+        clip.enhanceAudio ?? createDefaultEnhanceAudioConfig({ enabled: true })
+      );
+
+      const result = await processEnhanceAudioForClip({
+        projectId: clip.projectId,
+        clipId: clip.id,
+        mediaId: media.id,
+        mediaPath: originalPath,
+        hasAudio: media.hasAudio,
+        startTime: clip.startTime,
+        endTime: clip.endTime,
+        config: mergedConfig,
+        force: Boolean(body.force),
+      });
+
+      clip.enhanceAudio = result.config;
+      if (clip.enhancements) {
+        clip.enhancements.enhanceAudio = true;
+      } else {
+        clip.enhancements = {
+          motionGraphics: Boolean(clip.motionGraphics?.enabled),
+          aiEmojis: Boolean(clip.aiEmojiConfig?.enabled),
+          autoBroll: false,
+          autoBrollMode: 'dynamic_cutaway',
+          speechCleanup: Boolean(clip.speechCleanup?.enabled),
+          speechCleanupMode: 'pauses_and_noise',
+          enhanceAudio: true,
+          autoSfx: false,
+          autoZoom: false,
+          autoTransitions: false,
+          autoColorCorrection: false,
+          voiceDubbing: false,
+          voiceDubbingLanguage: '',
+          captionTranslation: false,
+          captionTranslationLanguage: 'en-US',
+        };
+      }
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+
+      const backends = await detectAvailableAudioBackends();
+      res.json({
+        clip,
+        enhanceAudio: result.config,
+        streamUrl: `/api/v1/clips/${clip.id}/enhance-audio/stream?v=${result.config.cacheHash || Date.now()}`,
+        backends,
+      });
+    } catch (err) {
+      if (err instanceof EnhanceAudioCancelledError) {
+        clip.enhanceAudio = sanitizeEnhanceAudioConfig(
+          {
+            status: 'cancelled',
+            progressStage: 'cancelled',
+            progressPct: 0,
+            progressMessage: 'Processamento cancelado pelo usuário.',
+          },
+          clip.enhanceAudio
+        );
+        clip.updatedAt = new Date().toISOString();
+        db.commit();
+        res.json({
+          cancelled: true,
+          clip,
+          enhanceAudio: clip.enhanceAudio,
+        });
+        return;
+      }
+
+      const message =
+        err instanceof Error ? err.message : 'Falha ao processar melhoria de áudio.';
+      clip.enhanceAudio = sanitizeEnhanceAudioConfig(
+        {
+          status: 'error',
+          progressStage: 'error',
+          progressPct: 0,
+          progressMessage: message,
+          error: message,
+        },
+        clip.enhanceAudio
+      );
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.status(500).json({ error: message, clip, enhanceAudio: clip.enhanceAudio });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/enhance-audio/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const hadActive = isEnhanceAudioProcessing(clip.id);
+    const cancelled = cancelEnhanceAudioTask(clip.id);
+    clip.enhanceAudio = sanitizeEnhanceAudioConfig(
+      {
+        status: 'cancelled',
+        progressStage: 'cancelled',
+        progressPct: 0,
+        progressMessage: 'Processamento cancelado pelo usuário.',
+      },
+      clip.enhanceAudio
+    );
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+
+    res.json({
+      cancelled: cancelled || hadActive,
+      clip,
+      enhanceAudio: clip.enhanceAudio,
+    });
+  });
+
+  app.post('/api/v1/clips/:id/enhance-audio/restore', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const updated = restoreOriginalAudioForClip(clip);
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+    res.json({
+      clip,
+      enhanceAudio: updated,
+    });
+  });
+
+  app.get('/api/v1/clips/:id/enhance-audio/stream', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    const wavPath = resolveExistingEnhancedAudioPath(clip);
+    if (!wavPath) {
+      res.status(404).json({ error: 'Áudio aprimorado ainda não foi processado para este corte.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    streamVideoWithRange(req, res, wavPath);
+  });
+
+  app.post('/api/v1/clips/:id/ai-emojis/clear', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+    if (transcript) {
+      transcript.segments = transcript.segments.map((seg) =>
+        seg.end > clip.startTime && seg.start < clip.endTime
+          ? { ...seg, emojis: undefined }
+          : seg
+      );
+      transcript.updatedAt = new Date().toISOString();
+      await storage.saveBuffer(
+        path.join('transcripts', clip.projectId, 'transcript.json'),
+        Buffer.from(JSON.stringify(transcript, null, 2), 'utf-8')
+      );
+    }
+
+    const baseCfg = sanitizeAiEmojiConfig(
+      clip.aiEmojiConfig ?? createDefaultAiEmojiConfig({ enabled: Boolean(clip.enhancements?.aiEmojis) })
+    );
+    clip.aiEmojiConfig = {
+      ...baseCfg,
+      stats: {
+        totalEmojis: 0,
+        analyzedSegments:
+          transcript?.segments.filter((s) => s.end > clip.startTime && s.start < clip.endTime)
+            .length ?? 0,
+        categoriesUsed: [],
+      },
+    };
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+
+    const inRangeSegments = (transcript?.segments ?? []).filter(
+      (s) => s.end > clip.startTime && s.start < clip.endTime
+    );
+    res.json({
+      clip,
+      transcript: transcript ?? null,
+      segments: inRangeSegments,
+      aiEmojiConfig: clip.aiEmojiConfig,
     });
   });
 
