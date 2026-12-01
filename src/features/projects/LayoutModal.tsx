@@ -1,5 +1,5 @@
-import React from 'react';
-import { Check, Info, X } from 'lucide-react';
+import React, { useEffect } from 'react';
+import { Check, Info } from 'lucide-react';
 import type { AspectRatio, FramingMode } from '../../types/studio';
 
 interface LayoutModalProps {
@@ -54,12 +54,12 @@ const FRAMING_CARDS: Array<{
 function FramingIllustration({ mode }: { mode: FramingMode }) {
   if (mode === 'split_screen') {
     return (
-      <div className="flex h-full w-full flex-col gap-1 bg-zinc-900 p-1.5">
+      <div className="flex h-full w-full flex-col gap-1 bg-zinc-900 p-1">
         <div className="flex-1 rounded-sm bg-gradient-to-br from-sky-500/40 to-indigo-600/30 flex items-center justify-center">
-          <div className="h-4 w-4 rounded-full bg-zinc-200/80" />
+          <div className="h-3 w-3 rounded-full bg-zinc-200/80" />
         </div>
         <div className="flex-1 rounded-sm bg-gradient-to-br from-rose-400/35 to-amber-500/25 flex items-center justify-center">
-          <div className="h-4 w-4 rounded-full bg-zinc-200/80" />
+          <div className="h-3 w-3 rounded-full bg-zinc-200/80" />
         </div>
       </div>
     );
@@ -67,15 +67,15 @@ function FramingIllustration({ mode }: { mode: FramingMode }) {
 
   if (mode === 'smart_layout') {
     return (
-      <div className="flex h-full w-full flex-col gap-1 bg-zinc-900 p-1.5">
-        <div className="h-7 rounded-sm bg-gradient-to-br from-purple-500/45 to-indigo-600/30 flex items-center justify-center">
-          <div className="h-3.5 w-3.5 rounded-full bg-zinc-200/85" />
+      <div className="flex h-full w-full flex-col gap-1 bg-zinc-900 p-1">
+        <div className="h-5 rounded-sm bg-gradient-to-br from-purple-500/45 to-indigo-600/30 flex items-center justify-center">
+          <div className="h-2.5 w-2.5 rounded-full bg-zinc-200/85" />
         </div>
         <div className="flex-1 rounded-sm border border-zinc-700/70 bg-gradient-to-br from-zinc-700/60 to-zinc-800/90 p-1 flex flex-col justify-between">
-          <div className="h-1.5 w-8 rounded-full bg-zinc-500/70" />
-          <div className="grid grid-cols-2 gap-1">
-            <div className="h-3 rounded-sm bg-emerald-500/35" />
-            <div className="h-3 rounded-sm bg-blue-500/35" />
+          <div className="h-1 w-5 rounded-full bg-zinc-500/70" />
+          <div className="grid grid-cols-2 gap-0.5">
+            <div className="h-2.5 rounded-sm bg-emerald-500/35" />
+            <div className="h-2.5 rounded-sm bg-blue-500/35" />
           </div>
         </div>
       </div>
@@ -84,18 +84,18 @@ function FramingIllustration({ mode }: { mode: FramingMode }) {
 
   if (mode === 'manual') {
     return (
-      <div className="relative flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-900 p-2">
-        <div className="h-full w-8 rounded-sm border border-dashed border-amber-400/90 bg-zinc-700/40 flex items-center justify-center">
-          <div className="h-5 w-5 rounded-full bg-zinc-200/75" />
+      <div className="relative flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-900 p-1.5">
+        <div className="h-full w-6 rounded-sm border border-dashed border-amber-400/90 bg-zinc-700/40 flex items-center justify-center">
+          <div className="h-3.5 w-3.5 rounded-full bg-zinc-200/75" />
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-emerald-600/30 via-zinc-800 to-zinc-900 p-2">
-      <div className="h-6 w-6 rounded-full bg-zinc-200/85" />
-      <div className="mt-1.5 h-4 w-9 rounded-t-lg bg-zinc-300/65" />
+    <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-emerald-600/30 via-zinc-800 to-zinc-900 p-1.5">
+      <div className="h-4 w-4 rounded-full bg-zinc-200/85" />
+      <div className="mt-1 h-3 w-7 rounded-t-lg bg-zinc-300/65" />
     </div>
   );
 }
@@ -108,6 +108,17 @@ export function LayoutModal({
   onSelectFramingMode,
   onClose,
 }: LayoutModalProps) {
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const activeFraming =
@@ -127,19 +138,9 @@ export function LayoutModal({
       >
         {/* Top Row: Select Ratio */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-zinc-100">
-              Selecionar proporção
-            </h3>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Fechar opções de layout"
-              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+          <h3 className="text-sm font-semibold text-zinc-100">
+            Selecionar proporção
+          </h3>
 
           <div className="flex flex-wrap items-end gap-5 pt-1">
             {RATIO_OPTIONS.map((item) => {
@@ -191,7 +192,7 @@ export function LayoutModal({
             </span>
           </div>
 
-          <div className="grid grid-cols-4 gap-3">
+          <div className="flex flex-wrap items-end gap-5 pt-1">
             {FRAMING_CARDS.map((card) => {
               const selected = framingMode === card.id;
               return (
@@ -202,7 +203,7 @@ export function LayoutModal({
                   className="group flex flex-col items-center gap-2 focus:outline-none cursor-pointer"
                 >
                   <div
-                    className={`relative aspect-[9/14] w-full overflow-hidden rounded-xl transition-all ${
+                    className={`relative h-20 w-12 overflow-hidden rounded-xl transition-all ${
                       selected
                         ? 'border-2 border-white ring-1 ring-white/25'
                         : 'border border-zinc-800 group-hover:border-zinc-600'
@@ -216,7 +217,7 @@ export function LayoutModal({
                     )}
                   </div>
                   <span
-                    className={`text-xs truncate max-w-full ${
+                    className={`text-xs whitespace-nowrap ${
                       selected ? 'font-medium text-white' : 'text-zinc-400'
                     }`}
                   >
@@ -234,17 +235,8 @@ export function LayoutModal({
               : ''}
           </p>
         </div>
-
-        <div className="flex justify-end pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full bg-white px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer"
-          >
-            Concluído
-          </button>
-        </div>
       </div>
     </div>
   );
 }
+

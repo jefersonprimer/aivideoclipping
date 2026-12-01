@@ -33,12 +33,47 @@ const CATEGORY_LEXICON: Record<LongVideoMomentCategory, RegExp> = {
     /\b(épico|epico|insano|histórico|historico|vitória|vitoria|conquista|recorde|monstro|espetacular|virada|memorável|memoravel)\b/i,
 };
 
+const PROMPT_STOPWORDS = new Set([
+  'todos', 'todas', 'todo', 'toda', 'momentos', 'momento', 'partes', 'parte',
+  'cortes', 'corte', 'clipes', 'clipe', 'clips', 'clip', 'compile', 'compilar',
+  'incluir', 'incluindo', 'mais', 'menos', 'muito', 'muita', 'para', 'com',
+  'sobre', 'quando', 'onde', 'como', 'que', 'dos', 'das', 'nos', 'nas', 'uma',
+  'uns', 'umas', 'esse', 'essa', 'isso', 'este', 'esta', 'all', 'the', 'and',
+  'for', 'with', 'from', 'moments', 'moment', 'hilarious', 'funny', 'best',
+]);
+
+const PROMPT_CATEGORY_INTENT: Record<LongVideoMomentCategory, RegExp> = {
+  interesting: /\b(interessant\w*|curios\w*|segred\w*|revel\w*|descobert\w*|surpreend\w*|interesting)\b/i,
+  funny: /\b(engracad\w*|engraçad\w*|hilari\w*|humor\w*|comedi\w*|risad\w*|rir|piad\w*|funny|meme\w*|zoeir\w*)\b/i,
+  controversial: /\b(polemic\w*|polêmic\w*|controvers\w*|opini[aã]o|opini[oõ]es|discu\w*|discord\w*|debate\w*|treta\w*)\b/i,
+  emotional: /\b(emocion\w*|emoç\w*|chor\w*|tocant\w*|emotion\w*|impactant\w*|comov\w*|surpres\w*)\b/i,
+  educational: /\b(educat\w*|aul\w*|ensin\w*|explic\w*|apren\w*|dica\w*|tutori\w*|como fazer|passo a passo)\b/i,
+  storytelling: /\b(hist[oó]ri\w*|relat\w*|narrativ\w*|causo\w*|story\w*|aconteceu)\b/i,
+  epic: /\b([eé]pic\w*|insan\w*|conquist\w*|vit[oó]ri\w*|memor[aá]v\w*|incr[ií]ve\w*|viral\w*)\b/i,
+};
+
 function tokenizePrompt(prompt?: string): string[] {
   return (prompt ?? '')
     .toLowerCase()
     .split(/[\s,.;:!?()]+/)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 3);
+    .filter((t) => t.length >= 3 && !PROMPT_STOPWORDS.has(t));
+}
+
+function detectPromptCategoryBoosts(
+  prompt?: string
+): Set<LongVideoMomentCategory> {
+  const boosted = new Set<LongVideoMomentCategory>();
+  const text = (prompt ?? '').trim();
+  if (!text) return boosted;
+  for (const [cat, regex] of Object.entries(PROMPT_CATEGORY_INTENT) as Array<
+    [LongVideoMomentCategory, RegExp]
+  >) {
+    if (regex.test(text)) {
+      boosted.add(cat);
+    }
+  }
+  return boosted;
 }
 
 export function rankLongVideoMoments(
@@ -65,6 +100,7 @@ export function rankLongVideoMoments(
         ]
   );
   const promptTokens = tokenizePrompt(options.momentsPrompt);
+  const promptBoostedCategories = detectPromptCategoryBoosts(options.momentsPrompt);
   const isLowSpeech =
     analysis.understanding.contentType === 'visual' ||
     (analysis.audio.speechActiveRatio < 0.16 && segments.length < 4);
@@ -141,7 +177,7 @@ export function rankLongVideoMoments(
     );
 
     const w = analysis.understanding.categoryWeights;
-    const catScores: Record<LongVideoMomentCategory, number> = {
+    const rawCatScores: Record<LongVideoMomentCategory, number> = {
       interesting:
         ((hasTranscript ? Math.min(34, wordCount * 2.1) : 0) +
           avgAudioEnergy * 0.28 +
@@ -187,6 +223,18 @@ export function rankLongVideoMoments(
         w.epic,
     };
 
+    const catScores = { ...rawCatScores };
+    let promptCategoryBonus = 0;
+    for (const boostedCat of promptBoostedCategories) {
+      if (rawCatScores[boostedCat] >= 12) {
+        catScores[boostedCat] = rawCatScores[boostedCat] * 1.45 + 14;
+      }
+      promptCategoryBonus = Math.max(
+        promptCategoryBonus,
+        Math.min(20, rawCatScores[boostedCat] * 0.35)
+      );
+    }
+
     let bestCat: LongVideoMomentCategory = isLowSpeech ? 'epic' : 'interesting';
     let bestCatScore = -1;
     for (const cat of allowedCategories) {
@@ -208,7 +256,7 @@ export function rankLongVideoMoments(
         visualContribution +
         speechClarityBonus +
         Math.min(24, bestCatScore * 0.24) +
-        Math.min(20, promptMatches * 12)) *
+        Math.min(20, promptMatches * 12 + promptCategoryBonus)) *
       choppyCutPenalty *
       silencePenalty;
 

@@ -19,10 +19,13 @@ import {
 import { db, DEFAULT_SUBTITLE_STYLE, storage } from './server/storage.ts';
 import type {
   AspectRatio,
+  AudioEnhancementPreset,
   AutoBrollMode,
   AutoHookConfig,
   AutoHookPlacement,
   AutoHookStyleId,
+  BRollSuggestionMode,
+  ColorEnhancementPreset,
   EnhancementOptions,
   FramingMode,
   GamingConfig,
@@ -38,11 +41,18 @@ import type {
   ProcessOptions,
   Project,
   SmartCropMode,
+  SmartCutIntensity,
+  SmartZoomIntensity,
   SplitPersonSettings,
   SplitScreenConfig,
   SmartLayoutConfig,
   SpeechCleanupMode,
   SubtitleStyle,
+  TalkingEditClipMetadata,
+  TalkingEditConfig,
+  TalkingEditPreset,
+  TalkingExportCodec,
+  TalkingExportResolution,
   TranscriptSegment,
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
@@ -54,9 +64,19 @@ import { resolveLongVideoDurationWindow } from './server/longvideo/ClipBoundaryD
 import { analyzeLongVideoContent } from './server/longvideo/LongVideoAnalyzer.ts';
 import { regenerateTitlesForClipData } from './server/longvideo/MetadataGenerationService.ts';
 import { resolveSmartCropPlan } from './server/longvideo/SmartCropService.ts';
+import {
+  MUSIC_LIBRARY_TRACKS,
+  ensureLibraryMusicTrack,
+  resolveAudioPresetConfig,
+} from './server/talking/AudioEnhancementService.ts';
+import { recomputeSmartCutMetrics } from './server/talking/SmartCutEngine.ts';
+import { resolveColorPresetConfig } from './server/talking/VideoEnhancementService.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
+const ALLOWED_AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg']);
+const ALLOWED_BROLL_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+const ALLOWED_BROLL_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
 function streamVideoWithRange(
   req: express.Request,
@@ -136,6 +156,72 @@ const upload = multer({
       cb(null, true);
     } else {
       cb(new Error('Formato não suportado. Envie arquivos MP4, MOV, WebM ou MKV.'));
+    }
+  },
+});
+
+const musicUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const projectId = String(req.params.id || '');
+      if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+        cb(new Error('ID de projeto inválido.'), '');
+        return;
+      }
+      storage.ensureProjectDirs(projectId);
+      cb(null, storage.getFilePath(path.join('music_library', projectId)));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      const safeExt = ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : '.mp3';
+      cb(null, `music-${Date.now()}${safeExt}`);
+    },
+  }),
+  limits: { fileSize: 1024 * 1024 * 40 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ALLOWED_AUDIO_EXTENSIONS.has(ext) || file.mimetype.startsWith('audio/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Envie um arquivo de áudio MP3, WAV, M4A, AAC ou OGG.'));
+    }
+  },
+});
+
+const brollUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const resolvedProjectId = (
+        req as express.Request & { resolvedProjectId?: string }
+      ).resolvedProjectId;
+      if (!resolvedProjectId || !/^[a-zA-Z0-9_-]+$/.test(resolvedProjectId)) {
+        cb(new Error('Projeto do B-Roll inválido.'), '');
+        return;
+      }
+      storage.ensureProjectDirs(resolvedProjectId);
+      cb(null, storage.getFilePath(path.join('broll_assets', resolvedProjectId)));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      const safeExt =
+        ALLOWED_BROLL_IMAGE_EXTENSIONS.has(ext) || ALLOWED_BROLL_VIDEO_EXTENSIONS.has(ext)
+          ? ext
+          : '.mp4';
+      cb(null, `broll-${Date.now()}${safeExt}`);
+    },
+  }),
+  limits: { fileSize: 1024 * 1024 * 150 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const isMedia =
+      ALLOWED_BROLL_IMAGE_EXTENSIONS.has(ext) ||
+      ALLOWED_BROLL_VIDEO_EXTENSIONS.has(ext) ||
+      file.mimetype.startsWith('image/') ||
+      file.mimetype.startsWith('video/');
+    if (isMedia) {
+      cb(null, true);
+    } else {
+      cb(new Error('Envie uma imagem (JPG, PNG, WebP) ou vídeo (MP4, MOV, WebM).'));
     }
   },
 });
@@ -674,6 +760,127 @@ async function bootstrap() {
     res.sendFile(storage.getFilePath(relPath));
   });
 
+  // Music Library & Custom Music / B-Roll Asset endpoints
+  app.get('/api/v1/music/library', (_req, res) => {
+    res.json({
+      tracks: MUSIC_LIBRARY_TRACKS.map((t) => ({
+        id: t.id,
+        name: t.name,
+        mood: t.mood,
+        bpm: t.bpm,
+        durationSec: t.durationSec,
+        license: 'Royalty-Free (Interno)',
+      })),
+    });
+  });
+
+  app.get('/api/v1/music/library/:trackId', async (req, res) => {
+    const track = MUSIC_LIBRARY_TRACKS.find((t) => t.id === req.params.trackId);
+    if (!track) {
+      res.status(404).json({ error: 'Faixa não encontrada.' });
+      return;
+    }
+    try {
+      const filePath = await ensureLibraryMusicTrack(track.id);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.sendFile(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao gerar áudio da trilha.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/projects/:id/music/upload', (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+    musicUpload.single('audio')(req, res, (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr.message || 'Erro no upload de música.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo de áudio enviado.' });
+        return;
+      }
+      const filename = path.basename(req.file.path);
+      const relativePath = path.join('music_library', project.id, filename);
+      res.status(201).json({
+        relativePath,
+        filename: req.file.originalname,
+        url: `/api/v1/music/custom/${project.id}/${filename}`,
+      });
+    });
+  });
+
+  app.get('/api/v1/music/custom/:projectId/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const relPath = path.join('music_library', projectId, filename);
+    if (!storage.fileExists(relPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.sendFile(storage.getFilePath(relPath));
+  });
+
+  app.post('/api/v1/clips/:id/broll/upload', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    (req as express.Request & { resolvedProjectId?: string }).resolvedProjectId =
+      clip.projectId;
+
+    brollUpload.single('file')(req, res, (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr.message || 'Erro no upload de B-Roll.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo de B-Roll enviado.' });
+        return;
+      }
+      const filename = path.basename(req.file.path);
+      const ext = path.extname(filename).toLowerCase();
+      const assetType = ALLOWED_BROLL_IMAGE_EXTENSIONS.has(ext)
+        ? 'custom_image'
+        : 'custom_video';
+      const relativePath = path.join('broll_assets', clip.projectId, filename);
+      res.status(201).json({
+        relativePath,
+        filename: req.file.originalname,
+        assetType,
+        url: `/api/v1/broll/${clip.projectId}/${filename}`,
+      });
+    });
+  });
+
+  app.get('/api/v1/broll/:projectId/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const relPath = path.join('broll_assets', projectId, filename);
+    if (!storage.fileExists(relPath)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    if (ALLOWED_BROLL_VIDEO_EXTENSIONS.has(ext)) {
+      streamVideoWithRange(req, res, storage.getFilePath(relPath));
+      return;
+    }
+    res.sendFile(storage.getFilePath(relPath));
+  });
+
   // Start processing pipeline
   app.post('/api/v1/projects/:id/process', (req, res) => {
     const state = db.get();
@@ -700,8 +907,10 @@ async function bootstrap() {
       : 'center';
 
     const requestedAspect = body.aspectRatio ?? settings.defaultAspectRatio;
+    const isTalkingRequest = Boolean(body.talkingEdit?.enabled);
     const aspectRatio: AspectRatio =
-      framingMode === 'split_screen' || framingMode === 'smart_layout'
+      !isTalkingRequest &&
+      (framingMode === 'split_screen' || framingMode === 'smart_layout')
         ? '9:16'
         : ['9:16', '16:9', '1:1'].includes(requestedAspect)
           ? (requestedAspect as AspectRatio)
@@ -878,15 +1087,212 @@ async function bootstrap() {
           }
         : undefined;
 
+    const rawTalking = body.talkingEdit;
+    const talkingEdit: TalkingEditConfig | undefined =
+      !gaming?.enabled && !longVideo?.enabled && rawTalking?.enabled
+        ? (() => {
+            const preset: TalkingEditPreset = ['clean', 'dynamic', 'viral'].includes(
+              String(rawTalking.preset)
+            )
+              ? (rawTalking.preset as TalkingEditPreset)
+              : 'dynamic';
+            const audioPreset: AudioEnhancementPreset = [
+              'voice_clean',
+              'podcast',
+              'studio_voice',
+              'natural',
+              'strong_noise_reduction',
+            ].includes(String(rawTalking.audioEnhancement?.preset))
+              ? (rawTalking.audioEnhancement.preset as AudioEnhancementPreset)
+              : 'voice_clean';
+            const colorPreset: ColorEnhancementPreset = [
+              'natural',
+              'cinematic',
+              'warm',
+              'cool',
+              'studio',
+            ].includes(String(rawTalking.videoEnhancement?.preset))
+              ? (rawTalking.videoEnhancement.preset as ColorEnhancementPreset)
+              : 'natural';
+            const audioBase = resolveAudioPresetConfig(
+              audioPreset,
+              rawTalking.audioEnhancement?.enabled !== false
+            );
+            const colorBase = resolveColorPresetConfig(
+              colorPreset,
+              rawTalking.videoEnhancement?.enabled !== false
+            );
+            const cutMode: SmartCutIntensity = [
+              'light',
+              'balanced',
+              'aggressive',
+              'manual',
+            ].includes(String(rawTalking.smartCuts?.mode))
+              ? (rawTalking.smartCuts.mode as SmartCutIntensity)
+              : 'balanced';
+            const zoomIntensity: SmartZoomIntensity = [
+              'off',
+              'light',
+              'medium',
+              'strong',
+              'dynamic',
+            ].includes(String(rawTalking.smartZoom?.intensity))
+              ? (rawTalking.smartZoom.intensity as SmartZoomIntensity)
+              : 'medium';
+            const brollMode: BRollSuggestionMode = [
+              'auto',
+              'suggested',
+              'manual',
+              'none',
+            ].includes(String(rawTalking.broll?.mode))
+              ? (rawTalking.broll.mode as BRollSuggestionMode)
+              : 'suggested';
+            const codec: TalkingExportCodec =
+              rawTalking.exportSettings?.codec === 'h265' ? 'h265' : 'h264';
+            const resolution: TalkingExportResolution = ['720p', '1080p', '4k'].includes(
+              String(rawTalking.exportSettings?.resolution)
+            )
+              ? (rawTalking.exportSettings.resolution as TalkingExportResolution)
+              : '1080p';
+            const customMusicRel =
+              typeof rawTalking.backgroundMusic?.customRelativePath === 'string' &&
+              rawTalking.backgroundMusic.customRelativePath.startsWith('music_library/') &&
+              storage.fileExists(rawTalking.backgroundMusic.customRelativePath)
+                ? rawTalking.backgroundMusic.customRelativePath
+                : undefined;
+
+            return {
+              enabled: true,
+              preset,
+              smartCuts: {
+                enabled: rawTalking.smartCuts?.enabled !== false,
+                mode: cutMode,
+                minSilenceSec: Math.max(
+                  0.2,
+                  Math.min(2.5, Number(rawTalking.smartCuts?.minSilenceSec) || 0.55)
+                ),
+                softTransitions: rawTalking.smartCuts?.softTransitions !== false,
+              },
+              fillerRemoval: {
+                enabled: rawTalking.fillerRemoval?.enabled !== false,
+                autoApproveSafe: rawTalking.fillerRemoval?.autoApproveSafe !== false,
+              },
+              smartZoom: {
+                enabled:
+                  rawTalking.smartZoom?.enabled !== false && zoomIntensity !== 'off',
+                intensity: zoomIntensity,
+              },
+              broll: { mode: brollMode },
+              audioEnhancement: {
+                ...audioBase,
+                ...(rawTalking.audioEnhancement ?? {}),
+                preset: audioPreset,
+                enabled: rawTalking.audioEnhancement?.enabled !== false,
+                outputGainDb: Math.max(
+                  -12,
+                  Math.min(12, Number(rawTalking.audioEnhancement?.outputGainDb) || 0)
+                ),
+              },
+              videoEnhancement: {
+                ...colorBase,
+                ...(rawTalking.videoEnhancement ?? {}),
+                preset: colorPreset,
+                enabled: rawTalking.videoEnhancement?.enabled !== false,
+                exposure: Math.max(
+                  -0.2,
+                  Math.min(
+                    0.2,
+                    Number.isFinite(Number(rawTalking.videoEnhancement?.exposure))
+                      ? Number(rawTalking.videoEnhancement?.exposure)
+                      : colorBase.exposure
+                  )
+                ),
+                contrast: Math.max(
+                  0.85,
+                  Math.min(
+                    1.25,
+                    Number.isFinite(Number(rawTalking.videoEnhancement?.contrast))
+                      ? Number(rawTalking.videoEnhancement?.contrast)
+                      : colorBase.contrast
+                  )
+                ),
+                saturation: Math.max(
+                  0.8,
+                  Math.min(
+                    1.3,
+                    Number.isFinite(Number(rawTalking.videoEnhancement?.saturation))
+                      ? Number(rawTalking.videoEnhancement?.saturation)
+                      : colorBase.saturation
+                  )
+                ),
+                temperature: Math.max(
+                  -1,
+                  Math.min(
+                    1,
+                    Number.isFinite(Number(rawTalking.videoEnhancement?.temperature))
+                      ? Number(rawTalking.videoEnhancement?.temperature)
+                      : colorBase.temperature
+                  )
+                ),
+                sharpness: Math.max(
+                  0,
+                  Math.min(
+                    1,
+                    Number.isFinite(Number(rawTalking.videoEnhancement?.sharpness))
+                      ? Number(rawTalking.videoEnhancement?.sharpness)
+                      : colorBase.sharpness
+                  )
+                ),
+              },
+              backgroundMusic: {
+                enabled: Boolean(rawTalking.backgroundMusic?.enabled),
+                trackId: String(rawTalking.backgroundMusic?.trackId || 'lofi-chill'),
+                customRelativePath: customMusicRel,
+                customFilename: rawTalking.backgroundMusic?.customFilename
+                  ? String(rawTalking.backgroundMusic.customFilename).slice(0, 120)
+                  : undefined,
+                volume: Math.max(
+                  0.02,
+                  Math.min(0.45, Number(rawTalking.backgroundMusic?.volume) || 0.14)
+                ),
+                fadeInSec: Math.max(
+                  0,
+                  Math.min(4, Number(rawTalking.backgroundMusic?.fadeInSec) || 0.8)
+                ),
+                fadeOutSec: Math.max(
+                  0,
+                  Math.min(5, Number(rawTalking.backgroundMusic?.fadeOutSec) || 1.2)
+                ),
+                autoDucking: rawTalking.backgroundMusic?.autoDucking !== false,
+              },
+              smartGraphics: {
+                enabled: rawTalking.smartGraphics?.enabled !== false,
+              },
+              hookGenerator: {
+                enabled: rawTalking.hookGenerator?.enabled !== false,
+                animatedIntro: rawTalking.hookGenerator?.animatedIntro !== false,
+              },
+              smartLayoutMode: allowedSmartCrops.has(
+                rawTalking.smartLayoutMode as SmartCropMode
+              )
+                ? (rawTalking.smartLayoutMode as SmartCropMode)
+                : 'smart_dynamic',
+              exportSettings: { codec, resolution },
+            };
+          })()
+        : undefined;
+
     const effectiveFramingMode: FramingMode = gaming?.enabled
       ? 'smart_layout'
       : framingMode;
     const effectiveAspectRatio: AspectRatio =
-      gaming?.enabled ||
-      effectiveFramingMode === 'split_screen' ||
-      effectiveFramingMode === 'smart_layout'
-        ? '9:16'
-        : aspectRatio;
+      talkingEdit?.enabled
+        ? aspectRatio
+        : gaming?.enabled ||
+            effectiveFramingMode === 'split_screen' ||
+            effectiveFramingMode === 'smart_layout'
+          ? '9:16'
+          : aspectRatio;
 
     const rawMinDur = Math.max(5, Math.min(90, Number(body.minDurationSec) || 15));
     const rawMaxDur = Math.max(15, Math.min(180, Number(body.maxDurationSec) || 60));
@@ -911,6 +1317,7 @@ async function bootstrap() {
       momentsPrompt,
       gaming,
       longVideo,
+      talkingEdit,
       autoHook,
       enhancements,
       subtitleStyle: {
@@ -1092,6 +1499,7 @@ async function bootstrap() {
       splitScreen?: Partial<SplitScreenConfig>;
       smartLayout?: SmartLayoutConfig;
       subtitleStyle?: Partial<SubtitleStyle>;
+      talkingEdit?: Partial<TalkingEditClipMetadata>;
     };
 
     const prevStart = clip.startTime;
@@ -1266,7 +1674,10 @@ async function bootstrap() {
       clip.smartLayout.autoDetected = false;
     }
 
-    if (clip.framingMode === 'split_screen' || clip.framingMode === 'smart_layout') {
+    if (
+      clip.framingMode === 'split_screen' ||
+      (clip.framingMode === 'smart_layout' && !clip.talkingEdit)
+    ) {
       clip.aspectRatio = '9:16';
     }
 
@@ -1275,6 +1686,280 @@ async function bootstrap() {
         ...clip.subtitleStyle,
         ...body.subtitleStyle,
       };
+    }
+
+    if (body.talkingEdit && typeof body.talkingEdit === 'object' && clip.talkingEdit) {
+      const te = clip.talkingEdit;
+      const inc = body.talkingEdit;
+
+      if (inc.smartCuts) {
+        const nextSegs = Array.isArray(inc.smartCuts.segments)
+          ? inc.smartCuts.segments.map((s) => ({
+              id: String(s.id),
+              start: Math.max(0, Number(s.start) || 0),
+              end: Math.max(0, Number(s.end) || 0),
+              kind: s.kind,
+              reason: String(s.reason || ''),
+              approved: Boolean(s.approved),
+            }))
+          : te.smartCuts.segments;
+        const metrics = recomputeSmartCutMetrics(nextSegs);
+        te.smartCuts = {
+          enabled:
+            typeof inc.smartCuts.enabled === 'boolean'
+              ? inc.smartCuts.enabled
+              : te.smartCuts.enabled,
+          mode: inc.smartCuts.mode ?? te.smartCuts.mode,
+          minSilenceSec: Math.max(
+            0.2,
+            Math.min(2.5, Number(inc.smartCuts.minSilenceSec) || te.smartCuts.minSilenceSec)
+          ),
+          softTransitions:
+            typeof inc.smartCuts.softTransitions === 'boolean'
+              ? inc.smartCuts.softTransitions
+              : te.smartCuts.softTransitions,
+          segments: nextSegs,
+          cutCount: metrics.cutCount,
+          savedSec: metrics.savedSec,
+        };
+      }
+
+      if (Array.isArray(inc.fillers)) {
+        te.fillers = inc.fillers.map((f) => ({
+          id: String(f.id),
+          word: String(f.word),
+          start: Math.max(0, Number(f.start) || 0),
+          end: Math.max(0, Number(f.end) || 0),
+          language: String(f.language || 'pt-BR'),
+          contextualPreserve: Boolean(f.contextualPreserve),
+          approved: Boolean(f.approved),
+          reason: String(f.reason || ''),
+        }));
+      }
+
+      if (inc.zoom) {
+        te.zoom = {
+          enabled:
+            typeof inc.zoom.enabled === 'boolean' ? inc.zoom.enabled : te.zoom.enabled,
+          intensity: inc.zoom.intensity ?? te.zoom.intensity,
+          keyframes: Array.isArray(inc.zoom.keyframes)
+            ? inc.zoom.keyframes.map((k) => ({
+                id: String(k.id),
+                start: Math.max(0, Number(k.start) || 0),
+                end: Math.max(0, Number(k.end) || 0),
+                peakZoom: Math.max(1, Math.min(1.35, Number(k.peakZoom) || 1.12)),
+                focusX: Math.max(0.15, Math.min(0.85, Number(k.focusX) || 0.5)),
+                focusY: Math.max(0.15, Math.min(0.85, Number(k.focusY) || 0.42)),
+                label: String(k.label || ''),
+                reason: String(k.reason || ''),
+                enabled: Boolean(k.enabled),
+              }))
+            : te.zoom.keyframes,
+        };
+      }
+
+      if (inc.broll) {
+        te.broll = {
+          mode: inc.broll.mode ?? te.broll.mode,
+          suggestions: Array.isArray(inc.broll.suggestions)
+            ? inc.broll.suggestions.map((b) => ({
+                id: String(b.id),
+                start: Math.max(0, Number(b.start) || 0),
+                end: Math.max(0.2, Number(b.end) || 2),
+                keyword: String(b.keyword || '').slice(0, 40),
+                title: String(b.title || '').slice(0, 80),
+                prompt: String(b.prompt || '').slice(0, 200),
+                visualTheme: b.visualTheme ?? 'abstract',
+                isIllustrative: b.assetType === 'illustrative_card',
+                status: b.status ?? 'suggested',
+                assetType: b.assetType ?? 'illustrative_card',
+                assetRelativePath:
+                  b.assetRelativePath &&
+                  b.assetRelativePath.startsWith('broll_assets/') &&
+                  storage.fileExists(b.assetRelativePath)
+                    ? b.assetRelativePath
+                    : undefined,
+              }))
+            : te.broll.suggestions,
+        };
+      }
+
+      if (inc.graphics) {
+        te.graphics = {
+          enabled:
+            typeof inc.graphics.enabled === 'boolean'
+              ? inc.graphics.enabled
+              : te.graphics.enabled,
+          items: Array.isArray(inc.graphics.items)
+            ? inc.graphics.items.map((g) => ({
+                id: String(g.id),
+                start: Math.max(0, Number(g.start) || 0),
+                end: Math.max(0.2, Number(g.end) || 2),
+                type: g.type ?? 'keyword',
+                text: String(g.text || '').slice(0, 80),
+                subtext: g.subtext ? String(g.subtext).slice(0, 80) : undefined,
+                x: Math.max(0.1, Math.min(0.9, Number(g.x) || 0.5)),
+                y: Math.max(0.08, Math.min(0.88, Number(g.y) || 0.16)),
+                enabled: Boolean(g.enabled),
+              }))
+            : te.graphics.items,
+        };
+      }
+
+      if (inc.hooks) {
+        te.hooks = {
+          enabled:
+            typeof inc.hooks.enabled === 'boolean' ? inc.hooks.enabled : te.hooks.enabled,
+          keepOriginal:
+            typeof inc.hooks.keepOriginal === 'boolean'
+              ? inc.hooks.keepOriginal
+              : te.hooks.keepOriginal,
+          animatedIntro:
+            typeof inc.hooks.animatedIntro === 'boolean'
+              ? inc.hooks.animatedIntro
+              : te.hooks.animatedIntro,
+          selectedIndex: Math.max(
+            0,
+            Math.min(
+              2,
+              Number.isInteger(inc.hooks.selectedIndex)
+                ? inc.hooks.selectedIndex
+                : te.hooks.selectedIndex
+            )
+          ),
+          suggestions: Array.isArray(inc.hooks.suggestions)
+            ? inc.hooks.suggestions.slice(0, 3).map((h) => ({
+                id: String(h.id),
+                text: String(h.text || '').slice(0, 120),
+                sourceStart:
+                  typeof h.sourceStart === 'number' ? h.sourceStart : undefined,
+                isAddedText: Boolean(h.isAddedText),
+                reason: String(h.reason || ''),
+              }))
+            : te.hooks.suggestions,
+        };
+      }
+
+      if (inc.audioEnhancement) {
+        te.audioEnhancement = {
+          ...te.audioEnhancement,
+          ...inc.audioEnhancement,
+          outputGainDb: Math.max(
+            -12,
+            Math.min(
+              12,
+              Number.isFinite(Number(inc.audioEnhancement.outputGainDb))
+                ? Number(inc.audioEnhancement.outputGainDb)
+                : te.audioEnhancement.outputGainDb
+            )
+          ),
+        };
+      }
+
+      if (inc.videoEnhancement) {
+        te.videoEnhancement = {
+          ...te.videoEnhancement,
+          ...inc.videoEnhancement,
+          exposure: Math.max(
+            -0.2,
+            Math.min(
+              0.2,
+              Number.isFinite(Number(inc.videoEnhancement.exposure))
+                ? Number(inc.videoEnhancement.exposure)
+                : te.videoEnhancement.exposure
+            )
+          ),
+          contrast: Math.max(
+            0.85,
+            Math.min(
+              1.25,
+              Number.isFinite(Number(inc.videoEnhancement.contrast))
+                ? Number(inc.videoEnhancement.contrast)
+                : te.videoEnhancement.contrast
+            )
+          ),
+          saturation: Math.max(
+            0.8,
+            Math.min(
+              1.3,
+              Number.isFinite(Number(inc.videoEnhancement.saturation))
+                ? Number(inc.videoEnhancement.saturation)
+                : te.videoEnhancement.saturation
+            )
+          ),
+          temperature: Math.max(
+            -1,
+            Math.min(
+              1,
+              Number.isFinite(Number(inc.videoEnhancement.temperature))
+                ? Number(inc.videoEnhancement.temperature)
+                : te.videoEnhancement.temperature
+            )
+          ),
+          sharpness: Math.max(
+            0,
+            Math.min(
+              1,
+              Number.isFinite(Number(inc.videoEnhancement.sharpness))
+                ? Number(inc.videoEnhancement.sharpness)
+                : te.videoEnhancement.sharpness
+            )
+          ),
+        };
+      }
+
+      if (inc.backgroundMusic) {
+        te.backgroundMusic = {
+          ...te.backgroundMusic,
+          ...inc.backgroundMusic,
+          customRelativePath:
+            inc.backgroundMusic.customRelativePath &&
+            inc.backgroundMusic.customRelativePath.startsWith('music_library/') &&
+            storage.fileExists(inc.backgroundMusic.customRelativePath)
+              ? inc.backgroundMusic.customRelativePath
+              : inc.backgroundMusic.customRelativePath === undefined
+                ? te.backgroundMusic.customRelativePath
+                : undefined,
+          volume: Math.max(
+            0.02,
+            Math.min(
+              0.45,
+              Number.isFinite(Number(inc.backgroundMusic.volume))
+                ? Number(inc.backgroundMusic.volume)
+                : te.backgroundMusic.volume
+            )
+          ),
+          fadeInSec: Math.max(
+            0,
+            Math.min(
+              4,
+              Number.isFinite(Number(inc.backgroundMusic.fadeInSec))
+                ? Number(inc.backgroundMusic.fadeInSec)
+                : te.backgroundMusic.fadeInSec
+            )
+          ),
+          fadeOutSec: Math.max(
+            0,
+            Math.min(
+              5,
+              Number.isFinite(Number(inc.backgroundMusic.fadeOutSec))
+                ? Number(inc.backgroundMusic.fadeOutSec)
+                : te.backgroundMusic.fadeOutSec
+            )
+          ),
+        };
+      }
+
+      if (inc.exportSettings) {
+        te.exportSettings = {
+          codec: inc.exportSettings.codec === 'h265' ? 'h265' : 'h264',
+          resolution: ['720p', '1080p', '4k'].includes(
+            String(inc.exportSettings.resolution)
+          )
+            ? (inc.exportSettings.resolution as TalkingExportResolution)
+            : te.exportSettings.resolution,
+        };
+      }
     }
 
     clip.updatedAt = new Date().toISOString();
@@ -1644,7 +2329,7 @@ async function bootstrap() {
     }
     if (
       body.defaultFramingMode &&
-      ['center', 'manual', 'split_screen'].includes(body.defaultFramingMode)
+      ['center', 'manual', 'split_screen', 'smart_layout'].includes(body.defaultFramingMode)
     ) {
       state.settings.defaultFramingMode = body.defaultFramingMode;
     }

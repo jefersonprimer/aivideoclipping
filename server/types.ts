@@ -146,9 +146,234 @@ export interface LongVideoClipMetadata {
   keywords: string[];
 }
 export type SubtitlePosition = 'top' | 'middle' | 'bottom';
-export type SubtitlePresetId = 'viral-bold' | 'minimal-clean' | 'dark-box' | 'classic-yellow';
+export type SubtitlePresetId =
+  | 'viral-bold'
+  | 'minimal-clean'
+  | 'dark-box'
+  | 'classic-yellow'
+  | 'karaoke-pro'
+  | 'podcast-studio'
+  | 'cinematic-soft';
 export type AutoHookStyleId = 'editorial' | 'statement' | 'sunset' | 'classic';
 export type AutoHookPlacement = 'headline' | 'center';
+
+export type TalkingVideoType =
+  | 'talking_head'
+  | 'podcast'
+  | 'interview'
+  | 'educational'
+  | 'commentary'
+  | 'reaction';
+
+export type TalkingEditPreset = 'clean' | 'dynamic' | 'viral';
+export type SmartCutIntensity = 'light' | 'balanced' | 'aggressive' | 'manual';
+export type SmartZoomIntensity = 'off' | 'light' | 'medium' | 'strong' | 'dynamic';
+export type BRollSuggestionMode = 'auto' | 'suggested' | 'manual' | 'none';
+export type AudioEnhancementPreset =
+  | 'voice_clean'
+  | 'podcast'
+  | 'studio_voice'
+  | 'natural'
+  | 'strong_noise_reduction';
+export type ColorEnhancementPreset =
+  | 'natural'
+  | 'cinematic'
+  | 'warm'
+  | 'cool'
+  | 'studio';
+export type TalkingExportCodec = 'h264' | 'h265';
+export type TalkingExportResolution = '720p' | '1080p' | '4k';
+
+export interface TalkingCutSegment {
+  id: string;
+  start: number;
+  end: number;
+  kind: 'keep' | 'silence' | 'filler' | 'repetition';
+  reason: string;
+  approved: boolean;
+}
+
+export interface TalkingFillerCandidate {
+  id: string;
+  word: string;
+  start: number;
+  end: number;
+  language: string;
+  contextualPreserve: boolean;
+  approved: boolean;
+  reason: string;
+}
+
+export interface TalkingZoomKeyframe {
+  id: string;
+  start: number;
+  end: number;
+  peakZoom: number;
+  focusX: number;
+  focusY: number;
+  label: string;
+  reason: string;
+  enabled: boolean;
+}
+
+export interface TalkingBRollSuggestion {
+  id: string;
+  start: number;
+  end: number;
+  keyword: string;
+  title: string;
+  prompt: string;
+  visualTheme: 'tech' | 'travel' | 'finance' | 'education' | 'studio' | 'abstract';
+  isIllustrative: boolean;
+  status: 'accepted' | 'suggested' | 'rejected';
+  assetType: 'illustrative_card' | 'custom_image' | 'custom_video';
+  assetRelativePath?: string;
+}
+
+export interface TalkingGraphicElement {
+  id: string;
+  start: number;
+  end: number;
+  type: 'keyword' | 'stat' | 'title' | 'arrow' | 'circle' | 'emoji';
+  text: string;
+  subtext?: string;
+  x: number;
+  y: number;
+  enabled: boolean;
+}
+
+export interface TalkingHookSuggestion {
+  id: string;
+  text: string;
+  sourceStart?: number;
+  isAddedText: boolean;
+  reason: string;
+}
+
+export interface TalkingAudioEnhancementConfig {
+  enabled: boolean;
+  preset: AudioEnhancementPreset;
+  noiseReduction: boolean;
+  hissReduction: boolean;
+  humReduction: boolean;
+  normalize: boolean;
+  compression: boolean;
+  voiceEq: boolean;
+  peakLimiter: boolean;
+  clarityBoost: boolean;
+  outputGainDb: number;
+}
+
+export interface TalkingVideoEnhancementConfig {
+  enabled: boolean;
+  preset: ColorEnhancementPreset;
+  exposure: number; // -0.2 .. 0.2
+  contrast: number; // 0.85 .. 1.25
+  saturation: number; // 0.8 .. 1.3
+  temperature: number; // -1 .. 1 (cool .. warm)
+  sharpness: number; // 0 .. 1
+  whiteBalance: boolean;
+}
+
+export interface TalkingBackgroundMusicConfig {
+  enabled: boolean;
+  trackId: string;
+  customRelativePath?: string;
+  customFilename?: string;
+  volume: number; // 0 .. 0.4
+  fadeInSec: number;
+  fadeOutSec: number;
+  autoDucking: boolean;
+}
+
+export interface TalkingEditConfig {
+  enabled: boolean;
+  preset: TalkingEditPreset;
+  smartCuts: {
+    enabled: boolean;
+    mode: SmartCutIntensity;
+    minSilenceSec: number;
+    softTransitions: boolean;
+  };
+  fillerRemoval: {
+    enabled: boolean;
+    autoApproveSafe: boolean;
+  };
+  smartZoom: {
+    enabled: boolean;
+    intensity: SmartZoomIntensity;
+  };
+  broll: {
+    mode: BRollSuggestionMode;
+  };
+  audioEnhancement: TalkingAudioEnhancementConfig;
+  videoEnhancement: TalkingVideoEnhancementConfig;
+  backgroundMusic: TalkingBackgroundMusicConfig;
+  smartGraphics: {
+    enabled: boolean;
+  };
+  hookGenerator: {
+    enabled: boolean;
+    animatedIntro: boolean;
+  };
+  smartLayoutMode: SmartCropMode;
+  exportSettings: {
+    codec: TalkingExportCodec;
+    resolution: TalkingExportResolution;
+  };
+}
+
+export interface TalkingEditClipMetadata {
+  talkingType: TalkingVideoType;
+  preset: TalkingEditPreset;
+  qualityDiagnostics: {
+    audioBaselineDb: number;
+    noisyAudio: boolean;
+    speechRatio: number;
+    avgLuma: number;
+    lowLight: boolean;
+    overExposed: boolean;
+    lowContrast: boolean;
+    cameraMotion: number;
+  };
+  smartCuts: {
+    enabled: boolean;
+    mode: SmartCutIntensity;
+    minSilenceSec: number;
+    softTransitions: boolean;
+    cutCount: number;
+    savedSec: number;
+    segments: TalkingCutSegment[];
+  };
+  fillers: TalkingFillerCandidate[];
+  zoom: {
+    enabled: boolean;
+    intensity: SmartZoomIntensity;
+    keyframes: TalkingZoomKeyframe[];
+  };
+  broll: {
+    mode: BRollSuggestionMode;
+    suggestions: TalkingBRollSuggestion[];
+  };
+  graphics: {
+    enabled: boolean;
+    items: TalkingGraphicElement[];
+  };
+  hooks: {
+    enabled: boolean;
+    keepOriginal: boolean;
+    animatedIntro: boolean;
+    selectedIndex: number;
+    suggestions: TalkingHookSuggestion[];
+  };
+  audioEnhancement: TalkingAudioEnhancementConfig;
+  videoEnhancement: TalkingVideoEnhancementConfig;
+  backgroundMusic: TalkingBackgroundMusicConfig;
+  exportSettings: {
+    codec: TalkingExportCodec;
+    resolution: TalkingExportResolution;
+  };
+}
 
 export interface AutoHookConfig {
   enabled: boolean;
@@ -213,6 +438,9 @@ export interface SubtitleStyle {
   wordHighlight: boolean;
   uppercase: boolean;
   animation?: 'none' | 'pop' | 'fade';
+  letterSpacing?: number;
+  outlineWidth?: number;
+  shadowDepth?: number;
 }
 
 export interface TranscriptWord {
@@ -280,6 +508,7 @@ export interface Clip {
   smartCropMode?: SmartCropMode;
   gaming?: GamingClipMetadata;
   longVideo?: LongVideoClipMetadata;
+  talkingEdit?: TalkingEditClipMetadata;
   autoHook?: AutoHookConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
@@ -346,6 +575,7 @@ export interface ProcessOptions {
   momentsPrompt?: string;
   gaming?: GamingConfig;
   longVideo?: LongVideoConfig;
+  talkingEdit?: TalkingEditConfig;
   autoHook?: AutoHookConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;

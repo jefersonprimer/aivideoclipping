@@ -1,0 +1,458 @@
+import { execFile } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { promisify } from 'util';
+import { getTargetDimensions } from '../ffmpeg.ts';
+import { computePersonCropPlan, createDefaultSplitScreenConfig } from '../splitScreen.ts';
+import { storage } from '../storage.ts';
+import type {
+  AspectRatio,
+  FramingMode,
+  SmartLayoutConfig,
+  SplitScreenConfig,
+  TalkingEditClipMetadata,
+  TalkingExportCodec,
+  TalkingExportResolution,
+} from '../types.ts';
+import {
+  buildSpeechPlusMusicGraph,
+  buildVoiceEnhancementFilters,
+  resolveBackgroundMusicPath,
+} from './AudioEnhancementService.ts';
+import { ensureIllustrativeBRollAsset } from './BRollSuggestionService.ts';
+import {
+  getKeptIntervals,
+  mapSourceTimeToEditedTime,
+  type KeptIntervalMap,
+} from './SmartCutEngine.ts';
+import { buildZoomFactorExpression } from './SmartZoomEngine.ts';
+import { buildVideoEnhancementFilters } from './VideoEnhancementService.ts';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
+
+function escapeFilterPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+}
+
+export function resolveExportDimensions(
+  aspectRatio: AspectRatio,
+  resolution: TalkingExportResolution
+): { width: number; height: number } {
+  const base = getTargetDimensions(aspectRatio);
+  const scale =
+    resolution === '720p' ? 2 / 3 : resolution === '4k' ? 2 : 1;
+  const w = Math.max(360, Math.round((base.width * scale) / 2) * 2);
+  const h = Math.max(360, Math.round((base.height * scale) / 2) * 2);
+  return { width: w, height: h };
+}
+
+function resolveCodecArgs(codec: TalkingExportCodec): string[] {
+  if (codec === 'h265') {
+    return ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', '24', '-tag:v', 'hvc1'];
+  }
+  return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22'];
+}
+
+export interface RenderTalkingClipParams {
+  projectId: string;
+  originalPath: string;
+  outClipPath: string;
+  assPath?: string;
+  startTime: number;
+  endTime: number;
+  srcWidth: number;
+  srcHeight: number;
+  hasAudio: boolean;
+  aspectRatio: AspectRatio;
+  framingMode: FramingMode;
+  cropOffsetX: number;
+  splitScreen?: SplitScreenConfig;
+  smartLayout?: SmartLayoutConfig;
+  subtitleEnabled: boolean;
+  talkingEdit: TalkingEditClipMetadata;
+}
+
+function buildFramingBaseFilter(params: {
+  inLabel: string;
+  outLabel: string;
+  outW: number;
+  outH: number;
+  srcWidth: number;
+  srcHeight: number;
+  aspectRatio: AspectRatio;
+  framingMode: FramingMode;
+  cropOffsetX: number;
+  splitScreen?: SplitScreenConfig;
+  smartLayout?: SmartLayoutConfig;
+}): string[] {
+  const {
+    inLabel,
+    outLabel,
+    outW,
+    outH,
+    srcWidth,
+    srcHeight,
+    aspectRatio,
+    framingMode,
+    cropOffsetX,
+    splitScreen,
+    smartLayout,
+  } = params;
+
+  if (framingMode === 'split_screen' && aspectRatio === '9:16') {
+    const cfg = splitScreen ?? createDefaultSplitScreenConfig();
+    const topP = cfg.swapPositions ? cfg.bottom : cfg.top;
+    const botP = cfg.swapPositions ? cfg.top : cfg.bottom;
+    const topPlan = computePersonCropPlan(topP, srcWidth, srcHeight);
+    const botPlan = computePersonCropPlan(botP, srcWidth, srcHeight);
+    const halfH = Math.round(outH / 2 / 2) * 2;
+    return [
+      `${inLabel}split=2[ts_top][ts_bot]`,
+      `[ts_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=${outW}:${halfH}:flags=lanczos,setsar=1[vtop]`,
+      `[ts_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=${outW}:${outH - halfH}:flags=lanczos,setsar=1[vbot]`,
+      `[vtop][vbot]vstack=inputs=2,setsar=1${outLabel}`,
+    ];
+  }
+
+  let effectiveOffsetX = cropOffsetX;
+  if (framingMode === 'smart_layout' && smartLayout?.intervals?.length) {
+    const focusX = smartLayout.intervals[0]?.focus?.x;
+    if (typeof focusX === 'number' && Number.isFinite(focusX)) {
+      effectiveOffsetX = focusX;
+    }
+  }
+
+  const targetRatio = outW / outH;
+  const srcRatio = srcWidth / Math.max(1, srcHeight);
+  let cropW: number;
+  let cropH: number;
+  let cropX: number;
+  let cropY: number;
+
+  if (srcRatio > targetRatio) {
+    cropH = srcHeight - (srcHeight % 2);
+    cropW = Math.min(
+      srcWidth - (srcWidth % 2),
+      Math.max(2, Math.floor((cropH * targetRatio) / 2) * 2)
+    );
+    cropX = Math.max(
+      0,
+      Math.round(((srcWidth - cropW) * Math.max(0, Math.min(1, effectiveOffsetX))) / 2) * 2
+    );
+    cropY = Math.max(0, Math.round((srcHeight - cropH) / 4) * 2);
+  } else {
+    cropW = srcWidth - (srcWidth % 2);
+    cropH = Math.min(
+      srcHeight - (srcHeight % 2),
+      Math.max(2, Math.floor(cropW / targetRatio / 2) * 2)
+    );
+    cropX = Math.max(0, Math.round((srcWidth - cropW) / 4) * 2);
+    cropY = Math.max(0, Math.round((srcHeight - cropH) / 4) * 2);
+  }
+
+  return [
+    `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
+  ];
+}
+
+/**
+ * Full real FFmpeg rendering pipeline for Auto-Edit Talking Videos:
+ * - Smart Cuts concat + subtle audio fades
+ * - Smart Layout framing (9:16, 16:9, 1:1)
+ * - Face-centered Smart Zoom keyframes
+ * - Accepted B-Roll overlays (illustrative cards or custom uploads)
+ * - Video Color/Light Enhancement
+ * - ASS Subtitles + Smart Graphics + Hook
+ * - Audio Enhancement + Background Music with FFmpeg sidechaincompress ducking
+ * - H.264 / H.265 export in 720p / 1080p / 4K
+ */
+export async function renderTalkingEditVideo(
+  params: RenderTalkingClipParams
+): Promise<{ editedDurationSec: number; keptIntervals: KeptIntervalMap[] }> {
+  const {
+    projectId,
+    originalPath,
+    outClipPath,
+    assPath,
+    startTime,
+    endTime,
+    srcWidth,
+    srcHeight,
+    hasAudio,
+    aspectRatio,
+    framingMode,
+    cropOffsetX,
+    splitScreen,
+    smartLayout,
+    subtitleEnabled,
+    talkingEdit,
+  } = params;
+
+  await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
+  const clipDuration = Math.max(0.5, endTime - startTime);
+  const { width: outW, height: outH } = resolveExportDimensions(
+    aspectRatio,
+    talkingEdit.exportSettings?.resolution ?? '1080p'
+  );
+
+  const keptIntervals = talkingEdit.smartCuts.enabled
+    ? getKeptIntervals(talkingEdit.smartCuts.segments, clipDuration)
+    : [{ sourceStart: 0, sourceEnd: clipDuration, editedStart: 0, editedEnd: clipDuration }];
+
+  const editedDuration = keptIntervals[keptIntervals.length - 1].editedEnd;
+
+  // Prepare accepted B-Roll overlays mapped into post-cut timeline
+  const acceptedBrolls =
+    talkingEdit.broll.mode !== 'none'
+      ? talkingEdit.broll.suggestions
+          .filter((s) => s.status === 'accepted')
+          .map((s) => {
+            const edStart = mapSourceTimeToEditedTime(s.start, keptIntervals);
+            const edEnd = Math.min(
+              editedDuration,
+              Math.max(edStart + 0.8, mapSourceTimeToEditedTime(s.end, keptIntervals))
+            );
+            return { suggestion: s, edStart, edEnd };
+          })
+          .filter((item) => item.edEnd - item.edStart >= 0.6)
+          .slice(0, 4)
+      : [];
+
+  const brollInputs: Array<{
+    filePath: string;
+    isImage: boolean;
+    edStart: number;
+    edEnd: number;
+  }> = [];
+
+  for (const item of acceptedBrolls) {
+    if (item.suggestion.assetRelativePath && storage.fileExists(item.suggestion.assetRelativePath)) {
+      const abs = storage.getFilePath(item.suggestion.assetRelativePath);
+      const isImage = item.suggestion.assetType === 'custom_image';
+      brollInputs.push({ filePath: abs, isImage, edStart: item.edStart, edEnd: item.edEnd });
+    } else {
+      const cardPath = await ensureIllustrativeBRollAsset({
+        projectId,
+        suggestion: item.suggestion,
+        width: outW,
+        height: outH,
+      });
+      brollInputs.push({ filePath: cardPath, isImage: false, edStart: item.edStart, edEnd: item.edEnd });
+    }
+  }
+
+  const musicPath =
+    hasAudio && talkingEdit.backgroundMusic.enabled
+      ? await resolveBackgroundMusicPath(talkingEdit.backgroundMusic)
+      : null;
+
+  // Build FFmpeg input arguments
+  const inputArgs: string[] = [
+    '-y',
+    '-ss',
+    String(Math.max(0, startTime)),
+    '-t',
+    String(clipDuration),
+    '-i',
+    originalPath,
+  ];
+
+  let nextInputIdx = 1;
+  const brollInputEntries = brollInputs.map((b) => {
+    const idx = nextInputIdx++;
+    if (b.isImage) {
+      inputArgs.push('-loop', '1', '-t', (b.edEnd - b.edStart).toFixed(2), '-i', b.filePath);
+    } else {
+      inputArgs.push('-stream_loop', '-1', '-t', (b.edEnd - b.edStart).toFixed(2), '-i', b.filePath);
+    }
+    return { ...b, inputIdx: idx };
+  });
+
+  let musicInputIdx: number | null = null;
+  if (musicPath && fs.existsSync(musicPath)) {
+    musicInputIdx = nextInputIdx++;
+    inputArgs.push('-stream_loop', '-1', '-t', editedDuration.toFixed(2), '-i', musicPath);
+  }
+
+  const filters: string[] = [];
+
+  // 1. Smart Cuts video + audio trim & concat
+  if (keptIntervals.length === 1) {
+    const k = keptIntervals[0];
+    filters.push(
+      `[0:v]trim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},setpts=PTS-STARTPTS[vcut]`
+    );
+    if (hasAudio) {
+      filters.push(
+        `[0:a]atrim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},asetpts=PTS-STARTPTS[acut]`
+      );
+    }
+  } else {
+    const vSplits = keptIntervals.map((_, i) => `[vc_in${i}]`).join('');
+    filters.push(`[0:v]split=${keptIntervals.length}${vSplits}`);
+    const vParts: string[] = [];
+
+    if (hasAudio) {
+      const aSplits = keptIntervals.map((_, i) => `[ac_in${i}]`).join('');
+      filters.push(`[0:a]asplit=${keptIntervals.length}${aSplits}`);
+    }
+    const aParts: string[] = [];
+
+    const fadeSec = talkingEdit.smartCuts.softTransitions ? 0.025 : 0.01;
+    keptIntervals.forEach((k, i) => {
+      const dur = Math.max(0.08, k.sourceEnd - k.sourceStart);
+      filters.push(
+        `[vc_in${i}]trim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},setpts=PTS-STARTPTS[vc${i}]`
+      );
+      vParts.push(`[vc${i}]`);
+
+      if (hasAudio) {
+        const safeFade = Math.min(fadeSec, dur * 0.25);
+        const fadeOutStart = Math.max(0, dur - safeFade);
+        const fadeFilter =
+          safeFade >= 0.01
+            ? `,afade=t=in:st=0:d=${safeFade.toFixed(3)},afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${safeFade.toFixed(3)}`
+            : '';
+        filters.push(
+          `[ac_in${i}]atrim=start=${k.sourceStart.toFixed(3)}:end=${k.sourceEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeFilter}[ac${i}]`
+        );
+        aParts.push(`[ac${i}]`);
+      }
+    });
+
+    filters.push(`${vParts.join('')}concat=n=${vParts.length}:v=1:a=0[vcut]`);
+    if (hasAudio) {
+      filters.push(`${aParts.join('')}concat=n=${aParts.length}:v=0:a=1[acut]`);
+    }
+  }
+
+  // 2. Smart Layout / Aspect Ratio framing -> [vframed]
+  filters.push(
+    ...buildFramingBaseFilter({
+      inLabel: '[vcut]',
+      outLabel: '[vframed]',
+      outW,
+      outH,
+      srcWidth,
+      srcHeight,
+      aspectRatio,
+      framingMode,
+      cropOffsetX,
+      splitScreen,
+      smartLayout,
+    })
+  );
+
+  // 3. Smart Zoom centered around detected face -> [vzoom]
+  let currentVLabel = '[vframed]';
+  const remappedZoomKeyframes = talkingEdit.zoom.enabled
+    ? talkingEdit.zoom.keyframes.map((k) => {
+        const s = mapSourceTimeToEditedTime(k.start, keptIntervals);
+        const e = Math.max(s + 0.4, mapSourceTimeToEditedTime(k.end, keptIntervals));
+        return { ...k, start: s, end: Math.min(editedDuration, e) };
+      })
+    : [];
+
+  if (remappedZoomKeyframes.some((k) => k.enabled && k.peakZoom > 1.005)) {
+    const zExpr = buildZoomFactorExpression(remappedZoomKeyframes);
+    const avgFocusX =
+      remappedZoomKeyframes.reduce((sum, k) => sum + k.focusX, 0) /
+      remappedZoomKeyframes.length;
+    const avgFocusY =
+      remappedZoomKeyframes.reduce((sum, k) => sum + k.focusY, 0) /
+      remappedZoomKeyframes.length;
+    filters.push(
+      `${currentVLabel}scale=w='trunc(iw*(${zExpr})/2)*2':h='trunc(ih*(${zExpr})/2)*2':eval=frame:flags=bilinear,` +
+        `crop=${outW}:${outH}:x='max(0,min(iw-${outW},(iw-${outW})*${avgFocusX.toFixed(3)}))':y='max(0,min(ih-${outH},(ih-${outH})*${avgFocusY.toFixed(3)}))'[vzoom]`
+    );
+    currentVLabel = '[vzoom]';
+  }
+
+  // 4. B-Roll cutaways overlay -> [vbroll]
+  brollInputEntries.forEach((entry, idx) => {
+    const brScaled = `[br_s${idx}]`;
+    const brNext = `[v_after_br${idx}]`;
+    filters.push(
+      `[${entry.inputIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1,setpts=PTS-STARTPTS+${entry.edStart.toFixed(3)}/TB${brScaled}`
+    );
+    filters.push(
+      `${currentVLabel}${brScaled}overlay=x=0:y=0:enable='between(t,${entry.edStart.toFixed(3)},${entry.edEnd.toFixed(3)})'${brNext}`
+    );
+    currentVLabel = brNext;
+  });
+
+  // 5. Video Color/Light Enhancement + Subtitles/Graphics ASS
+  const postVideoFilters = [
+    ...buildVideoEnhancementFilters(talkingEdit.videoEnhancement),
+  ];
+  const hasAss = Boolean(
+    (subtitleEnabled || talkingEdit.graphics.enabled || talkingEdit.hooks.enabled) &&
+      assPath &&
+      fs.existsSync(assPath)
+  );
+  if (hasAss && assPath) {
+    postVideoFilters.push(`ass='${escapeFilterPath(assPath)}'`);
+  }
+
+  if (postVideoFilters.length) {
+    filters.push(`${currentVLabel}${postVideoFilters.join(',')}[vout]`);
+  } else {
+    filters.push(`${currentVLabel}null[vout]`);
+  }
+
+  // 6. Audio Enhancement + Optional Background Music Auto-Ducking
+  let audioOutputArgs: string[];
+  if (!hasAudio) {
+    audioOutputArgs = ['-an'];
+  } else if (musicInputIdx !== null) {
+    filters.push(
+      ...buildSpeechPlusMusicGraph({
+        voiceInLabel: '[acut]',
+        musicInputIdx,
+        outLabel: '[aout]',
+        durationSec: editedDuration,
+        audioConfig: talkingEdit.audioEnhancement,
+        musicConfig: talkingEdit.backgroundMusic,
+      })
+    );
+    audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+  } else {
+    const voiceFilters = buildVoiceEnhancementFilters(talkingEdit.audioEnhancement);
+    if (voiceFilters.length) {
+      filters.push(`[acut]${voiceFilters.join(',')}[aout]`);
+      audioOutputArgs = ['-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    } else {
+      audioOutputArgs = ['-map', '[acut]', '-c:a', 'aac', '-b:a', '192k', '-shortest'];
+    }
+  }
+
+  const codecArgs = resolveCodecArgs(talkingEdit.exportSettings?.codec ?? 'h264');
+  const ffmpegArgs = [
+    ...inputArgs,
+    '-filter_complex',
+    filters.join(';'),
+    '-map',
+    '[vout]',
+    ...audioOutputArgs,
+    ...codecArgs,
+    '-pix_fmt',
+    'yuv420p',
+    '-movflags',
+    '+faststart',
+    outClipPath,
+  ];
+
+  await execFileAsync(FFMPEG_PATH, ffmpegArgs, { maxBuffer: 1024 * 1024 * 32 });
+
+  if (!fs.existsSync(outClipPath) || fs.statSync(outClipPath).size < 1024) {
+    throw new Error('FFmpeg produziu um arquivo MP4 vazio na renderização Auto-Edit.');
+  }
+
+  return { editedDurationSec: editedDuration, keptIntervals };
+}

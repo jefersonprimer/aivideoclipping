@@ -48,6 +48,9 @@ const STORAGE_CATEGORIES = [
   'thumbnails',
   'gaming_analysis',
   'longvideo_analysis',
+  'talking_analysis',
+  'music_library',
+  'broll_assets',
   'job_checkpoints',
 ] as const;
 

@@ -150,9 +150,239 @@ export type SubtitlePresetId =
   | 'viral-bold'
   | 'minimal-clean'
   | 'dark-box'
-  | 'classic-yellow';
+  | 'classic-yellow'
+  | 'karaoke-pro'
+  | 'podcast-studio'
+  | 'cinematic-soft';
 export type AutoHookStyleId = 'editorial' | 'statement' | 'sunset' | 'classic';
 export type AutoHookPlacement = 'headline' | 'center';
+
+export type TalkingVideoType =
+  | 'talking_head'
+  | 'podcast'
+  | 'interview'
+  | 'educational'
+  | 'commentary'
+  | 'reaction';
+
+export type TalkingEditPreset = 'clean' | 'dynamic' | 'viral';
+export type SmartCutIntensity = 'light' | 'balanced' | 'aggressive' | 'manual';
+export type SmartZoomIntensity = 'off' | 'light' | 'medium' | 'strong' | 'dynamic';
+export type BRollSuggestionMode = 'auto' | 'suggested' | 'manual' | 'none';
+export type AudioEnhancementPreset =
+  | 'voice_clean'
+  | 'podcast'
+  | 'studio_voice'
+  | 'natural'
+  | 'strong_noise_reduction';
+export type ColorEnhancementPreset =
+  | 'natural'
+  | 'cinematic'
+  | 'warm'
+  | 'cool'
+  | 'studio';
+export type TalkingExportCodec = 'h264' | 'h265';
+export type TalkingExportResolution = '720p' | '1080p' | '4k';
+
+export interface TalkingCutSegment {
+  id: string;
+  start: number;
+  end: number;
+  kind: 'keep' | 'silence' | 'filler' | 'repetition';
+  reason: string;
+  approved: boolean;
+}
+
+export interface TalkingFillerCandidate {
+  id: string;
+  word: string;
+  start: number;
+  end: number;
+  language: string;
+  contextualPreserve: boolean;
+  approved: boolean;
+  reason: string;
+}
+
+export interface TalkingZoomKeyframe {
+  id: string;
+  start: number;
+  end: number;
+  peakZoom: number;
+  focusX: number;
+  focusY: number;
+  label: string;
+  reason: string;
+  enabled: boolean;
+}
+
+export interface TalkingBRollSuggestion {
+  id: string;
+  start: number;
+  end: number;
+  keyword: string;
+  title: string;
+  prompt: string;
+  visualTheme: 'tech' | 'travel' | 'finance' | 'education' | 'studio' | 'abstract';
+  isIllustrative: boolean;
+  status: 'accepted' | 'suggested' | 'rejected';
+  assetType: 'illustrative_card' | 'custom_image' | 'custom_video';
+  assetRelativePath?: string;
+}
+
+export interface TalkingGraphicElement {
+  id: string;
+  start: number;
+  end: number;
+  type: 'keyword' | 'stat' | 'title' | 'arrow' | 'circle' | 'emoji';
+  text: string;
+  subtext?: string;
+  x: number;
+  y: number;
+  enabled: boolean;
+}
+
+export interface TalkingHookSuggestion {
+  id: string;
+  text: string;
+  sourceStart?: number;
+  isAddedText: boolean;
+  reason: string;
+}
+
+export interface TalkingAudioEnhancementConfig {
+  enabled: boolean;
+  preset: AudioEnhancementPreset;
+  noiseReduction: boolean;
+  hissReduction: boolean;
+  humReduction: boolean;
+  normalize: boolean;
+  compression: boolean;
+  voiceEq: boolean;
+  peakLimiter: boolean;
+  clarityBoost: boolean;
+  outputGainDb: number;
+}
+
+export interface TalkingVideoEnhancementConfig {
+  enabled: boolean;
+  preset: ColorEnhancementPreset;
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  sharpness: number;
+  whiteBalance: boolean;
+}
+
+export interface TalkingBackgroundMusicConfig {
+  enabled: boolean;
+  trackId: string;
+  customRelativePath?: string;
+  customFilename?: string;
+  volume: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  autoDucking: boolean;
+}
+
+export interface TalkingEditConfig {
+  enabled: boolean;
+  preset: TalkingEditPreset;
+  smartCuts: {
+    enabled: boolean;
+    mode: SmartCutIntensity;
+    minSilenceSec: number;
+    softTransitions: boolean;
+  };
+  fillerRemoval: {
+    enabled: boolean;
+    autoApproveSafe: boolean;
+  };
+  smartZoom: {
+    enabled: boolean;
+    intensity: SmartZoomIntensity;
+  };
+  broll: {
+    mode: BRollSuggestionMode;
+  };
+  audioEnhancement: TalkingAudioEnhancementConfig;
+  videoEnhancement: TalkingVideoEnhancementConfig;
+  backgroundMusic: TalkingBackgroundMusicConfig;
+  smartGraphics: {
+    enabled: boolean;
+  };
+  hookGenerator: {
+    enabled: boolean;
+    animatedIntro: boolean;
+  };
+  smartLayoutMode: SmartCropMode;
+  exportSettings: {
+    codec: TalkingExportCodec;
+    resolution: TalkingExportResolution;
+  };
+}
+
+export interface TalkingEditClipMetadata {
+  talkingType: TalkingVideoType;
+  preset: TalkingEditPreset;
+  qualityDiagnostics: {
+    audioBaselineDb: number;
+    noisyAudio: boolean;
+    speechRatio: number;
+    avgLuma: number;
+    lowLight: boolean;
+    overExposed: boolean;
+    lowContrast: boolean;
+    cameraMotion: number;
+  };
+  smartCuts: {
+    enabled: boolean;
+    mode: SmartCutIntensity;
+    minSilenceSec: number;
+    softTransitions: boolean;
+    cutCount: number;
+    savedSec: number;
+    segments: TalkingCutSegment[];
+  };
+  fillers: TalkingFillerCandidate[];
+  zoom: {
+    enabled: boolean;
+    intensity: SmartZoomIntensity;
+    keyframes: TalkingZoomKeyframe[];
+  };
+  broll: {
+    mode: BRollSuggestionMode;
+    suggestions: TalkingBRollSuggestion[];
+  };
+  graphics: {
+    enabled: boolean;
+    items: TalkingGraphicElement[];
+  };
+  hooks: {
+    enabled: boolean;
+    keepOriginal: boolean;
+    animatedIntro: boolean;
+    selectedIndex: number;
+    suggestions: TalkingHookSuggestion[];
+  };
+  audioEnhancement: TalkingAudioEnhancementConfig;
+  videoEnhancement: TalkingVideoEnhancementConfig;
+  backgroundMusic: TalkingBackgroundMusicConfig;
+  exportSettings: {
+    codec: TalkingExportCodec;
+    resolution: TalkingExportResolution;
+  };
+}
+
+export interface MusicLibraryTrack {
+  id: string;
+  name: string;
+  mood: string;
+  bpm: number;
+  durationSec: number;
+  license: string;
+}
 
 export interface AutoHookConfig {
   enabled: boolean;
@@ -217,6 +447,9 @@ export interface SubtitleStyle {
   wordHighlight: boolean;
   uppercase: boolean;
   animation?: 'none' | 'pop' | 'fade';
+  letterSpacing?: number;
+  outlineWidth?: number;
+  shadowDepth?: number;
 }
 
 export interface TranscriptWord {
@@ -282,6 +515,7 @@ export interface Clip {
   smartCropMode?: SmartCropMode;
   gaming?: GamingClipMetadata;
   longVideo?: LongVideoClipMetadata;
+  talkingEdit?: TalkingEditClipMetadata;
   autoHook?: AutoHookConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
@@ -403,22 +637,95 @@ export const SUBTITLE_PRESETS: SubtitlePreset[] = [
   },
   {
     id: 'classic-yellow',
-    name: 'Clássico Amarelo',
-    description: 'Estilo cinema tradicional em bloco contínuo',
+    name: 'Highlight',
+    description: 'Contraste amarelo marcante para ênfase imediata',
     style: {
       enabled: true,
       presetId: 'classic-yellow',
       fontFamily: 'DejaVu Sans',
-      fontSize: 44,
+      fontSize: 48,
       primaryColor: '#FDE047',
       highlightColor: '#FFFFFF',
       outlineColor: '#000000',
       backgroundBox: false,
       backgroundColor: '#000000',
       position: 'bottom',
+      wordHighlight: true,
+      uppercase: false,
+      animation: 'pop',
+      letterSpacing: 0,
+      outlineWidth: 4,
+      shadowDepth: 2,
+    },
+  },
+  {
+    id: 'karaoke-pro',
+    name: 'Karaoke',
+    description: 'Palavra ativa iluminada em ciano com leitura rápida',
+    style: {
+      enabled: true,
+      presetId: 'karaoke-pro',
+      fontFamily: 'DejaVu Sans',
+      fontSize: 52,
+      primaryColor: '#FFFFFF',
+      highlightColor: '#38BDF8',
+      outlineColor: '#09090B',
+      backgroundBox: false,
+      backgroundColor: '#09090B',
+      position: 'bottom',
+      wordHighlight: true,
+      uppercase: true,
+      animation: 'pop',
+      letterSpacing: 0.5,
+      outlineWidth: 5,
+      shadowDepth: 2,
+    },
+  },
+  {
+    id: 'podcast-studio',
+    name: 'Podcast',
+    description: 'Bloco nítido para conversas e entrevistas longas',
+    style: {
+      enabled: true,
+      presetId: 'podcast-studio',
+      fontFamily: 'DejaVu Sans',
+      fontSize: 48,
+      primaryColor: '#F4F4F5',
+      highlightColor: '#FBBF24',
+      outlineColor: '#09090B',
+      backgroundBox: true,
+      backgroundColor: '#111114',
+      position: 'bottom',
+      wordHighlight: true,
+      uppercase: false,
+      animation: 'fade',
+      letterSpacing: 0,
+      outlineWidth: 6,
+      shadowDepth: 0,
+    },
+  },
+  {
+    id: 'cinematic-soft',
+    name: 'Cinematic',
+    description: 'Tipografia elegante com sombra suave para documentário e narrativa',
+    style: {
+      enabled: true,
+      presetId: 'cinematic-soft',
+      fontFamily: 'DejaVu Serif',
+      fontSize: 42,
+      primaryColor: '#FAFAFA',
+      highlightColor: '#E4E4E7',
+      outlineColor: '#000000',
+      backgroundBox: false,
+      backgroundColor: '#000000',
+      position: 'bottom',
       wordHighlight: false,
       uppercase: false,
-      animation: 'none',
+      animation: 'fade',
+      letterSpacing: 1.5,
+      outlineWidth: 2,
+      shadowDepth: 3,
     },
   },
 ];
+

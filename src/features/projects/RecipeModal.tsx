@@ -8,7 +8,9 @@ import {
   type LongVideoConfig,
   type SubtitlePosition,
   type SubtitlePresetId,
+  type TalkingEditConfig,
 } from '../../types/studio';
+import { buildTalkingEditPreset } from './talkingPresets';
 
 export interface RecipeConfig {
   targetClips: number;
@@ -31,6 +33,7 @@ export interface RecipeTemplate {
   builtin?: boolean;
   gaming?: Partial<GamingConfig>;
   longVideo?: Partial<LongVideoConfig>;
+  talkingEdit?: TalkingEditConfig;
   config: RecipeConfig;
 }
 
@@ -105,17 +108,18 @@ export const BUILTIN_RECIPES: RecipeTemplate[] = [
     id: 'talking-videos',
     name: 'Auto-editar vídeos falados',
     description:
-      'Foco alternado por fala com legendas de alto contraste palavra por palavra.',
-    tag: 'Fala e Podcast',
+      'Cortes inteligentes de silêncio e vícios, zoom facial, B-Roll, música com ducking, áudio de estúdio e hooks.',
+    tag: 'Auto-Edit',
     builtin: true,
+    talkingEdit: buildTalkingEditPreset('dynamic'),
     config: {
       targetClips: 3,
       minDurationSec: 20,
       maxDurationSec: 60,
       aspectRatio: '9:16',
-      framingMode: 'split_screen',
+      framingMode: 'smart_layout',
       captionsEnabled: true,
-      presetId: 'classic-yellow',
+      presetId: 'karaoke-pro',
       captionPosition: 'bottom',
       wordHighlight: true,
       uppercaseCaptions: true,

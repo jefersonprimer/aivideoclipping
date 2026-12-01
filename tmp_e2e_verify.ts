@@ -365,7 +365,7 @@ async function runSuite(): Promise<void> {
     startTime: 0,
     endTime: 40,
     segments: react1Segs,
-    facecamMode: 'auto',
+    useFacecamMode: 'auto',
   });
   const gRanked = rankGamingMoments(gAnalysis, react1Segs, {
     categories: ['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting'],

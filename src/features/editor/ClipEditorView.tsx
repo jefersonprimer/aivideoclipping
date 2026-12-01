@@ -4,25 +4,47 @@ import {
   ArrowLeft,
   ArrowUpDown,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Crosshair,
   Download,
+  Eye,
+  Film,
   Loader2,
+  Music,
+  Palette,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
   ScanFace,
+  Scissors,
   Sparkles,
+  Upload,
+  Volume2,
+  ZoomIn,
 } from 'lucide-react';
 import { api, formatTimecode } from '../../lib/api';
 import {
+  AUDIO_PRESET_LABELS,
+  COLOR_PRESET_LABELS,
+  resolveClientAudioPreset,
+  resolveClientColorPreset,
+  TALKING_TYPE_LABELS,
+} from '../projects/talkingPresets';
+import {
   SUBTITLE_PRESETS,
   type AspectRatio,
+  type AudioEnhancementPreset,
+  type BRollSuggestionMode,
   type Clip,
+  type ColorEnhancementPreset,
   type FramingMode,
   type MediaFile,
+  type MusicLibraryTrack,
   type SmartCropMode,
   type SplitPersonSettings,
   type SplitScreenConfig,
@@ -30,6 +52,9 @@ import {
   type SplitTrackKeyframe,
   type SubtitlePosition,
   type SubtitleStyle,
+  type TalkingEditClipMetadata,
+  type TalkingExportCodec,
+  type TalkingExportResolution,
   type Transcript,
   type TranscriptSegment,
   type TranscriptWord,
@@ -42,6 +67,36 @@ const SMART_CROP_MODES: Array<{ id: SmartCropMode; label: string }> = [
   { id: 'active_speaker', label: 'Active Speaker' },
   { id: 'manual', label: 'Manual Crop' },
 ];
+
+function computeTalkingMetrics(segments: TalkingEditClipMetadata['smartCuts']['segments']) {
+  let cutCount = 0;
+  let savedSec = 0;
+  for (const s of segments) {
+    if (s.kind !== 'keep' && s.approved) {
+      cutCount++;
+      savedSec += Math.max(0, s.end - s.start);
+    }
+  }
+  return { cutCount, savedSec: Number(savedSec.toFixed(2)) };
+}
+
+function buildBrollUrl(relativePath?: string): string | undefined {
+  if (!relativePath) return undefined;
+  const parts = relativePath.split('/');
+  if (parts.length >= 3 && parts[0] === 'broll_assets') {
+    return `/api/v1/broll/${parts[1]}/${parts[2]}`;
+  }
+  return undefined;
+}
+
+function buildCustomMusicUrl(relativePath?: string): string | undefined {
+  if (!relativePath) return undefined;
+  const parts = relativePath.split('/');
+  if (parts.length >= 3 && parts[0] === 'music_library') {
+    return `/api/v1/music/custom/${parts[1]}/${parts[2]}`;
+  }
+  return undefined;
+}
 
 function createDefaultSplitScreen(): SplitScreenConfig {
   return {
@@ -211,12 +266,22 @@ export function ClipEditorView({
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
     SUBTITLE_PRESETS[0].style
   );
+  const [talkingEdit, setTalkingEdit] = useState<TalkingEditClipMetadata | null>(
+    null
+  );
+  const [musicTracks, setMusicTracks] = useState<MusicLibraryTrack[]>([]);
+  const [compareView, setCompareView] = useState<'after' | 'before'>('after');
+  const [previewingMusic, setPreviewingMusic] = useState(false);
+  const [uploadingBrollId, setUploadingBrollId] = useState<string | null>(null);
+  const [uploadingCustomMusic, setUploadingCustomMusic] = useState(false);
+  const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
 
   // UI state
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
-    'trim' | 'subtitles' | 'transcript'
+    'trim' | 'talking' | 'subtitles' | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [saving, setSaving] = useState(false);
@@ -271,6 +336,10 @@ export function ClipEditorView({
         intervals: [{ start: 0, end: data.clip.endTime - data.clip.startTime, mode: 'stacked' }], autoDetected: false,
       });
       setSubtitleStyle(data.clip.subtitleStyle);
+      setTalkingEdit(data.clip.talkingEdit ?? null);
+      if (data.clip.talkingEdit) {
+        setInspectorTab('talking');
+      }
       setCurrentTime(data.clip.startTime);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao carregar corte.');
@@ -281,6 +350,13 @@ export function ClipEditorView({
 
   useEffect(() => {
     void loadData();
+    void api.music
+      .listLibrary()
+      .then((res) => setMusicTracks(res.tracks ?? []))
+      .catch(() => undefined);
+    return () => {
+      audioPreviewRef.current?.pause();
+    };
   }, [loadData]);
 
   useEffect(() => {
@@ -311,6 +387,26 @@ export function ClipEditorView({
     const video = videoRef.current;
     if (!video) return;
     if (previewMode === 'live') {
+      if (
+        compareView === 'after' &&
+        talkingEdit?.smartCuts.enabled &&
+        talkingEdit.smartCuts.segments.length > 0
+      ) {
+        const rel = video.currentTime - startTime;
+        const insideCut = talkingEdit.smartCuts.segments.find(
+          (s) => s.kind !== 'keep' && s.approved && rel >= s.start && rel < s.end - 0.04
+        );
+        if (insideCut) {
+          const jumpTo = Math.min(endTime - 0.05, startTime + insideCut.end);
+          video.currentTime = jumpTo;
+          if (bottomVideoRef.current) {
+            bottomVideoRef.current.currentTime = jumpTo;
+          }
+          setCurrentTime(jumpTo);
+          return;
+        }
+      }
+
       if (video.currentTime >= endTime) {
         video.currentTime = startTime;
         if (bottomVideoRef.current) {
@@ -535,12 +631,17 @@ export function ClipEditorView({
         smartCropMode,
         startTime,
         endTime,
-        aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
+        aspectRatio:
+          framingMode === 'split_screen' ||
+          (framingMode === 'smart_layout' && !talkingEdit)
+            ? '9:16'
+            : aspectRatio,
         framingMode,
         cropOffsetX,
         splitScreen,
         smartLayout,
         subtitleStyle,
+        talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
       if (updated.longVideo?.titleSuggestions) {
@@ -549,6 +650,9 @@ export function ClipEditorView({
       }
       if (updated.splitScreen) {
         setSplitScreen(updated.splitScreen);
+      }
+      if (updated.talkingEdit) {
+        setTalkingEdit(updated.talkingEdit);
       }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -559,6 +663,92 @@ export function ClipEditorView({
       return null;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleMusicPreview = () => {
+    if (!talkingEdit) return;
+    const audio = audioPreviewRef.current;
+    if (!audio) return;
+    if (previewingMusic) {
+      audio.pause();
+      setPreviewingMusic(false);
+      return;
+    }
+    const src = talkingEdit.backgroundMusic.customRelativePath
+      ? buildCustomMusicUrl(talkingEdit.backgroundMusic.customRelativePath)
+      : `/api/v1/music/library/${talkingEdit.backgroundMusic.trackId || 'lofi-chill'}`;
+    if (!src) return;
+    audio.src = src;
+    audio.volume = Math.min(0.8, (talkingEdit.backgroundMusic.volume || 0.14) * 2.2);
+    void audio
+      .play()
+      .then(() => setPreviewingMusic(true))
+      .catch(() => setPreviewingMusic(false));
+  };
+
+  const handleUploadBrollAsset = async (slotId: string, file: File) => {
+    if (!clip || !talkingEdit) return;
+    setUploadingBrollId(slotId);
+    setError(null);
+    try {
+      const uploaded = await api.clips.uploadBroll(clip.id, file);
+      setTalkingEdit((prev) =>
+        prev
+          ? {
+              ...prev,
+              broll: {
+                ...prev.broll,
+                suggestions: prev.broll.suggestions.map((item) =>
+                  item.id === slotId
+                    ? {
+                        ...item,
+                        status: 'accepted',
+                        assetType: uploaded.assetType,
+                        assetRelativePath: uploaded.relativePath,
+                        isIllustrative: false,
+                        title: uploaded.filename.replace(/\.[^.]+$/, '').slice(0, 40),
+                      }
+                    : item
+                ),
+              },
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar mídia de B-Roll.'
+      );
+    } finally {
+      setUploadingBrollId(null);
+    }
+  };
+
+  const handleUploadCustomMusicEditor = async (file: File) => {
+    if (!clip || !talkingEdit) return;
+    setUploadingCustomMusic(true);
+    setError(null);
+    try {
+      const uploaded = await api.projects.uploadMusic(clip.projectId, file);
+      setTalkingEdit((prev) =>
+        prev
+          ? {
+              ...prev,
+              backgroundMusic: {
+                ...prev.backgroundMusic,
+                enabled: true,
+                customRelativePath: uploaded.relativePath,
+                customFilename: uploaded.filename,
+              },
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar música de fundo.'
+      );
+    } finally {
+      setUploadingCustomMusic(false);
     }
   };
 
@@ -620,6 +810,83 @@ export function ClipEditorView({
     return segments.filter((s) => s.end >= startTime && s.start <= endTime);
   }, [segments, startTime, endTime]);
 
+  const relPlayheadSec = Math.max(0, currentTime - startTime);
+
+  const liveVideoCssFilter = useMemo(() => {
+    if (compareView === 'before' || !talkingEdit?.videoEnhancement.enabled) {
+      return undefined;
+    }
+    const v = talkingEdit.videoEnhancement;
+    const brightness = 1 + (v.exposure || 0) * 1.4;
+    const contrast = v.contrast || 1;
+    const saturate = v.saturation || 1;
+    const sepia = (v.temperature || 0) > 0.05 ? Math.min(0.25, v.temperature * 0.28) : 0;
+    const hueRotate = (v.temperature || 0) < -0.05 ? Math.round(v.temperature * 14) : 0;
+    return `brightness(${brightness.toFixed(2)}) contrast(${contrast.toFixed(2)}) saturate(${saturate.toFixed(2)})${
+      sepia > 0 ? ` sepia(${sepia.toFixed(2)})` : ''
+    }${hueRotate !== 0 ? ` hue-rotate(${hueRotate}deg)` : ''}`;
+  }, [compareView, talkingEdit?.videoEnhancement]);
+
+  const liveZoomTransform = useMemo((): React.CSSProperties => {
+    if (
+      compareView === 'before' ||
+      !talkingEdit?.zoom.enabled ||
+      !talkingEdit.zoom.keyframes.length
+    ) {
+      return {};
+    }
+    const active = talkingEdit.zoom.keyframes.find(
+      (kf) => kf.enabled && relPlayheadSec >= kf.start && relPlayheadSec <= kf.end
+    );
+    if (!active) return { transition: 'transform 220ms ease-out' };
+    const span = Math.max(0.2, active.end - active.start);
+    const mid = active.start + span / 2;
+    const dist = Math.abs(relPlayheadSec - mid) / (span / 2);
+    const weight = Math.max(0, 1 - dist);
+    const scale = 1 + (active.peakZoom - 1) * weight;
+    return {
+      transform: `scale(${scale.toFixed(3)})`,
+      transformOrigin: `${Math.round(active.focusX * 100)}% ${Math.round(active.focusY * 100)}%`,
+      transition: 'transform 180ms ease-out',
+    };
+  }, [compareView, talkingEdit?.zoom, relPlayheadSec]);
+
+  const activeBrollSlot = useMemo(() => {
+    if (compareView === 'before' || !talkingEdit || talkingEdit.broll.mode === 'none') {
+      return null;
+    }
+    return (
+      talkingEdit.broll.suggestions.find(
+        (b) =>
+          (b.status === 'accepted' ||
+            (talkingEdit.broll.mode === 'auto' && b.status !== 'rejected')) &&
+          relPlayheadSec >= b.start &&
+          relPlayheadSec <= b.end
+      ) ?? null
+    );
+  }, [compareView, talkingEdit, relPlayheadSec]);
+
+  const activeGraphicItem = useMemo(() => {
+    if (compareView === 'before' || !talkingEdit?.graphics.enabled) return null;
+    return (
+      talkingEdit.graphics.items.find(
+        (g) => g.enabled && relPlayheadSec >= g.start && relPlayheadSec <= g.end
+      ) ?? null
+    );
+  }, [compareView, talkingEdit?.graphics, relPlayheadSec]);
+
+  const activeOpeningHook = useMemo(() => {
+    if (
+      compareView === 'before' ||
+      !talkingEdit?.hooks.enabled ||
+      talkingEdit.hooks.keepOriginal ||
+      relPlayheadSec > 3.2
+    ) {
+      return null;
+    }
+    return talkingEdit.hooks.suggestions[talkingEdit.hooks.selectedIndex] ?? null;
+  }, [compareView, talkingEdit?.hooks, relPlayheadSec]);
+
   if (loading) {
     return (
       <div className="flex h-[calc(100vh-56px)] items-center justify-center">
@@ -676,6 +943,34 @@ export function ClipEditorView({
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
+          {talkingEdit && previewMode === 'live' && (
+            <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+              <button
+                type="button"
+                onClick={() => setCompareView('before')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  compareView === 'before'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Eye className="h-3 w-3" />
+                Antes
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompareView('after')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  compareView === 'after'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Depois
+              </button>
+            </div>
+          )}
+
           <div className="hidden sm:flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
             <button
               type="button"
@@ -909,14 +1204,17 @@ export function ClipEditorView({
                           bottomVideoRef.current?.pause();
                         }}
                         onTimeUpdate={handleTimeUpdate}
-                        style={computeSplitLiveStyle(
-                          splitScreen.swapPositions
-                            ? splitScreen.bottom
-                            : splitScreen.top,
-                          Math.max(0, currentTime - startTime),
-                          media.width,
-                          media.height
-                        )}
+                        style={{
+                          ...computeSplitLiveStyle(
+                            splitScreen.swapPositions
+                              ? splitScreen.bottom
+                              : splitScreen.top,
+                            Math.max(0, currentTime - startTime),
+                            media.width,
+                            media.height
+                          ),
+                          filter: liveVideoCssFilter,
+                        }}
                       />
                     </div>
                     <div className="relative h-1/2 w-full overflow-hidden bg-black">
@@ -924,20 +1222,91 @@ export function ClipEditorView({
                         ref={bottomVideoRef}
                         muted
                         src={`/api/v1/media/${media.id}/stream`}
-                        style={computeSplitLiveStyle(
-                          splitScreen.swapPositions
-                            ? splitScreen.top
-                            : splitScreen.bottom,
-                          Math.max(0, currentTime - startTime),
-                          media.width,
-                          media.height
-                        )}
+                        style={{
+                          ...computeSplitLiveStyle(
+                            splitScreen.swapPositions
+                              ? splitScreen.top
+                              : splitScreen.bottom,
+                            Math.max(0, currentTime - startTime),
+                            media.width,
+                            media.height
+                          ),
+                          filter: liveVideoCssFilter,
+                        }}
                       />
                     </div>
                   </div>
 
+                  {/* Live B-Roll Cutaway Preview Overlay */}
+                  {activeBrollSlot && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/85">
+                      {activeBrollSlot.assetType === 'custom_image' &&
+                      activeBrollSlot.assetRelativePath ? (
+                        <img
+                          src={buildBrollUrl(activeBrollSlot.assetRelativePath)}
+                          alt={activeBrollSlot.title}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : activeBrollSlot.assetType === 'custom_video' &&
+                        activeBrollSlot.assetRelativePath ? (
+                        <video
+                          src={buildBrollUrl(activeBrollSlot.assetRelativePath)}
+                          muted
+                          autoPlay
+                          loop
+                          playsInline
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="mx-4 rounded-xl border border-zinc-700 bg-zinc-900/95 p-5 text-center space-y-1.5">
+                          <span className="text-[10px] font-mono uppercase tracking-wider text-indigo-300">
+                            Ilustrativo · B-Roll
+                          </span>
+                          <p className="text-sm font-bold text-white">
+                            {activeBrollSlot.title}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Live Opening Hook Overlay */}
+                  {activeOpeningHook && (
+                    <div className="pointer-events-none absolute top-4 left-4 right-4 flex flex-col items-center gap-1 text-center">
+                      <div className="rounded-lg bg-white px-3 py-1.5 text-xs font-extrabold text-zinc-950 shadow-lg">
+                        {activeOpeningHook.text}
+                      </div>
+                      {activeOpeningHook.isAddedText && (
+                        <span className="rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-mono text-zinc-300">
+                          [Texto adicionado]
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Live Smart Graphics Overlay */}
+                  {!activeOpeningHook && activeGraphicItem && (
+                    <div
+                      className="pointer-events-none absolute left-4 right-4 flex justify-center text-center"
+                      style={{ top: `${Math.round(activeGraphicItem.y * 100)}%` }}
+                    >
+                      <div className="rounded-lg border border-indigo-400/40 bg-zinc-950/90 px-3 py-1.5 text-xs font-bold text-white shadow">
+                        {activeGraphicItem.type === 'stat' && (
+                          <span className="mr-1.5 text-amber-300">
+                            {activeGraphicItem.text}
+                          </span>
+                        )}
+                        <span>
+                          {activeGraphicItem.type === 'stat'
+                            ? activeGraphicItem.subtext
+                            : activeGraphicItem.text}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Live Synchronized Subtitle Preview Overlay */}
-                  {subtitleStyle.enabled && activeSubtitleChunk && (
+                  {compareView === 'after' && subtitleStyle.enabled && activeSubtitleChunk && (
                     <div
                       className={`pointer-events-none absolute left-4 right-4 flex justify-center text-center ${
                         subtitleStyle.position === 'top'
@@ -951,12 +1320,13 @@ export function ClipEditorView({
                         className="inline-flex flex-wrap justify-center gap-x-1.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
                         style={{
                           fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
+                          letterSpacing: `${subtitleStyle.letterSpacing ?? 0}px`,
                           backgroundColor: subtitleStyle.backgroundBox
                             ? `${subtitleStyle.backgroundColor}CC`
                             : 'transparent',
                           textShadow: subtitleStyle.backgroundBox
                             ? 'none'
-                            : `0 2px 6px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
+                            : `0 ${Math.max(1, subtitleStyle.shadowDepth ?? 2)}px ${Math.max(3, (subtitleStyle.outlineWidth ?? 4) * 1.5)}px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
                         }}
                       >
                         {activeSubtitleChunk.map((w, idx) => {
@@ -998,58 +1368,131 @@ export function ClipEditorView({
                     className="h-full w-full object-cover cursor-pointer"
                     style={{
                       objectPosition: `${cropOffsetX * 100}% 50%`,
+                      filter: liveVideoCssFilter,
+                      ...liveZoomTransform,
                     }}
                   />
 
-                  {/* Live Synchronized Subtitle Preview Overlay */}
-                  {subtitleStyle.enabled && activeSubtitleChunk && (
+                  {/* Live B-Roll Cutaway Preview Overlay */}
+                  {activeBrollSlot && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/85">
+                      {activeBrollSlot.assetType === 'custom_image' &&
+                      activeBrollSlot.assetRelativePath ? (
+                        <img
+                          src={buildBrollUrl(activeBrollSlot.assetRelativePath)}
+                          alt={activeBrollSlot.title}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : activeBrollSlot.assetType === 'custom_video' &&
+                        activeBrollSlot.assetRelativePath ? (
+                        <video
+                          src={buildBrollUrl(activeBrollSlot.assetRelativePath)}
+                          muted
+                          autoPlay
+                          loop
+                          playsInline
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="mx-4 rounded-xl border border-zinc-700 bg-zinc-900/95 p-5 text-center space-y-1.5">
+                          <span className="text-[10px] font-mono uppercase tracking-wider text-indigo-300">
+                            Ilustrativo · B-Roll
+                          </span>
+                          <p className="text-sm font-bold text-white">
+                            {activeBrollSlot.title}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Live Opening Hook Overlay */}
+                  {activeOpeningHook && (
+                    <div className="pointer-events-none absolute top-4 left-4 right-4 flex flex-col items-center gap-1 text-center">
+                      <div className="rounded-lg bg-white px-3 py-1.5 text-xs font-extrabold text-zinc-950 shadow-lg">
+                        {activeOpeningHook.text}
+                      </div>
+                      {activeOpeningHook.isAddedText && (
+                        <span className="rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-mono text-zinc-300">
+                          [Texto adicionado]
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Live Smart Graphics Overlay */}
+                  {!activeOpeningHook && activeGraphicItem && (
                     <div
-                      className={`pointer-events-none absolute left-4 right-4 flex justify-center text-center ${
-                        subtitleStyle.position === 'top'
-                          ? 'top-8'
-                          : subtitleStyle.position === 'middle'
-                            ? 'top-1/2 -translate-y-1/2'
-                            : 'bottom-10'
-                      }`}
+                      className="pointer-events-none absolute left-4 right-4 flex justify-center text-center"
+                      style={{ top: `${Math.round(activeGraphicItem.y * 100)}%` }}
                     >
-                      <div
-                        className="inline-flex flex-wrap justify-center gap-x-1.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
-                        style={{
-                          fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
-                          backgroundColor: subtitleStyle.backgroundBox
-                            ? `${subtitleStyle.backgroundColor}CC`
-                            : 'transparent',
-                          textShadow: subtitleStyle.backgroundBox
-                            ? 'none'
-                            : `0 2px 6px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
-                        }}
-                      >
-                        {activeSubtitleChunk.map((w, idx) => {
-                          const isCurrentWord =
-                            subtitleStyle.wordHighlight &&
-                            currentTime >= w.start &&
-                            currentTime <= w.end + 0.08;
-                          const displayWord = subtitleStyle.uppercase
-                            ? w.word.toUpperCase()
-                            : w.word;
-                          return (
-                            <span
-                              key={`${w.word}-${idx}`}
-                              style={{
-                                color: isCurrentWord
-                                  ? subtitleStyle.highlightColor
-                                  : subtitleStyle.primaryColor,
-                                transform: isCurrentWord ? 'scale(1.06)' : 'scale(1)',
-                                transition: 'transform 100ms ease',
-                              }}
-                            >
-                              {displayWord}
-                            </span>
-                          );
-                        })}
+                      <div className="rounded-lg border border-indigo-400/40 bg-zinc-950/90 px-3 py-1.5 text-xs font-bold text-white shadow">
+                        {activeGraphicItem.type === 'stat' && (
+                          <span className="mr-1.5 text-amber-300">
+                            {activeGraphicItem.text}
+                          </span>
+                        )}
+                        <span>
+                          {activeGraphicItem.type === 'stat'
+                            ? activeGraphicItem.subtext
+                            : activeGraphicItem.text}
+                        </span>
                       </div>
                     </div>
                   )}
+
+                  {/* Live Synchronized Subtitle Preview Overlay */}
+                  {compareView === 'after' &&
+                    subtitleStyle.enabled &&
+                    activeSubtitleChunk && (
+                      <div
+                        className={`pointer-events-none absolute left-4 right-4 flex justify-center text-center ${
+                          subtitleStyle.position === 'top'
+                            ? 'top-8'
+                            : subtitleStyle.position === 'middle'
+                              ? 'top-1/2 -translate-y-1/2'
+                              : 'bottom-10'
+                        }`}
+                      >
+                        <div
+                          className="inline-flex flex-wrap justify-center gap-x-1.5 rounded-md px-3 py-1.5 font-display font-bold leading-tight"
+                          style={{
+                            fontSize: `${Math.max(14, Math.round(subtitleStyle.fontSize * 0.36))}px`,
+                            letterSpacing: `${subtitleStyle.letterSpacing ?? 0}px`,
+                            backgroundColor: subtitleStyle.backgroundBox
+                              ? `${subtitleStyle.backgroundColor}CC`
+                              : 'transparent',
+                            textShadow: subtitleStyle.backgroundBox
+                              ? 'none'
+                              : `0 ${Math.max(1, subtitleStyle.shadowDepth ?? 2)}px ${Math.max(3, (subtitleStyle.outlineWidth ?? 4) * 1.5)}px ${subtitleStyle.outlineColor}, 0 0 2px ${subtitleStyle.outlineColor}`,
+                          }}
+                        >
+                          {activeSubtitleChunk.map((w, idx) => {
+                            const isCurrentWord =
+                              subtitleStyle.wordHighlight &&
+                              currentTime >= w.start &&
+                              currentTime <= w.end + 0.08;
+                            const displayWord = subtitleStyle.uppercase
+                              ? w.word.toUpperCase()
+                              : w.word;
+                            return (
+                              <span
+                                key={`${w.word}-${idx}`}
+                                style={{
+                                  color: isCurrentWord
+                                    ? subtitleStyle.highlightColor
+                                    : subtitleStyle.primaryColor,
+                                  transform: isCurrentWord ? 'scale(1.06)' : 'scale(1)',
+                                  transition: 'transform 100ms ease',
+                                }}
+                              >
+                                {displayWord}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                 </>
               )}
             </div>
@@ -1169,16 +1612,196 @@ export function ClipEditorView({
                 />
               </div>
             </div>
+
+            {/* 5-Track Post-Production Timeline (Talking Videos) */}
+            {talkingEdit && (
+              <div className="space-y-1.5 border-t border-zinc-800/80 pt-3">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <span className="font-medium text-zinc-300">
+                    Timeline multipista (5 faixas)
+                  </span>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    {talkingEdit.smartCuts.cutCount} cortes · -
+                    {talkingEdit.smartCuts.savedSec.toFixed(1)}s economizados
+                  </span>
+                </div>
+
+                {/* Track 1: Vídeo & Cortes */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Vídeo &amp; Cortes</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
+                    {talkingEdit.smartCuts.segments.map((seg) => {
+                      const left = (seg.start / clipDuration) * 100;
+                      const width = Math.max(
+                        0.8,
+                        ((seg.end - seg.start) / clipDuration) * 100
+                      );
+                      const isCut = seg.kind !== 'keep';
+                      return (
+                        <button
+                          key={seg.id}
+                          type="button"
+                          onClick={() => {
+                            seekToAbsolute(startTime + seg.start);
+                          }}
+                          title={`${seg.reason} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s)`}
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          className={`absolute top-0.5 bottom-0.5 rounded-sm ${
+                            isCut
+                              ? seg.approved
+                                ? 'bg-red-500/75 border border-red-400/60'
+                                : 'bg-amber-500/45 border border-amber-400/50'
+                              : 'bg-indigo-500/40'
+                          }`}
+                        />
+                      );
+                    })}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 2: Áudio & Música */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Áudio &amp; Música</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80 flex items-center px-2">
+                    <span className="truncate font-mono text-[9px] text-emerald-300/90">
+                      {talkingEdit.audioEnhancement.enabled
+                        ? AUDIO_PRESET_LABELS[talkingEdit.audioEnhancement.preset]
+                        : 'Voz Original'}
+                      {talkingEdit.backgroundMusic.enabled
+                        ? ` + Música (${Math.round(talkingEdit.backgroundMusic.volume * 100)}%${talkingEdit.backgroundMusic.autoDucking ? ' · Ducking' : ''})`
+                        : ''}
+                    </span>
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 3: Legendas */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Legendas</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
+                    {subtitleStyle.enabled &&
+                      clipSegments.map((seg) => {
+                        const relS = Math.max(0, seg.start - startTime);
+                        const relE = Math.min(clipDuration, seg.end - startTime);
+                        const left = (relS / clipDuration) * 100;
+                        const width = Math.max(1, ((relE - relS) / clipDuration) * 100);
+                        return (
+                          <button
+                            key={seg.id}
+                            type="button"
+                            onClick={() => seekToAbsolute(seg.start)}
+                            title={seg.text}
+                            style={{ left: `${left}%`, width: `${width}%` }}
+                            className="absolute top-1 bottom-1 rounded-sm bg-amber-400/50 hover:bg-amber-400/80"
+                          />
+                        );
+                      })}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 4: Gráficos & Hooks */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Gráficos</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
+                    {talkingEdit.hooks.enabled && !talkingEdit.hooks.keepOriginal && (
+                      <button
+                        type="button"
+                        onClick={() => seekToAbsolute(startTime)}
+                        style={{
+                          left: '0%',
+                          width: `${Math.min(100, (3.2 / clipDuration) * 100)}%`,
+                        }}
+                        title="Gancho de abertura"
+                        className="absolute top-1 bottom-1 rounded-sm bg-fuchsia-500/65"
+                      />
+                    )}
+                    {talkingEdit.graphics.enabled &&
+                      talkingEdit.graphics.items
+                        .filter((g) => g.enabled)
+                        .map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => seekToAbsolute(startTime + g.start)}
+                            title={g.text}
+                            style={{
+                              left: `${(g.start / clipDuration) * 100}%`,
+                              width: `${Math.max(1.5, ((g.end - g.start) / clipDuration) * 100)}%`,
+                            }}
+                            className="absolute top-1 bottom-1 rounded-sm bg-sky-500/70 hover:bg-sky-400"
+                          />
+                        ))}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 5: B-Roll */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">B-Roll</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
+                    {talkingEdit.broll.suggestions
+                      .filter((b) => b.status !== 'rejected')
+                      .map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => seekToAbsolute(startTime + b.start)}
+                          title={`${b.title}${b.isIllustrative ? ' (Ilustrativo)' : ''}`}
+                          style={{
+                            left: `${(b.start / clipDuration) * 100}%`,
+                            width: `${Math.max(1.5, ((b.end - b.start) / clipDuration) * 100)}%`,
+                          }}
+                          className={`absolute top-1 bottom-1 rounded-sm ${
+                            b.status === 'accepted'
+                              ? 'bg-emerald-500/75'
+                              : 'bg-zinc-600/70'
+                          }`}
+                        />
+                      ))}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
         {/* Right Studio Inspector */}
-        <aside className="w-full lg:w-[370px] shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-800 bg-[#111114] flex flex-col">
+        <aside className="w-full lg:w-[390px] shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-800 bg-[#111114] flex flex-col">
+          <audio
+            ref={audioPreviewRef}
+            onEnded={() => setPreviewingMusic(false)}
+            className="hidden"
+          />
           <div className="border-b border-zinc-800 p-3">
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+            <div
+              className={`grid gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1 ${
+                talkingEdit ? 'grid-cols-4' : 'grid-cols-3'
+              }`}
+            >
               {(
                 [
                   { id: 'trim', label: 'Recorte' },
+                  ...(talkingEdit
+                    ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
+                    : []),
                   { id: 'subtitles', label: 'Legendas' },
                   { id: 'transcript', label: 'Transcrição' },
                 ] as const
@@ -1727,6 +2350,1014 @@ export function ClipEditorView({
               </>
             )}
 
+            {inspectorTab === 'talking' && talkingEdit && (
+              <div className="space-y-5 text-xs">
+                {/* Diagnostics Summary */}
+                <div className="rounded-lg border border-zinc-800 bg-[#09090B] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-100">
+                      {TALKING_TYPE_LABELS[talkingEdit.talkingType]}
+                    </span>
+                    <span className="font-mono text-[11px] text-indigo-300 uppercase">
+                      Preset {talkingEdit.preset}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                    Áudio: {talkingEdit.qualityDiagnostics.audioBaselineDb}dB
+                    {talkingEdit.qualityDiagnostics.noisyAudio ? ' (ruído)' : ' (limpo)'} ·
+                    Luma: {Math.round(talkingEdit.qualityDiagnostics.avgLuma)}
+                    {talkingEdit.qualityDiagnostics.lowLight
+                      ? ' (escuro)'
+                      : talkingEdit.qualityDiagnostics.overExposed
+                        ? ' (claro)'
+                        : ''}
+                  </p>
+                </div>
+
+                {/* Smart Cuts & Fillers */}
+                <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <Scissors className="h-3.5 w-3.5 text-zinc-400" />
+                      Smart Cuts ({talkingEdit.smartCuts.cutCount} · -
+                      {talkingEdit.smartCuts.savedSec.toFixed(1)}s)
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.smartCuts.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                smartCuts: {
+                                  ...prev.smartCuts,
+                                  enabled: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.smartCuts.softTransitions}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                smartCuts: {
+                                  ...prev.smartCuts,
+                                  softTransitions: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                    />
+                    <span>Transições discretas de áudio entre cortes</span>
+                  </label>
+
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {talkingEdit.smartCuts.segments
+                      .filter((s) => s.kind !== 'keep')
+                      .map((seg) => (
+                        <label
+                          key={seg.id}
+                          className="flex items-start justify-between gap-2 rounded border border-zinc-800/80 bg-[#141416] px-2 py-1.5 text-[11px] cursor-pointer"
+                        >
+                          <div
+                            className="min-w-0 flex-1"
+                            onClick={(ev) => {
+                              ev.preventDefault();
+                              seekToAbsolute(startTime + seg.start);
+                            }}
+                          >
+                            <span className="font-mono text-indigo-300 tabular-nums">
+                              {seg.start.toFixed(1)}s–{seg.end.toFixed(1)}s
+                            </span>{' '}
+                            <span className="text-zinc-300">{seg.reason}</span>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={seg.approved}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setTalkingEdit((prev) => {
+                                if (!prev) return prev;
+                                const nextSegs = prev.smartCuts.segments.map((item) =>
+                                  item.id === seg.id
+                                    ? { ...item, approved: checked }
+                                    : item
+                                );
+                                const m = computeTalkingMetrics(nextSegs);
+                                return {
+                                  ...prev,
+                                  smartCuts: {
+                                    ...prev.smartCuts,
+                                    segments: nextSegs,
+                                    cutCount: m.cutCount,
+                                    savedSec: m.savedSec,
+                                  },
+                                };
+                              });
+                            }}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-indigo-500"
+                          />
+                        </label>
+                      ))}
+                  </div>
+
+                  {talkingEdit.fillers.length > 0 && (
+                    <div className="border-t border-zinc-800/80 pt-2 space-y-1">
+                      <span className="block text-[11px] font-medium text-zinc-400">
+                        Vícios detectados ({talkingEdit.fillers.length})
+                      </span>
+                      <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                        {talkingEdit.fillers.map((f) => (
+                          <div
+                            key={f.id}
+                            className="flex items-center justify-between gap-2 rounded bg-[#141416] px-2 py-1 text-[11px]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => seekToAbsolute(startTime + f.start)}
+                              className="min-w-0 truncate text-left text-zinc-300 hover:text-white"
+                            >
+                              <span className="font-semibold">&ldquo;{f.word}&rdquo;</span>{' '}
+                              <span className="text-zinc-500">
+                                {f.contextualPreserve ? '(Preservado)' : f.reason}
+                              </span>
+                            </button>
+                            <input
+                              type="checkbox"
+                              checked={f.approved}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setTalkingEdit((prev) => {
+                                  if (!prev) return prev;
+                                  const nextFillers = prev.fillers.map((item) =>
+                                    item.id === f.id
+                                      ? { ...item, approved: checked }
+                                      : item
+                                  );
+                                  const nextSegs = prev.smartCuts.segments.map((seg) =>
+                                    seg.kind !== 'keep' &&
+                                    Math.abs(seg.start - f.start) < 0.15
+                                      ? { ...seg, approved: checked }
+                                      : seg
+                                  );
+                                  const m = computeTalkingMetrics(nextSegs);
+                                  return {
+                                    ...prev,
+                                    fillers: nextFillers,
+                                    smartCuts: {
+                                      ...prev.smartCuts,
+                                      segments: nextSegs,
+                                      cutCount: m.cutCount,
+                                      savedSec: m.savedSec,
+                                    },
+                                  };
+                                });
+                              }}
+                              className="h-3.5 w-3.5 shrink-0 accent-indigo-500"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Smart Zoom */}
+                <div className="space-y-2 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <ZoomIn className="h-3.5 w-3.5 text-zinc-400" />
+                      Smart Zoom ({talkingEdit.zoom.keyframes.filter((k) => k.enabled).length})
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.zoom.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                zoom: { ...prev.zoom, enabled: e.target.checked },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+                  {talkingEdit.zoom.keyframes.length > 0 && (
+                    <div className="max-h-24 overflow-y-auto space-y-1">
+                      {talkingEdit.zoom.keyframes.map((kf) => (
+                        <label
+                          key={kf.id}
+                          className="flex items-center justify-between gap-2 text-[11px] text-zinc-300 cursor-pointer"
+                        >
+                          <span
+                            onClick={(ev) => {
+                              ev.preventDefault();
+                              seekToAbsolute(startTime + kf.start);
+                            }}
+                            className="truncate"
+                          >
+                            {kf.start.toFixed(1)}s · {kf.peakZoom.toFixed(2)}× · {kf.label}
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={kf.enabled}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setTalkingEdit((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      zoom: {
+                                        ...prev.zoom,
+                                        keyframes: prev.zoom.keyframes.map((item) =>
+                                          item.id === kf.id
+                                            ? { ...item, enabled: checked }
+                                            : item
+                                        ),
+                                      },
+                                    }
+                                  : prev
+                              );
+                            }}
+                            className="h-3.5 w-3.5 shrink-0 accent-indigo-500"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* B-Roll */}
+                <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <Film className="h-3.5 w-3.5 text-zinc-400" />
+                      B-Roll Automático
+                    </span>
+                    <select
+                      value={talkingEdit.broll.mode}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                broll: {
+                                  ...prev.broll,
+                                  mode: e.target.value as BRollSuggestionMode,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="rounded border border-zinc-800 bg-[#141416] px-2 py-1 text-[11px] text-zinc-200"
+                    >
+                      <option value="auto">Automático</option>
+                      <option value="suggested">Sugerido</option>
+                      <option value="manual">Manual</option>
+                      <option value="none">Desativado</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                    {talkingEdit.broll.suggestions.map((b) => (
+                      <div
+                        key={b.id}
+                        className="rounded border border-zinc-800/80 bg-[#141416] p-2 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => seekToAbsolute(startTime + b.start)}
+                            className="truncate font-medium text-zinc-200 hover:text-white text-left"
+                          >
+                            {b.start.toFixed(1)}s–{b.end.toFixed(1)}s · {b.title}
+                          </button>
+                          {b.isIllustrative && (
+                            <span className="shrink-0 font-mono text-[9px] text-amber-300">
+                              Ilustrativo
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTalkingEdit((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      broll: {
+                                        ...prev.broll,
+                                        suggestions: prev.broll.suggestions.map((item) =>
+                                          item.id === b.id
+                                            ? { ...item, status: 'accepted' }
+                                            : item
+                                        ),
+                                      },
+                                    }
+                                  : prev
+                              )
+                            }
+                            className={`rounded px-2 py-1 text-[10px] font-medium ${
+                              b.status === 'accepted'
+                                ? 'bg-emerald-600 text-white'
+                                : 'border border-zinc-700 text-zinc-300'
+                            }`}
+                          >
+                            Aceitar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTalkingEdit((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      broll: {
+                                        ...prev.broll,
+                                        suggestions: prev.broll.suggestions.map((item) =>
+                                          item.id === b.id
+                                            ? { ...item, status: 'rejected' }
+                                            : item
+                                        ),
+                                      },
+                                    }
+                                  : prev
+                              )
+                            }
+                            className={`rounded px-2 py-1 text-[10px] font-medium ${
+                              b.status === 'rejected'
+                                ? 'bg-red-900/60 text-red-200'
+                                : 'border border-zinc-700 text-zinc-400'
+                            }`}
+                          >
+                            Rejeitar
+                          </button>
+                          <label className="ml-auto inline-flex items-center gap-1 rounded border border-zinc-700 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800 cursor-pointer">
+                            <Upload className="h-3 w-3" />
+                            <span>
+                              {uploadingBrollId === b.id ? 'Enviando...' : 'Substituir'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*,video/*,.jpg,.jpeg,.png,.webp,.mp4,.mov,.webm"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleUploadBrollAsset(b.id, file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const s = Math.max(0.2, Math.min(clipDuration - 2, relPlayheadSec));
+                      setTalkingEdit((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              broll: {
+                                ...prev.broll,
+                                suggestions: [
+                                  ...prev.broll.suggestions,
+                                  {
+                                    id: `br-man-${Date.now()}`,
+                                    start: Number(s.toFixed(2)),
+                                    end: Number(Math.min(clipDuration - 0.2, s + 2.4).toFixed(2)),
+                                    keyword: 'Destaque',
+                                    title: 'Cutaway Manual',
+                                    prompt: 'Cartão ilustrativo inserido manualmente',
+                                    visualTheme: 'studio',
+                                    isIllustrative: true,
+                                    status: 'accepted',
+                                    assetType: 'illustrative_card',
+                                  },
+                                ],
+                              },
+                            }
+                          : prev
+                      );
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-1 rounded border border-zinc-800 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-900"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Adicionar slot de B-Roll aqui
+                  </button>
+                </div>
+
+                {/* Opening Hook Generator */}
+                <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <Sparkles className="h-3.5 w-3.5 text-zinc-400" />
+                      Ganchos de Abertura (3 opções)
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={!talkingEdit.hooks.keepOriginal && talkingEdit.hooks.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                hooks: {
+                                  ...prev.hooks,
+                                  enabled: e.target.checked,
+                                  keepOriginal: !e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.hooks.animatedIntro}
+                      disabled={talkingEdit.hooks.keepOriginal}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                hooks: {
+                                  ...prev.hooks,
+                                  animatedIntro: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                    />
+                    <span>Intro animada no banner inicial</span>
+                  </label>
+
+                  <div className="space-y-1.5">
+                    {talkingEdit.hooks.suggestions.map((hk, idx) => {
+                      const active =
+                        !talkingEdit.hooks.keepOriginal &&
+                        talkingEdit.hooks.selectedIndex === idx;
+                      return (
+                        <div
+                          key={hk.id}
+                          onClick={() =>
+                            setTalkingEdit((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    hooks: {
+                                      ...prev.hooks,
+                                      enabled: true,
+                                      keepOriginal: false,
+                                      selectedIndex: idx,
+                                    },
+                                  }
+                                : prev
+                            )
+                          }
+                          className={`rounded border p-2 cursor-pointer transition-colors ${
+                            active
+                              ? 'border-indigo-500 bg-indigo-500/15'
+                              : 'border-zinc-800 bg-[#141416] hover:border-zinc-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400 mb-1">
+                            <span>Opção #{idx + 1}</span>
+                            {hk.isAddedText && (
+                              <span className="font-mono text-amber-300">
+                                [Texto adicionado]
+                              </span>
+                            )}
+                          </div>
+                          <input
+                            type="text"
+                            value={hk.text}
+                            onClick={(ev) => ev.stopPropagation()}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setTalkingEdit((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      hooks: {
+                                        ...prev.hooks,
+                                        suggestions: prev.hooks.suggestions.map(
+                                          (item, i) =>
+                                            i === idx ? { ...item, text: val } : item
+                                        ),
+                                      },
+                                    }
+                                  : prev
+                              );
+                            }}
+                            className="w-full rounded bg-transparent text-[11px] text-zinc-100 focus:bg-zinc-900 focus:outline-none px-1 py-0.5"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Smart Graphics */}
+                <div className="space-y-2 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-200">
+                      Smart Graphics ({talkingEdit.graphics.items.filter((g) => g.enabled).length})
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.graphics.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                graphics: {
+                                  ...prev.graphics,
+                                  enabled: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+                  <div className="max-h-28 overflow-y-auto space-y-1">
+                    {talkingEdit.graphics.items.map((g) => (
+                      <div
+                        key={g.id}
+                        className="flex items-center justify-between gap-2 rounded bg-[#141416] px-2 py-1 text-[11px]"
+                      >
+                        <input
+                          type="text"
+                          value={g.text}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setTalkingEdit((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    graphics: {
+                                      ...prev.graphics,
+                                      items: prev.graphics.items.map((item) =>
+                                        item.id === g.id ? { ...item, text: val } : item
+                                      ),
+                                    },
+                                  }
+                                : prev
+                            );
+                          }}
+                          className="min-w-0 flex-1 bg-transparent text-zinc-200 focus:outline-none"
+                        />
+                        <input
+                          type="checkbox"
+                          checked={g.enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setTalkingEdit((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    graphics: {
+                                      ...prev.graphics,
+                                      items: prev.graphics.items.map((item) =>
+                                        item.id === g.id
+                                          ? { ...item, enabled: checked }
+                                          : item
+                                      ),
+                                    },
+                                  }
+                                : prev
+                            );
+                          }}
+                          className="h-3.5 w-3.5 shrink-0 accent-indigo-500"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Audio Enhancement & Background Music */}
+                <div className="space-y-3 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <Volume2 className="h-3.5 w-3.5 text-zinc-400" />
+                      Aprimoramento de Áudio
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.audioEnhancement.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                audioEnhancement: {
+                                  ...prev.audioEnhancement,
+                                  enabled: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+                  <select
+                    value={talkingEdit.audioEnhancement.preset}
+                    disabled={!talkingEdit.audioEnhancement.enabled}
+                    onChange={(e) =>
+                      setTalkingEdit((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              audioEnhancement: resolveClientAudioPreset(
+                                e.target.value as AudioEnhancementPreset,
+                                prev.audioEnhancement.enabled
+                              ),
+                            }
+                          : prev
+                      )
+                    }
+                    className="w-full rounded border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-xs text-zinc-100"
+                  >
+                    {(Object.keys(AUDIO_PRESET_LABELS) as AudioEnhancementPreset[]).map(
+                      (k) => (
+                        <option key={k} value={k}>
+                          {AUDIO_PRESET_LABELS[k]}
+                        </option>
+                      )
+                    )}
+                  </select>
+
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px] text-zinc-300">
+                    {(
+                      [
+                        ['noiseReduction', 'Ruído'],
+                        ['hissReduction', 'Chiado'],
+                        ['humReduction', 'Zumbido'],
+                        ['normalize', 'Normalizar'],
+                        ['compression', 'Compressor'],
+                        ['voiceEq', 'EQ Voz'],
+                        ['peakLimiter', 'Limiter'],
+                        ['clarityBoost', 'Clareza'],
+                      ] as const
+                    ).map(([field, label]) => (
+                      <label key={field} className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={talkingEdit.audioEnhancement[field]}
+                          disabled={!talkingEdit.audioEnhancement.enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setTalkingEdit((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    audioEnhancement: {
+                                      ...prev.audioEnhancement,
+                                      [field]: checked,
+                                    },
+                                  }
+                                : prev
+                            );
+                          }}
+                          className="h-3.5 w-3.5 accent-indigo-500"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  {/* Background Music */}
+                  <div className="border-t border-zinc-800/80 pt-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                        <Music className="h-3.5 w-3.5 text-zinc-400" />
+                        Música de Fundo
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={talkingEdit.backgroundMusic.enabled}
+                        onChange={(e) =>
+                          setTalkingEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  backgroundMusic: {
+                                    ...prev.backgroundMusic,
+                                    enabled: e.target.checked,
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-4 w-4 accent-indigo-500"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={talkingEdit.backgroundMusic.trackId}
+                        disabled={!talkingEdit.backgroundMusic.enabled}
+                        onChange={(e) =>
+                          setTalkingEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  backgroundMusic: {
+                                    ...prev.backgroundMusic,
+                                    trackId: e.target.value,
+                                    customRelativePath: undefined,
+                                    customFilename: undefined,
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="flex-1 rounded border border-zinc-800 bg-[#141416] px-2 py-1.5 text-[11px] text-zinc-100"
+                      >
+                        {(musicTracks.length > 0
+                          ? musicTracks
+                          : [
+                              {
+                                id: 'lofi-chill',
+                                name: 'Lo-Fi Estúdio',
+                                mood: 'Calmo',
+                                bpm: 78,
+                                durationSec: 45,
+                                license: 'Royalty-Free',
+                              },
+                            ]
+                        ).map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!talkingEdit.backgroundMusic.enabled}
+                        onClick={handleToggleMusicPreview}
+                        className="rounded border border-zinc-700 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                        title="Ouvir trilha"
+                      >
+                        {previewingMusic ? (
+                          <Pause className="h-3 w-3" />
+                        ) : (
+                          <Play className="h-3 w-3" />
+                        )}
+                      </button>
+                      <label className="rounded border border-zinc-700 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 cursor-pointer">
+                        <Upload className="h-3 w-3" />
+                        <input
+                          type="file"
+                          accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleUploadCustomMusicEditor(f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {uploadingCustomMusic && (
+                      <p className="text-[10px] text-zinc-400">Enviando trilha...</p>
+                    )}
+                    {talkingEdit.backgroundMusic.customFilename && (
+                      <p className="text-[10px] text-emerald-400 truncate">
+                        Custom: {talkingEdit.backgroundMusic.customFilename}
+                      </p>
+                    )}
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                      <span>Volume</span>
+                      <input
+                        type="range"
+                        min={0.03}
+                        max={0.35}
+                        step={0.01}
+                        disabled={!talkingEdit.backgroundMusic.enabled}
+                        value={talkingEdit.backgroundMusic.volume}
+                        onChange={(e) =>
+                          setTalkingEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  backgroundMusic: {
+                                    ...prev.backgroundMusic,
+                                    volume: Number(e.target.value),
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="flex-1 accent-indigo-500"
+                      />
+                      <span className="font-mono tabular-nums w-8 text-right">
+                        {Math.round(talkingEdit.backgroundMusic.volume * 100)}%
+                      </span>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={talkingEdit.backgroundMusic.autoDucking}
+                        disabled={!talkingEdit.backgroundMusic.enabled}
+                        onChange={(e) =>
+                          setTalkingEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  backgroundMusic: {
+                                    ...prev.backgroundMusic,
+                                    autoDucking: e.target.checked,
+                                  },
+                                }
+                              : prev
+                          )
+                        }
+                        className="h-3.5 w-3.5 accent-indigo-500"
+                      />
+                      <span>Auto-ducking durante a fala</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Video / Color Correction */}
+                <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                      <Palette className="h-3.5 w-3.5 text-zinc-400" />
+                      Cor e Iluminação
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={talkingEdit.videoEnhancement.enabled}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                videoEnhancement: {
+                                  ...prev.videoEnhancement,
+                                  enabled: e.target.checked,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-4 w-4 accent-indigo-500"
+                    />
+                  </div>
+                  <select
+                    value={talkingEdit.videoEnhancement.preset}
+                    disabled={!talkingEdit.videoEnhancement.enabled}
+                    onChange={(e) =>
+                      setTalkingEdit((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              videoEnhancement: resolveClientColorPreset(
+                                e.target.value as ColorEnhancementPreset,
+                                prev.videoEnhancement.enabled
+                              ),
+                            }
+                          : prev
+                      )
+                    }
+                    className="w-full rounded border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-xs text-zinc-100"
+                  >
+                    {(Object.keys(COLOR_PRESET_LABELS) as ColorEnhancementPreset[]).map(
+                      (k) => (
+                        <option key={k} value={k}>
+                          {COLOR_PRESET_LABELS[k]}
+                        </option>
+                      )
+                    )}
+                  </select>
+
+                  {(
+                    [
+                      ['exposure', 'Exposição', -0.2, 0.2, 0.01],
+                      ['contrast', 'Contraste', 0.85, 1.25, 0.01],
+                      ['saturation', 'Saturação', 0.8, 1.3, 0.01],
+                      ['temperature', 'Temperatura', -1, 1, 0.05],
+                      ['sharpness', 'Nitidez', 0, 1, 0.05],
+                    ] as const
+                  ).map(([field, label, min, max, step]) => (
+                    <label key={field} className="block space-y-0.5 text-[11px] text-zinc-400">
+                      <span className="flex justify-between">
+                        <span>{label}</span>
+                        <span className="font-mono tabular-nums">
+                          {Number(talkingEdit.videoEnhancement[field]).toFixed(2)}
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={min}
+                        max={max}
+                        step={step}
+                        disabled={!talkingEdit.videoEnhancement.enabled}
+                        value={talkingEdit.videoEnhancement[field]}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setTalkingEdit((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  videoEnhancement: {
+                                    ...prev.videoEnhancement,
+                                    [field]: val,
+                                  },
+                                }
+                              : prev
+                          );
+                        }}
+                        className="w-full accent-indigo-500"
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                {/* Export Codec & Resolution */}
+                <div className="grid grid-cols-2 gap-2 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-zinc-400">Resolução</span>
+                    <select
+                      value={talkingEdit.exportSettings.resolution}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                exportSettings: {
+                                  ...prev.exportSettings,
+                                  resolution: e.target.value as TalkingExportResolution,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-full rounded border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="720p">720p</option>
+                      <option value="1080p">1080p</option>
+                      <option value="4k">4K</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-zinc-400">Codec</span>
+                    <select
+                      value={talkingEdit.exportSettings.codec}
+                      onChange={(e) =>
+                        setTalkingEdit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                exportSettings: {
+                                  ...prev.exportSettings,
+                                  codec: e.target.value as TalkingExportCodec,
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-full rounded border border-zinc-800 bg-[#141416] px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="h264">H.264</option>
+                      <option value="h265">H.265</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
+
             {inspectorTab === 'subtitles' && (
               <>
                 <div className="flex items-center justify-between">
@@ -1752,11 +3383,44 @@ export function ClipEditorView({
                   </button>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-zinc-400 mb-2">
-                    Modelos prontos
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-medium text-zinc-400">
+                      Modelos prontos
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          subtitleCarouselRef.current?.scrollBy({
+                            left: -200,
+                            behavior: 'smooth',
+                          })
+                        }
+                        aria-label="Estilos anteriores"
+                        className="flex h-6 w-6 items-center justify-center rounded-md border border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          subtitleCarouselRef.current?.scrollBy({
+                            left: 200,
+                            behavior: 'smooth',
+                          })
+                        }
+                        aria-label="Próximos estilos"
+                        className="flex h-6 w-6 items-center justify-center rounded-md border border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    ref={subtitleCarouselRef}
+                    className="flex gap-2 overflow-x-auto scroll-smooth snap-x snap-mandatory pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
                     {SUBTITLE_PRESETS.map((preset) => (
                       <button
                         key={preset.id}
@@ -1767,13 +3431,21 @@ export function ClipEditorView({
                             enabled: subtitleStyle.enabled,
                           })
                         }
-                        className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                        className={`w-28 shrink-0 snap-start rounded-lg border px-2.5 py-2 text-center transition-colors ${
                           subtitleStyle.presetId === preset.id
                             ? 'border-indigo-500 bg-indigo-500/15'
                             : 'border-zinc-800 bg-[#09090B] hover:border-zinc-700'
                         }`}
                       >
-                        <p className="text-xs font-semibold text-zinc-100">
+                        <span
+                          className="block truncate text-[11px] font-bold"
+                          style={{
+                            color: preset.style.highlightColor,
+                          }}
+                        >
+                          {preset.style.uppercase ? 'LEGENDA' : 'Legenda'}
+                        </span>
+                        <p className="mt-1 truncate text-[11px] font-medium text-zinc-200">
                           {preset.name}
                         </p>
                       </button>
@@ -1781,27 +3453,99 @@ export function ClipEditorView({
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between text-xs text-zinc-400 mb-1.5">
-                    <span>Tamanho da fonte</span>
-                    <span className="font-mono tabular-nums">
-                      {subtitleStyle.fontSize}px
-                    </span>
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-zinc-400 mb-1.5">
+                      <span>Tamanho da fonte</span>
+                      <span className="font-mono tabular-nums">
+                        {subtitleStyle.fontSize}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={28}
+                      max={84}
+                      step={2}
+                      value={subtitleStyle.fontSize}
+                      onChange={(e) =>
+                        setSubtitleStyle((s) => ({
+                          ...s,
+                          fontSize: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={28}
-                    max={84}
-                    step={2}
-                    value={subtitleStyle.fontSize}
-                    onChange={(e) =>
-                      setSubtitleStyle((s) => ({
-                        ...s,
-                        fontSize: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full accent-indigo-500"
-                  />
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-zinc-400 mb-1.5">
+                      <span>Espaçamento entre letras</span>
+                      <span className="font-mono tabular-nums">
+                        {(subtitleStyle.letterSpacing ?? 0).toFixed(1)}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-1}
+                      max={6}
+                      step={0.5}
+                      value={subtitleStyle.letterSpacing ?? 0}
+                      onChange={(e) =>
+                        setSubtitleStyle((s) => ({
+                          ...s,
+                          letterSpacing: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-1">
+                        <span>Contorno</span>
+                        <span className="font-mono tabular-nums">
+                          {subtitleStyle.outlineWidth ?? 4}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={8}
+                        step={1}
+                        value={subtitleStyle.outlineWidth ?? 4}
+                        onChange={(e) =>
+                          setSubtitleStyle((s) => ({
+                            ...s,
+                            outlineWidth: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-1">
+                        <span>Sombra</span>
+                        <span className="font-mono tabular-nums">
+                          {subtitleStyle.shadowDepth ?? 2}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={5}
+                        step={1}
+                        value={subtitleStyle.shadowDepth ?? 2}
+                        onChange={(e) =>
+                          setSubtitleStyle((s) => ({
+                            ...s,
+                            shadowDepth: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">

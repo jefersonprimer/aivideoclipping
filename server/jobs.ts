@@ -30,6 +30,10 @@ import { generateGamingClipBoundaries } from './gaming/GamingClipGenerator.ts';
 import { generateGamingMetadata } from './gaming/GamingMetadataGenerator.ts';
 import { buildSmartGamingLayout } from './gaming/SmartGamingLayout.ts';
 import { generateLongVideoCandidates } from './longvideo/ClipGenerationService.ts';
+import { generateTalkingEditCandidates } from './talking/TalkingEditPipelineService.ts';
+import { getKeptIntervals, remapSegmentsAfterCuts } from './talking/SmartCutEngine.ts';
+import { buildTalkingEditAssContent } from './talking/CaptionEngine.ts';
+import { renderTalkingEditVideo } from './talking/TalkingVideoRenderer.ts';
 import { db, storage } from './storage.ts';
 import type {
   AspectRatio,
@@ -44,6 +48,7 @@ import type {
   SmartCropMode,
   SmartLayoutConfig,
   SplitScreenConfig,
+  TalkingEditClipMetadata,
   Transcript,
   TranscriptSegment,
 } from './types.ts';
@@ -257,10 +262,13 @@ async function runPipeline(
       smartLayout?: SmartLayoutConfig;
       gaming?: GamingClipMetadata;
       longVideo?: LongVideoClipMetadata;
+      talkingEdit?: TalkingEditClipMetadata;
     }> = [];
 
     const isGamingMode = Boolean(options.gaming?.enabled);
     const isLongVideoMode = !isGamingMode && Boolean(options.longVideo?.enabled);
+    const isTalkingEditMode =
+      !isGamingMode && !isLongVideoMode && Boolean(options.talkingEdit?.enabled);
 
     if (media.hasAudio) {
       const txResult = await withStageMetrics(job.id, 'transcrição / cache compartilhado', () =>
@@ -280,9 +288,9 @@ async function runPipeline(
       transcript = txResult.transcript;
 
       if (txResult.workerOffline) {
-        if (isGamingMode || isLongVideoMode) {
+        if (isGamingMode || isLongVideoMode || isTalkingEditMode) {
           console.warn(
-            `[${isGamingMode ? 'gaming' : 'longvideo'}] Worker de transcrição offline; prosseguindo com análise multimodal audiovisual.`
+            `[${isGamingMode ? 'gaming' : isLongVideoMode ? 'longvideo' : 'talking'}] Worker de transcrição offline; prosseguindo com análise multimodal audiovisual.`
           );
         } else {
           usedAudioEnergyFallback = true;
@@ -446,6 +454,35 @@ async function runPipeline(
       );
 
       candidates = result.candidates;
+    } else if (isTalkingEditMode && options.talkingEdit) {
+      updateJob(job, {
+        status: 'analyzing',
+        progress: 54,
+        message: 'Executando Auto-Edit (silêncios, vícios de fala, zoom, áudio e B-Roll)...',
+      });
+
+      const result = await withStageMetrics(job.id, 'analisar e editar Auto-Edit Talking Videos', () =>
+        generateTalkingEditCandidates({
+          projectId: project.id,
+          mediaId: media.id,
+          mediaPath: originalPath,
+          hasAudio: media.hasAudio,
+          language: project.language || 'pt-BR',
+          sourceStartTime,
+          sourceEndTime,
+          targetClips: options.targetClips,
+          minDurationSec: options.minDurationSec,
+          maxDurationSec: options.maxDurationSec,
+          aspectRatio: options.aspectRatio,
+          framingMode: options.framingMode,
+          momentsPrompt: options.momentsPrompt,
+          segments: selectedSegments,
+          allTranscriptSegments: transcript?.segments ?? [],
+          config: options.talkingEdit!,
+        })
+      );
+
+      candidates = result.candidates;
     } else if (!media.hasAudio) {
       updateJob(job, {
         status: 'analyzing',
@@ -566,6 +603,7 @@ async function runPipeline(
         smartCropMode: cand.smartCropMode,
         gaming: cand.gaming,
         longVideo: cand.longVideo,
+        talkingEdit: cand.talkingEdit,
         autoHook: options.autoHook ? { ...options.autoHook } : undefined,
         enhancements: options.enhancements ? { ...options.enhancements } : undefined,
         subtitleStyle: { ...options.subtitleStyle },
@@ -605,9 +643,11 @@ async function runPipeline(
         ? `Processamento Gaming concluído: ${createdClips.length} cortes virais prontos.`
         : isLongVideoMode
           ? `Clip Long Video concluído: ${createdClips.length} cortes preparados.`
-          : usedAudioEnergyFallback
-            ? `Processamento concluído: ${createdClips.length} cortes gerados por energia de áudio.`
-            : `Processamento concluído: ${createdClips.length} cortes prontos.`,
+          : isTalkingEditMode
+            ? `Auto-Edit concluído: ${createdClips.length} vídeos falados editados.`
+            : usedAudioEnergyFallback
+              ? `Processamento concluído: ${createdClips.length} cortes gerados por energia de áudio.`
+              : `Processamento concluído: ${createdClips.length} cortes prontos.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Erro desconhecido';
@@ -730,6 +770,85 @@ export async function renderClipAsset(
       renderSegments = await getTranslatedForClip(
         clip.enhancements.captionTranslationLanguage
       );
+    }
+
+    if (clip.talkingEdit) {
+      const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
+      const keptIntervals = clip.talkingEdit.smartCuts.enabled
+        ? getKeptIntervals(clip.talkingEdit.smartCuts.segments, clipDuration)
+        : [{ sourceStart: 0, sourceEnd: clipDuration, editedStart: 0, editedEnd: clipDuration }];
+
+      const { segments: remappedSegs, editedDuration } = remapSegmentsAfterCuts(
+        renderSegments,
+        clip.startTime,
+        clip.endTime,
+        keptIntervals
+      );
+
+      const selectedHook =
+        clip.talkingEdit.hooks.enabled && !clip.talkingEdit.hooks.keepOriginal
+          ? clip.talkingEdit.hooks.suggestions[clip.talkingEdit.hooks.selectedIndex]?.text
+          : undefined;
+      const hookTextForRender = selectedHook || (clip.autoHook?.enabled ? clip.title : undefined);
+      const hookConfigForRender =
+        clip.talkingEdit.hooks.enabled && !clip.talkingEdit.hooks.keepOriginal && selectedHook
+          ? {
+              enabled: true,
+              styleId: clip.autoHook?.styleId ?? ('classic' as const),
+              placement: clip.autoHook?.placement ?? ('headline' as const),
+            }
+          : clip.autoHook;
+
+      const talkingAss = buildTalkingEditAssContent({
+        remappedSegments: remappedSegs,
+        editedDuration,
+        subtitleStyle: clip.subtitleStyle,
+        aspectRatio: clip.aspectRatio,
+        autoHook: hookConfigForRender,
+        hookText: hookTextForRender,
+        graphics: clip.talkingEdit.graphics.items,
+        keptIntervals,
+        aiEmojis: clip.enhancements?.aiEmojis,
+      });
+      await storage.saveBuffer(subRelPath, Buffer.from(talkingAss, 'utf-8'));
+
+      const clipRelPath = path.join('clips', clip.projectId, `${clip.id}.mp4`);
+      const clipAbsPath = storage.getFilePath(clipRelPath);
+
+      const renderRes = await renderTalkingEditVideo({
+        projectId: clip.projectId,
+        originalPath,
+        outClipPath: clipAbsPath,
+        assPath: subAbsPath,
+        startTime: clip.startTime,
+        endTime: clip.endTime,
+        srcWidth: media.width,
+        srcHeight: media.height,
+        hasAudio: media.hasAudio,
+        aspectRatio: clip.aspectRatio,
+        framingMode: clip.framingMode,
+        cropOffsetX: clip.cropOffsetX,
+        splitScreen: clip.splitScreen,
+        smartLayout: clip.smartLayout,
+        subtitleEnabled: clip.subtitleStyle.enabled || Boolean(hookConfigForRender?.enabled),
+        talkingEdit: clip.talkingEdit,
+      });
+
+      const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
+      const thumbAbsPath = storage.getFilePath(thumbRelPath);
+      const midPoint = Math.max(0.2, renderRes.editedDurationSec * 0.25);
+      await extractThumbnail(clipAbsPath, thumbAbsPath, midPoint).catch(() => undefined);
+
+      clip.relativeSubtitlePath = subRelPath;
+      clip.relativeVideoPath = clipRelPath;
+      if (fs.existsSync(thumbAbsPath)) {
+        clip.relativeThumbnailPath = thumbRelPath;
+      }
+      clip.renderStatus = 'ready';
+      clip.renderedAt = new Date().toISOString();
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      return clip;
     }
 
     const assContent = generateAssContent(

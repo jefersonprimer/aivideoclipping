@@ -7,6 +7,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Download,
   Film,
@@ -17,6 +19,8 @@ import {
   LayoutGrid,
   Loader2,
   Maximize2,
+  Mic,
+  Music,
   Palette,
   Play,
   RefreshCw,
@@ -28,6 +32,7 @@ import {
   Smile,
   Sparkles,
   Trash2,
+  Upload,
   Volume2,
   Wand2,
   X,
@@ -44,6 +49,14 @@ import {
   type RecipeTemplate,
 } from './RecipeModal';
 import {
+  AUDIO_PRESET_LABELS,
+  buildTalkingEditPreset,
+  COLOR_PRESET_LABELS,
+  resolveClientAudioPreset,
+  resolveClientColorPreset,
+  TALKING_TYPE_LABELS,
+} from './talkingPresets';
+import {
   api,
   formatBytes,
   formatTimecode,
@@ -53,10 +66,13 @@ import {
   SUBTITLE_PRESETS,
   type AppSettings,
   type AspectRatio,
+  type AudioEnhancementPreset,
   type AutoBrollMode,
   type AutoHookPlacement,
   type AutoHookStyleId,
+  type BRollSuggestionMode,
   type Clip,
+  type ColorEnhancementPreset,
   type FramingMode,
   type GamingDurationPreset,
   type GamingFacecamMode,
@@ -66,12 +82,19 @@ import {
   type LongVideoDurationPreset,
   type LongVideoMomentCategory,
   type MediaFile,
+  type MusicLibraryTrack,
   type ProcessingJob,
   type Project,
   type SmartCropMode,
+  type SmartCutIntensity,
+  type SmartZoomIntensity,
   type SpeechCleanupMode,
   type SubtitlePosition,
   type SubtitlePresetId,
+  type TalkingEditConfig,
+  type TalkingEditPreset,
+  type TalkingExportCodec,
+  type TalkingExportResolution,
   type Transcript,
   type TranscriptSegment,
 } from '../../types/studio';
@@ -402,6 +425,17 @@ export function ProjectWorkspace({
   const [longVideoGenerateTitles, setLongVideoGenerateTitles] =
     useState<boolean>(true);
 
+  // Auto-Edit Talking Videos configuration state
+  const [talkingEditEnabled, setTalkingEditEnabled] = useState<boolean>(
+    () => selectedRecipeId === 'talking-videos'
+  );
+  const [talkingConfig, setTalkingConfig] = useState<TalkingEditConfig>(() =>
+    buildTalkingEditPreset('dynamic')
+  );
+  const [musicTracks, setMusicTracks] = useState<MusicLibraryTrack[]>([]);
+  const [uploadingMusic, setUploadingMusic] = useState(false);
+  const musicUploadRef = useRef<HTMLInputElement | null>(null);
+
   // Workspace sub-tab & results filtering/sorting/batch export
   const [activeTab, setActiveTab] = useState<'clips' | 'transcript'>('clips');
   const [clipCategoryFilter, setClipCategoryFilter] = useState<
@@ -425,6 +459,16 @@ export function ProjectWorkspace({
   const [activeTrimHandle, setActiveTrimHandle] = useState<'start' | 'end' | 'window' | null>(null);
   const originalVideoRef = useRef<HTMLVideoElement | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
+
+  const scrollSubtitleCarousel = (direction: 'left' | 'right') => {
+    const el = subtitleCarouselRef.current;
+    if (!el) return;
+    el.scrollBy({
+      left: direction === 'left' ? -280 : 280,
+      behavior: 'smooth',
+    });
+  };
 
   const loadProject = useCallback(async () => {
     setLoading(true);
@@ -449,6 +493,10 @@ export function ProjectWorkspace({
 
   useEffect(() => {
     void loadProject();
+    void api.music
+      .listLibrary()
+      .then((res) => setMusicTracks(res.tracks ?? []))
+      .catch(() => undefined);
   }, [loadProject]);
 
   useEffect(() => {
@@ -579,9 +627,15 @@ export function ProjectWorkspace({
     const isLongVideoRecipe = Boolean(
       !isGamingRecipe && (recipe.longVideo?.enabled || recipe.id === 'clip-long')
     );
+    const isTalkingRecipe = Boolean(
+      !isGamingRecipe &&
+        !isLongVideoRecipe &&
+        (recipe.talkingEdit?.enabled || recipe.id === 'talking-videos')
+    );
 
     setGamingEnabled(isGamingRecipe);
     setLongVideoEnabled(isLongVideoRecipe);
+    setTalkingEditEnabled(isTalkingRecipe);
 
     if (isGamingRecipe) {
       setFramingMode('smart_layout');
@@ -615,51 +669,61 @@ export function ProjectWorkspace({
       );
       setLongVideoSmartCropMode(recipe.longVideo?.smartCropMode ?? 'smart_dynamic');
       setLongVideoGenerateTitles(recipe.longVideo?.generateTitles !== false);
+    } else if (isTalkingRecipe) {
+      const nextCfg = recipe.talkingEdit ?? buildTalkingEditPreset('dynamic');
+      setTalkingConfig(nextCfg);
+      setAspectRatio(cfg.aspectRatio);
+      setFramingMode(
+        nextCfg.smartLayoutMode === 'multiple_speakers'
+          ? 'split_screen'
+          : nextCfg.smartLayoutMode === 'manual'
+            ? cfg.framingMode
+            : 'smart_layout'
+      );
     }
   }, []);
 
-  const handleToggleGamingMode = (next: boolean) => {
-    setGamingEnabled(next);
-    if (next) {
-      setLongVideoEnabled(false);
-      setFramingMode('smart_layout');
-      setAspectRatio('9:16');
-      const opt = GAMING_DURATION_OPTIONS.find((d) => d.id === gamingDurationPreset);
-      if (opt) {
-        setMinDurationSec(opt.min);
-        setMaxDurationSec(opt.max);
-      }
-      const gamingRecipe = BUILTIN_RECIPES.find((r) => r.id === 'gaming-streams');
-      if (gamingRecipe) {
-        setSelectedRecipeId(gamingRecipe.id);
-        setSelectedRecipeName(gamingRecipe.name);
-      }
-    }
+  const handleSelectTalkingPreset = (preset: TalkingEditPreset) => {
+    const built = buildTalkingEditPreset(preset);
+    setTalkingConfig((prev) => ({
+      ...built,
+      backgroundMusic: prev.backgroundMusic.customRelativePath
+        ? {
+            ...built.backgroundMusic,
+            customRelativePath: prev.backgroundMusic.customRelativePath,
+            customFilename: prev.backgroundMusic.customFilename,
+          }
+        : built.backgroundMusic,
+    }));
+    const targetSubPreset: SubtitlePresetId =
+      preset === 'clean'
+        ? 'minimal-clean'
+        : preset === 'viral'
+          ? 'viral-bold'
+          : 'karaoke-pro';
+    handleSelectSubtitlePreset(targetSubPreset);
   };
 
-  const handleToggleLongVideoMode = (next: boolean) => {
-    setLongVideoEnabled(next);
-    if (next) {
-      setGamingEnabled(false);
-      if (longVideoSmartCropMode === 'multiple_speakers') {
-        setFramingMode('split_screen');
-        setAspectRatio('9:16');
-      } else if (longVideoSmartCropMode !== 'manual') {
-        setFramingMode('smart_layout');
-        setAspectRatio('9:16');
-      }
-      const opt = LONG_VIDEO_DURATION_OPTIONS.find(
-        (d) => d.id === longVideoDurationPreset
+  const handleUploadCustomMusic = async (file: File) => {
+    setUploadingMusic(true);
+    setError(null);
+    try {
+      const uploaded = await api.projects.uploadMusic(projectId, file);
+      setTalkingConfig((prev) => ({
+        ...prev,
+        backgroundMusic: {
+          ...prev.backgroundMusic,
+          enabled: true,
+          customRelativePath: uploaded.relativePath,
+          customFilename: uploaded.filename,
+        },
+      }));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar música de fundo.'
       );
-      if (opt) {
-        setMinDurationSec(opt.min);
-        setMaxDurationSec(opt.max);
-      }
-      const longRecipe = BUILTIN_RECIPES.find((r) => r.id === 'clip-long');
-      if (longRecipe) {
-        setSelectedRecipeId(longRecipe.id);
-        setSelectedRecipeName(longRecipe.name);
-      }
+    } finally {
+      setUploadingMusic(false);
     }
   };
 
@@ -671,16 +735,6 @@ export function ProjectWorkspace({
       setMinDurationSec(opt.min);
       setMaxDurationSec(opt.max);
     }
-  };
-
-  const handleToggleLongVideoCategory = (cat: LongVideoMomentCategory) => {
-    setLongVideoCategories((prev) => {
-      if (prev.includes(cat)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((item) => item !== cat);
-      }
-      return [...prev, cat];
-    });
   };
 
   const handleGamingDurationChange = (preset: GamingDurationPreset) => {
@@ -726,6 +780,10 @@ export function ProjectWorkspace({
       description: `${config.aspectRatio} · ${FRAMING_LABELS[config.framingMode]} · ${config.minDurationSec}–${config.maxDurationSec}s`,
       tag: 'Personalizada',
       builtin: false,
+      talkingEdit:
+        !gamingEnabled && !longVideoEnabled && talkingEditEnabled
+          ? talkingConfig
+          : undefined,
       config,
     };
     setCustomRecipes((prev) => {
@@ -839,9 +897,17 @@ export function ProjectWorkspace({
           : longVideoSmartCropMode === 'manual'
             ? framingMode
             : 'smart_layout'
-        : framingMode;
+        : talkingEditEnabled
+          ? talkingConfig.smartLayoutMode === 'multiple_speakers'
+            ? 'split_screen'
+            : talkingConfig.smartLayoutMode === 'manual'
+              ? framingMode
+              : 'smart_layout'
+          : framingMode;
     try {
       setClipCategoryFilter('all');
+      const isTalkingMode =
+        !gamingEnabled && !longVideoEnabled && talkingEditEnabled;
       const { job } = await api.projects.process(projectId, {
         targetClips,
         minDurationSec,
@@ -872,6 +938,7 @@ export function ProjectWorkspace({
                 generateTitles: longVideoGenerateTitles,
               }
             : undefined,
+        talkingEdit: isTalkingMode ? talkingConfig : undefined,
         autoHook: {
           enabled: autoHookEnabled,
           styleId: autoHookStyleId,
@@ -894,8 +961,11 @@ export function ProjectWorkspace({
           captionTranslation: captionTranslation && captionsEnabled && Boolean(media?.hasAudio),
           captionTranslationLanguage,
         },
-        aspectRatio:
-          effectiveFraming === 'split_screen' || effectiveFraming === 'smart_layout'
+        aspectRatio: isTalkingMode
+          ? effectiveFraming === 'split_screen'
+            ? '9:16'
+            : aspectRatio
+          : effectiveFraming === 'split_screen' || effectiveFraming === 'smart_layout'
             ? '9:16'
             : aspectRatio,
         framingMode: effectiveFraming,
@@ -1132,7 +1202,8 @@ export function ProjectWorkspace({
     SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
 
   const effectiveAspectRatio: AspectRatio =
-    framingMode === 'split_screen' || framingMode === 'smart_layout'
+    framingMode === 'split_screen' ||
+    (framingMode === 'smart_layout' && !talkingEditEnabled)
       ? '9:16'
       : aspectRatio;
 
@@ -1147,6 +1218,44 @@ export function ProjectWorkspace({
         ? '2K'
         : `${media.height}p`
     : '';
+
+  const renderMomentsPromptField = (extraClassName = '') => (
+    <div className={`space-y-2 pt-1 ${extraClassName}`}>
+      <div className="flex items-center justify-between gap-3 text-xs">
+        <label
+          htmlFor="moments-prompt-input"
+          className="font-medium text-zinc-300"
+        >
+          Momentos para incluir (opcional)
+        </label>
+        <button
+          type="button"
+          onClick={() => setShowPromptTip((prev) => !prev)}
+          className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+        >
+          <span>Como descrever</span>
+          <Info className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {showPromptTip && (
+        <p className="rounded-lg border border-zinc-800 bg-[#0D0D10] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
+          Descreva os momentos, temas, emoções ou palavras-chave para priorizar nos cortes (ex.: &ldquo;compile todos os momentos mais engraçados&rdquo;, &ldquo;partes mais polêmicas&rdquo;, &ldquo;quando falam sobre inteligência artificial&rdquo;).
+        </p>
+      )}
+
+      <input
+        id="moments-prompt-input"
+        type="text"
+        maxLength={300}
+        disabled={isJobRunning}
+        value={momentsPrompt}
+        onChange={(e) => setMomentsPrompt(e.target.value)}
+        placeholder="Exemplo: compile todos os momentos mais engraçados"
+        className="w-full rounded-xl border border-zinc-700/70 bg-[#1C1C1F] px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none disabled:opacity-60"
+      />
+    </div>
+  );
 
   if (loading) {
     return (
@@ -1536,11 +1645,17 @@ export function ProjectWorkspace({
                   <div className="flex items-center gap-3 min-w-0">
                     <div
                       className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white ${
-                        gamingEnabled ? 'bg-emerald-600' : 'bg-blue-600'
+                        gamingEnabled
+                          ? 'bg-emerald-600'
+                          : talkingEditEnabled && !longVideoEnabled
+                            ? 'bg-indigo-600'
+                            : 'bg-blue-600'
                       }`}
                     >
                       {gamingEnabled ? (
                         <Gamepad2 className="h-4 w-4" />
+                      ) : talkingEditEnabled && !longVideoEnabled ? (
+                        <Mic className="h-4 w-4" />
                       ) : (
                         <LayoutGrid className="h-4 w-4" />
                       )}
@@ -1606,17 +1721,11 @@ export function ProjectWorkspace({
 
               {recipeOpen && (
                 <div className="space-y-6">
-                  {/* Clip Long Video Universal Configuration Section */}
-                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
-                    <div className="flex items-center justify-between gap-3">
+                  {/* Clip Long Video Universal Configuration Section (only when Clip Long Video recipe is selected) */}
+                  {longVideoEnabled && !gamingEnabled && (
+                    <div className="space-y-4 border-t border-zinc-800/80 pt-5">
                       <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            longVideoEnabled && !gamingEnabled
-                              ? 'border-blue-500/60 bg-blue-600 text-white'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-blue-500/60 bg-blue-600 text-white">
                           <Sparkles className="h-4 w-4" />
                         </div>
                         <div>
@@ -1628,15 +1737,7 @@ export function ProjectWorkspace({
                           </span>
                         </div>
                       </div>
-                      <SwitchToggle
-                        checked={longVideoEnabled && !gamingEnabled}
-                        disabled={isJobRunning}
-                        onChange={handleToggleLongVideoMode}
-                        label="Ativar Clip Long Video"
-                      />
-                    </div>
 
-                    {longVideoEnabled && !gamingEnabled && (
                       <div className="space-y-5 pl-0 sm:pl-11 pt-1">
                         {/* Duration Presets & Auto Mode */}
                         <div className="space-y-2">
@@ -1753,32 +1854,8 @@ export function ProjectWorkspace({
                           </div>
                         </div>
 
-                        {/* Universal Categories Multi-Select */}
-                        <div className="space-y-2">
-                          <span className="block text-xs font-medium text-zinc-300">
-                            Tipos de momentos prioritários
-                          </span>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {LONG_VIDEO_CATEGORIES.map((cat) => {
-                              const active = longVideoCategories.includes(cat.id);
-                              return (
-                                <button
-                                  key={cat.id}
-                                  type="button"
-                                  disabled={isJobRunning}
-                                  onClick={() => handleToggleLongVideoCategory(cat.id)}
-                                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                                    active
-                                      ? 'border-blue-500/70 bg-blue-500/15 text-blue-200'
-                                      : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-                                  }`}
-                                >
-                                  {cat.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                        {/* Moments to include prompt */}
+                        {renderMomentsPromptField()}
 
                         {/* Generate 3 Title Suggestions Toggle */}
                         <div className="flex items-center justify-between gap-3 pt-1">
@@ -1798,20 +1875,14 @@ export function ProjectWorkspace({
                           />
                         </div>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
-                  {/* Gaming Clipper Configuration Section */}
-                  <div className="space-y-4 border-t border-zinc-800/80 pt-5">
-                    <div className="flex items-center justify-between gap-3">
+                  {/* Gaming Clipper Configuration Section (only when Gaming recipe is selected) */}
+                  {gamingEnabled && (
+                    <div className="space-y-4 border-t border-zinc-800/80 pt-5">
                       <div className="flex items-center gap-3">
-                        <div
-                          className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
-                            gamingEnabled
-                              ? 'border-emerald-500/60 bg-emerald-600 text-white'
-                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
-                          }`}
-                        >
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-emerald-500/60 bg-emerald-600 text-white">
                           <Gamepad2 className="h-4 w-4" />
                         </div>
                         <div>
@@ -1823,15 +1894,7 @@ export function ProjectWorkspace({
                           </span>
                         </div>
                       </div>
-                      <SwitchToggle
-                        checked={gamingEnabled}
-                        disabled={isJobRunning}
-                        onChange={handleToggleGamingMode}
-                        label="Ativar Gaming Clipper"
-                      />
-                    </div>
 
-                    {gamingEnabled && (
                       <div className="space-y-5 pl-0 sm:pl-11 pt-1">
                         {/* Gaming Duration Presets */}
                         <div className="space-y-2">
@@ -1968,6 +2031,9 @@ export function ProjectWorkspace({
                           </div>
                         </div>
 
+                        {/* Moments to include prompt */}
+                        {renderMomentsPromptField()}
+
                         {/* Auto Dynamic Switcher Toggle */}
                         <div className="flex items-center justify-between gap-3 pt-1">
                           <div>
@@ -1986,8 +2052,719 @@ export function ProjectWorkspace({
                           />
                         </div>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
+
+                  {/* Auto-Edit Talking Videos Configuration Section (only when Auto-Edit recipe is selected) */}
+                  {talkingEditEnabled && !gamingEnabled && !longVideoEnabled && (
+                    <div className="space-y-4 border-t border-zinc-800/80 pt-5">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-indigo-500/60 bg-indigo-600 text-white">
+                          <Mic className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <span className="block text-sm font-medium text-zinc-100">
+                            Auto-Edit Talking Videos
+                          </span>
+                          <span className="block text-xs text-zinc-400">
+                            Cortes de silêncio e vícios, zoom facial, B-Roll, áudio de estúdio, música e hooks
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-5 pl-0 sm:pl-11 pt-1">
+                        {/* Clean / Dynamic / Viral Presets */}
+                        <div className="space-y-2">
+                          <span className="block text-xs font-medium text-zinc-300">
+                            Modo rápido de edição
+                          </span>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            {(
+                              [
+                                {
+                                  id: 'clean',
+                                  title: 'Clean',
+                                  desc: 'Cortes leves, voz limpa e visual discreto',
+                                },
+                                {
+                                  id: 'dynamic',
+                                  title: 'Dynamic',
+                                  desc: 'Equilíbrio de cortes, zoom, B-Roll e gráficos',
+                                },
+                                {
+                                  id: 'viral',
+                                  title: 'Viral',
+                                  desc: 'Ritmo ágil, hooks, música, zoom e destaque máximo',
+                                },
+                              ] as const
+                            ).map((item) => {
+                              const active = talkingConfig.preset === item.id;
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleSelectTalkingPreset(item.id)}
+                                  className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
+                                    active
+                                      ? 'border-white bg-[#232329]'
+                                      : 'border-zinc-800 bg-[#09090B] hover:border-zinc-700'
+                                  }`}
+                                >
+                                  <span className="block text-xs font-semibold text-zinc-100">
+                                    {item.title}
+                                  </span>
+                                  <span className="mt-1 block text-[11px] leading-snug text-zinc-400">
+                                    {item.desc}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Smart Cuts & Filler Removal */}
+                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-xl border border-zinc-800/80 bg-[#09090B] p-4 text-xs">
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-zinc-200">
+                                Smart Cuts (Silêncios e pausas)
+                              </span>
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.smartCuts.enabled}
+                                disabled={isJobRunning}
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    smartCuts: {
+                                      ...prev.smartCuts,
+                                      enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-4 w-4 rounded accent-white"
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="space-y-1 text-[11px] text-zinc-400">
+                                <span className="block">Remoção</span>
+                                <select
+                                  value={talkingConfig.smartCuts.mode}
+                                  disabled={isJobRunning || !talkingConfig.smartCuts.enabled}
+                                  onChange={(e) =>
+                                    setTalkingConfig((prev) => ({
+                                      ...prev,
+                                      smartCuts: {
+                                        ...prev.smartCuts,
+                                        mode: e.target.value as SmartCutIntensity,
+                                      },
+                                    }))
+                                  }
+                                  className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-xs text-zinc-100"
+                                >
+                                  <option value="light">Leve</option>
+                                  <option value="balanced">Equilibrada</option>
+                                  <option value="aggressive">Agressiva</option>
+                                  <option value="manual">Manual (revisar)</option>
+                                </select>
+                              </label>
+                              <label className="space-y-1 text-[11px] text-zinc-400">
+                                <span className="block">Silêncio mín. (s)</span>
+                                <input
+                                  type="number"
+                                  min={0.2}
+                                  max={2.5}
+                                  step={0.05}
+                                  disabled={isJobRunning || !talkingConfig.smartCuts.enabled}
+                                  value={talkingConfig.smartCuts.minSilenceSec}
+                                  onChange={(e) =>
+                                    setTalkingConfig((prev) => ({
+                                      ...prev,
+                                      smartCuts: {
+                                        ...prev.smartCuts,
+                                        minSilenceSec: Math.max(
+                                          0.2,
+                                          Math.min(2.5, Number(e.target.value) || 0.55)
+                                        ),
+                                      },
+                                    }))
+                                  }
+                                  className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2.5 py-1.5 font-mono text-xs text-zinc-100 tabular-nums"
+                                />
+                              </label>
+                            </div>
+                            <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.smartCuts.softTransitions}
+                                disabled={isJobRunning || !talkingConfig.smartCuts.enabled}
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    smartCuts: {
+                                      ...prev.smartCuts,
+                                      softTransitions: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 rounded accent-white"
+                              />
+                              <span>Transições suaves entre cortes</span>
+                            </label>
+                          </div>
+
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-zinc-200">
+                                Vícios de linguagem e repetições
+                              </span>
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.fillerRemoval.enabled}
+                                disabled={isJobRunning}
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    fillerRemoval: {
+                                      ...prev.fillerRemoval,
+                                      enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-4 w-4 rounded accent-white"
+                              />
+                            </div>
+                            <p className="text-[11px] leading-relaxed text-zinc-400">
+                              Identifica &ldquo;ééé&rdquo;, &ldquo;tipo&rdquo;, &ldquo;um&rdquo;, &ldquo;uh&rdquo; e repetições preservando palavras úteis ao sentido da frase.
+                            </p>
+                            <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.fillerRemoval.autoApproveSafe}
+                                disabled={
+                                  isJobRunning || !talkingConfig.fillerRemoval.enabled
+                                }
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    fillerRemoval: {
+                                      ...prev.fillerRemoval,
+                                      autoApproveSafe: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-3.5 w-3.5 rounded accent-white"
+                              />
+                              <span>Remover automaticamente vícios seguros</span>
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* Layout, Zoom, B-Roll, Graphics, Hooks */}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 text-xs">
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Proporção
+                            </span>
+                            <select
+                              value={aspectRatio}
+                              disabled={isJobRunning}
+                              onChange={(e) => {
+                                const nextRatio = e.target.value as AspectRatio;
+                                setAspectRatio(nextRatio);
+                                if (nextRatio !== '9:16' && framingMode === 'split_screen') {
+                                  setFramingMode('smart_layout');
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    smartLayoutMode: 'active_speaker',
+                                  }));
+                                }
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="9:16">Vertical (9:16)</option>
+                              <option value="16:9">Horizontal (16:9)</option>
+                              <option value="1:1">Quadrado (1:1)</option>
+                            </select>
+                          </label>
+
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Smart Layout
+                            </span>
+                            <select
+                              value={talkingConfig.smartLayoutMode}
+                              disabled={isJobRunning}
+                              onChange={(e) => {
+                                const mode = e.target.value as SmartCropMode;
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  smartLayoutMode: mode,
+                                }));
+                                if (mode === 'multiple_speakers') {
+                                  setFramingMode('split_screen');
+                                  setAspectRatio('9:16');
+                                } else if (mode === 'manual') {
+                                  setFramingMode('center');
+                                } else {
+                                  setFramingMode('smart_layout');
+                                }
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="smart_dynamic">Smart Dynamic</option>
+                              <option value="single_speaker">Uma pessoa</option>
+                              <option value="active_speaker">Falante ativo</option>
+                              <option value="multiple_speakers">Dividido (9:16)</option>
+                              <option value="manual">Manual</option>
+                            </select>
+                          </label>
+
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Smart Zoom
+                            </span>
+                            <select
+                              value={
+                                talkingConfig.smartZoom.enabled
+                                  ? talkingConfig.smartZoom.intensity
+                                  : 'off'
+                              }
+                              disabled={isJobRunning}
+                              onChange={(e) => {
+                                const val = e.target.value as SmartZoomIntensity;
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  smartZoom: {
+                                    enabled: val !== 'off',
+                                    intensity: val,
+                                  },
+                                }));
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="off">Desativado</option>
+                              <option value="light">Leve</option>
+                              <option value="medium">Médio</option>
+                              <option value="strong">Forte</option>
+                              <option value="dynamic">Dinâmico</option>
+                            </select>
+                          </label>
+
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Auto B-Roll
+                            </span>
+                            <select
+                              value={talkingConfig.broll.mode}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  broll: {
+                                    mode: e.target.value as BRollSuggestionMode,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="auto">Automático</option>
+                              <option value="suggested">Sugerido (revisar)</option>
+                              <option value="manual">Apenas manual</option>
+                              <option value="none">Desativado</option>
+                            </select>
+                          </label>
+                        </div>
+
+                        {/* Graphics & Hook Generator */}
+                        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-zinc-300">
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={talkingConfig.smartGraphics.enabled}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  smartGraphics: { enabled: e.target.checked },
+                                }))
+                              }
+                              className="h-3.5 w-3.5 rounded accent-white"
+                            />
+                            <span>Smart Graphics (estatísticas e palavras-chave)</span>
+                          </label>
+
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={talkingConfig.hookGenerator.enabled}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  hookGenerator: {
+                                    ...prev.hookGenerator,
+                                    enabled: e.target.checked,
+                                  },
+                                }))
+                              }
+                              className="h-3.5 w-3.5 rounded accent-white"
+                            />
+                            <span>Gerar 3 ganchos de abertura</span>
+                          </label>
+
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={talkingConfig.hookGenerator.animatedIntro}
+                              disabled={
+                                isJobRunning || !talkingConfig.hookGenerator.enabled
+                              }
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  hookGenerator: {
+                                    ...prev.hookGenerator,
+                                    animatedIntro: e.target.checked,
+                                  },
+                                }))
+                              }
+                              className="h-3.5 w-3.5 rounded accent-white"
+                            />
+                            <span>Intro animada no gancho</span>
+                          </label>
+                        </div>
+
+                        {/* Audio Enhancement + Music */}
+                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-xl border border-zinc-800/80 bg-[#09090B] p-4 text-xs">
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between">
+                              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                                <Volume2 className="h-3.5 w-3.5 text-zinc-400" />
+                                Aprimoramento de áudio
+                              </span>
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.audioEnhancement.enabled}
+                                disabled={isJobRunning || !media.hasAudio}
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    audioEnhancement: {
+                                      ...prev.audioEnhancement,
+                                      enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-4 w-4 rounded accent-white"
+                              />
+                            </div>
+
+                            <select
+                              value={talkingConfig.audioEnhancement.preset}
+                              disabled={
+                                isJobRunning ||
+                                !media.hasAudio ||
+                                !talkingConfig.audioEnhancement.enabled
+                              }
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  audioEnhancement: resolveClientAudioPreset(
+                                    e.target.value as AudioEnhancementPreset,
+                                    prev.audioEnhancement.enabled
+                                  ),
+                                }))
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-xs text-zinc-100"
+                            >
+                              {(
+                                Object.keys(AUDIO_PRESET_LABELS) as AudioEnhancementPreset[]
+                              ).map((key) => (
+                                <option key={key} value={key}>
+                                  {AUDIO_PRESET_LABELS[key]}
+                                </option>
+                              ))}
+                            </select>
+
+                            <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11px] text-zinc-300">
+                              {(
+                                [
+                                  ['noiseReduction', 'Reduzir ruído'],
+                                  ['hissReduction', 'Chiado'],
+                                  ['normalize', 'Normalizar'],
+                                  ['compression', 'Compressor'],
+                                  ['voiceEq', 'EQ de voz'],
+                                ] as const
+                              ).map(([field, label]) => (
+                                <label
+                                  key={field}
+                                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={talkingConfig.audioEnhancement[field]}
+                                    disabled={
+                                      isJobRunning ||
+                                      !media.hasAudio ||
+                                      !talkingConfig.audioEnhancement.enabled
+                                    }
+                                    onChange={(e) =>
+                                      setTalkingConfig((prev) => ({
+                                        ...prev,
+                                        audioEnhancement: {
+                                          ...prev.audioEnhancement,
+                                          [field]: e.target.checked,
+                                        },
+                                      }))
+                                    }
+                                    className="h-3.5 w-3.5 rounded accent-white"
+                                  />
+                                  <span>{label}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between">
+                              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                                <Music className="h-3.5 w-3.5 text-zinc-400" />
+                                Música de fundo
+                              </span>
+                              <input
+                                type="checkbox"
+                                checked={talkingConfig.backgroundMusic.enabled}
+                                disabled={isJobRunning || !media.hasAudio}
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    backgroundMusic: {
+                                      ...prev.backgroundMusic,
+                                      enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="h-4 w-4 rounded accent-white"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={talkingConfig.backgroundMusic.trackId}
+                                disabled={
+                                  isJobRunning ||
+                                  !media.hasAudio ||
+                                  !talkingConfig.backgroundMusic.enabled
+                                }
+                                onChange={(e) =>
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    backgroundMusic: {
+                                      ...prev.backgroundMusic,
+                                      trackId: e.target.value,
+                                      customRelativePath: undefined,
+                                      customFilename: undefined,
+                                    },
+                                  }))
+                                }
+                                className="flex-1 rounded-lg border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-xs text-zinc-100"
+                              >
+                                {(musicTracks.length > 0
+                                  ? musicTracks
+                                  : [
+                                      {
+                                        id: 'lofi-chill',
+                                        name: 'Lo-Fi Estúdio',
+                                        mood: 'Calmo',
+                                        bpm: 78,
+                                        durationSec: 45,
+                                        license: 'Royalty-Free',
+                                      },
+                                    ]
+                                ).map((track) => (
+                                  <option key={track.id} value={track.id}>
+                                    {track.name} · {track.mood}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <input
+                                ref={musicUploadRef}
+                                type="file"
+                                accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) void handleUploadCustomMusic(f);
+                                  e.target.value = '';
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={uploadingMusic || isJobRunning || !media.hasAudio}
+                                onClick={() => musicUploadRef.current?.click()}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#141416] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                              >
+                                <Upload className="h-3 w-3" />
+                                {uploadingMusic ? 'Enviando...' : 'Enviar áudio'}
+                              </button>
+                            </div>
+
+                            {talkingConfig.backgroundMusic.customFilename && (
+                              <p className="text-[11px] text-emerald-400 truncate">
+                                Faixa personalizada: {talkingConfig.backgroundMusic.customFilename}
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] text-zinc-300">
+                              <label className="flex items-center gap-2 flex-1 min-w-[140px]">
+                                <span>Vol.</span>
+                                <input
+                                  type="range"
+                                  min={0.03}
+                                  max={0.35}
+                                  step={0.01}
+                                  disabled={
+                                    isJobRunning || !talkingConfig.backgroundMusic.enabled
+                                  }
+                                  value={talkingConfig.backgroundMusic.volume}
+                                  onChange={(e) =>
+                                    setTalkingConfig((prev) => ({
+                                      ...prev,
+                                      backgroundMusic: {
+                                        ...prev.backgroundMusic,
+                                        volume: Number(e.target.value),
+                                      },
+                                    }))
+                                  }
+                                  className="flex-1 accent-white"
+                                />
+                                <span className="font-mono tabular-nums w-8 text-right">
+                                  {Math.round(talkingConfig.backgroundMusic.volume * 100)}%
+                                </span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={talkingConfig.backgroundMusic.autoDucking}
+                                  disabled={
+                                    isJobRunning || !talkingConfig.backgroundMusic.enabled
+                                  }
+                                  onChange={(e) =>
+                                    setTalkingConfig((prev) => ({
+                                      ...prev,
+                                      backgroundMusic: {
+                                        ...prev.backgroundMusic,
+                                        autoDucking: e.target.checked,
+                                      },
+                                    }))
+                                  }
+                                  className="h-3.5 w-3.5 rounded accent-white"
+                                />
+                                <span>Auto-ducking na fala</span>
+                              </label>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Color Preset & Export Settings */}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Cor e iluminação
+                            </span>
+                            <select
+                              value={
+                                talkingConfig.videoEnhancement.enabled
+                                  ? talkingConfig.videoEnhancement.preset
+                                  : 'off'
+                              }
+                              disabled={isJobRunning}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === 'off') {
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    videoEnhancement: {
+                                      ...prev.videoEnhancement,
+                                      enabled: false,
+                                    },
+                                  }));
+                                } else {
+                                  setTalkingConfig((prev) => ({
+                                    ...prev,
+                                    videoEnhancement: resolveClientColorPreset(
+                                      val as ColorEnhancementPreset,
+                                      true
+                                    ),
+                                  }));
+                                }
+                              }}
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="off">Original (sem filtro)</option>
+                              {(
+                                Object.keys(COLOR_PRESET_LABELS) as ColorEnhancementPreset[]
+                              ).map((key) => (
+                                <option key={key} value={key}>
+                                  {COLOR_PRESET_LABELS[key]}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Resolução de exportação
+                            </span>
+                            <select
+                              value={talkingConfig.exportSettings.resolution}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  exportSettings: {
+                                    ...prev.exportSettings,
+                                    resolution: e.target.value as TalkingExportResolution,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="720p">720p (HD)</option>
+                              <option value="1080p">1080p (Full HD)</option>
+                              <option value="4k">4K (Ultra HD)</option>
+                            </select>
+                          </label>
+
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-medium text-zinc-400">
+                              Codec de vídeo
+                            </span>
+                            <select
+                              value={talkingConfig.exportSettings.codec}
+                              disabled={isJobRunning}
+                              onChange={(e) =>
+                                setTalkingConfig((prev) => ({
+                                  ...prev,
+                                  exportSettings: {
+                                    ...prev.exportSettings,
+                                    codec: e.target.value as TalkingExportCodec,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-100"
+                            >
+                              <option value="h264">H.264 (MP4 compatível)</option>
+                              <option value="h265">H.265 / HEVC</option>
+                            </select>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Clipping Section */}
                   <div className="space-y-3.5 border-t border-zinc-800/80 pt-5">
@@ -2068,41 +2845,10 @@ export function ProjectWorkspace({
                       </label>
                     </div>
 
-                    <div className="space-y-2 pl-0 sm:pl-11 pt-1">
-                      <div className="flex items-center justify-between gap-3 text-xs">
-                        <label
-                          htmlFor="moments-prompt-input"
-                          className="font-medium text-zinc-300"
-                        >
-                          Momentos para incluir (opcional)
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setShowPromptTip((prev) => !prev)}
-                          className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors"
-                        >
-                          <span>Como descrever</span>
-                          <Info className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-
-                      {showPromptTip && (
-                        <p className="rounded-lg border border-zinc-800 bg-[#0D0D10] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
-                          Informe palavras-chave, temas ou reações para priorizar na escolha dos cortes (ex.: &ldquo;quando falam sobre inteligência artificial&rdquo;, &ldquo;revelação final&rdquo;, &ldquo;dica prática&rdquo;).
-                        </p>
-                      )}
-
-                      <input
-                        id="moments-prompt-input"
-                        type="text"
-                        maxLength={300}
-                        disabled={isJobRunning}
-                        value={momentsPrompt}
-                        onChange={(e) => setMomentsPrompt(e.target.value)}
-                        placeholder="Exemplo: encontre os momentos em que alguém explicou o ponto principal ou reagiu"
-                        className="w-full rounded-xl border border-zinc-800 bg-[#1C1C1F] px-3.5 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-60"
-                      />
-                    </div>
+                    {!longVideoEnabled &&
+                      !gamingEnabled &&
+                      !talkingEditEnabled &&
+                      renderMomentsPromptField('pl-0 sm:pl-11')}
                   </div>
 
                   {/* Captions Section */}
@@ -2127,70 +2873,99 @@ export function ProjectWorkspace({
 
                     {captionsEnabled && media.hasAudio && (
                       <div className="space-y-4 pl-0 sm:pl-11">
-                        {/* Visual Subtitle Preset Cards */}
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                          {SUBTITLE_PRESETS.map((preset) => {
-                            const selected = preset.id === presetId;
-                            const samplePrimary = preset.style.uppercase
-                              ? 'PARA'
-                              : 'Para';
-                            const sampleHighlight = preset.style.uppercase
-                              ? 'COMEÇAR'
-                              : 'começar';
-
-                            return (
+                        {/* Visual Subtitle Preset Carousel */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-medium text-zinc-400">
+                              Estilo das legendas
+                            </span>
+                            <div className="flex items-center gap-1.5">
                               <button
-                                key={preset.id}
                                 type="button"
-                                disabled={isJobRunning}
-                                onClick={() => handleSelectSubtitlePreset(preset.id)}
-                                className="group text-left space-y-1.5 focus:outline-none"
+                                onClick={() => scrollSubtitleCarousel('left')}
+                                aria-label="Estilos anteriores"
+                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors"
                               >
-                                <div
-                                  className={`relative flex h-24 items-center justify-center rounded-xl p-3 transition-colors ${
-                                    selected
-                                      ? 'border-2 border-white bg-[#242429]'
-                                      : 'border border-zinc-800 bg-[#1C1C1F] group-hover:border-zinc-700'
-                                  }`}
+                                <ChevronLeft className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => scrollSubtitleCarousel('right')}
+                                aria-label="Próximos estilos"
+                                className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-zinc-700 hover:text-white transition-colors"
+                              >
+                                <ChevronRight className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div
+                            ref={subtitleCarouselRef}
+                            className="flex gap-3 overflow-x-auto scroll-smooth snap-x snap-mandatory pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                          >
+                            {SUBTITLE_PRESETS.map((preset) => {
+                              const selected = preset.id === presetId;
+                              const samplePrimary = preset.style.uppercase
+                                ? 'PARA'
+                                : 'Para';
+                              const sampleHighlight = preset.style.uppercase
+                                ? 'COMEÇAR'
+                                : 'começar';
+
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  disabled={isJobRunning}
+                                  onClick={() => handleSelectSubtitlePreset(preset.id)}
+                                  className="group w-36 shrink-0 snap-start text-left space-y-1.5 focus:outline-none"
                                 >
-                                  {selected && (
-                                    <span className="absolute top-2 left-2 rounded bg-zinc-900/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
-                                      Selecionado
-                                    </span>
-                                  )}
-                                  <span
-                                    className="text-center text-sm font-bold leading-tight tracking-tight"
-                                    style={{
-                                      color: preset.style.primaryColor,
-                                      backgroundColor: preset.style.backgroundBox
-                                        ? preset.style.backgroundColor
-                                        : 'transparent',
-                                      padding: preset.style.backgroundBox
-                                        ? '3px 7px'
-                                        : '0',
-                                      borderRadius: preset.style.backgroundBox
-                                        ? '4px'
-                                        : '0',
-                                    }}
+                                  <div
+                                    className={`relative flex h-24 items-center justify-center rounded-xl p-3 transition-colors ${
+                                      selected
+                                        ? 'border-2 border-white bg-[#242429]'
+                                        : 'border border-zinc-800 bg-[#1C1C1F] group-hover:border-zinc-700'
+                                    }`}
                                   >
-                                    {samplePrimary}{' '}
+                                    {selected && (
+                                      <span className="absolute top-2 left-2 rounded bg-zinc-900/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
+                                        Selecionado
+                                      </span>
+                                    )}
                                     <span
+                                      className="text-center text-sm font-bold leading-tight tracking-tight"
                                       style={{
-                                        color: preset.style.wordHighlight
-                                          ? preset.style.highlightColor
-                                          : preset.style.primaryColor,
+                                        color: preset.style.primaryColor,
+                                        backgroundColor: preset.style.backgroundBox
+                                          ? preset.style.backgroundColor
+                                          : 'transparent',
+                                        padding: preset.style.backgroundBox
+                                          ? '3px 7px'
+                                          : '0',
+                                        borderRadius: preset.style.backgroundBox
+                                          ? '4px'
+                                          : '0',
                                       }}
                                     >
-                                      {sampleHighlight}
+                                      {samplePrimary}{' '}
+                                      <span
+                                        style={{
+                                          color: preset.style.wordHighlight
+                                            ? preset.style.highlightColor
+                                            : preset.style.primaryColor,
+                                        }}
+                                      >
+                                        {sampleHighlight}
+                                      </span>
                                     </span>
-                                  </span>
-                                </div>
-                                <p className="text-center text-[11px] font-medium text-zinc-400 group-hover:text-zinc-200 truncate">
-                                  {preset.name}
-                                </p>
-                              </button>
-                            );
-                          })}
+                                  </div>
+                                  <p className="text-center text-[11px] font-medium text-zinc-400 group-hover:text-zinc-200 truncate">
+                                    {preset.name}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
 
                         {/* Wired Caption Fine-Tuning Row */}
@@ -2997,6 +3772,23 @@ export function ProjectWorkspace({
                         </div>
                       </>
                     )}
+                    {!gamingEnabled && !longVideoEnabled && talkingEditEnabled && (
+                      <>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Modo</span>
+                          <span className="text-indigo-300 text-right font-medium">
+                            Auto-Edit · {talkingConfig.preset.toUpperCase()}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-zinc-400">Exportação</span>
+                          <span className="font-mono text-zinc-200 text-right">
+                            {talkingConfig.exportSettings.resolution.toUpperCase()} ·{' '}
+                            {talkingConfig.exportSettings.codec.toUpperCase()}
+                          </span>
+                        </div>
+                      </>
+                    )}
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-zinc-400">Vídeo</span>
                       <span className="font-mono text-zinc-200 tabular-nums">
@@ -3031,7 +3823,9 @@ export function ProjectWorkspace({
                           ? GAMING_LAYOUT_LABELS[gamingVerticalLayout]
                           : longVideoEnabled
                             ? SMART_CROP_LABELS[longVideoSmartCropMode]
-                            : FRAMING_LABELS[framingMode]}
+                            : talkingEditEnabled
+                              ? SMART_CROP_LABELS[talkingConfig.smartLayoutMode]
+                              : FRAMING_LABELS[framingMode]}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-4">
@@ -3387,6 +4181,24 @@ export function ProjectWorkspace({
                                   <span aria-hidden="true"> · </span>
                                   <span>
                                     {SMART_CROP_LABELS[clip.longVideo.smartCropMode]}
+                                  </span>
+                                </p>
+                              )}
+
+                              {!clip.gaming && !clip.longVideo && clip.talkingEdit && (
+                                <p className="text-xs text-zinc-400 tabular-nums">
+                                  <span className="font-medium text-indigo-400">
+                                    {TALKING_TYPE_LABELS[clip.talkingEdit.talkingType]}
+                                  </span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{clip.talkingEdit.smartCuts.cutCount} cortes</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    -{clip.talkingEdit.smartCuts.savedSec.toFixed(1)}s
+                                  </span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    {clip.talkingEdit.exportSettings.resolution.toUpperCase()}
                                   </span>
                                 </p>
                               )}

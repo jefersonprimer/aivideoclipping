@@ -33,12 +33,46 @@ const CATEGORY_LEXICON: Record<GamingMomentCategory, RegExp> = {
     /\b(historia|história|segredo|dica|verdade|sabia|porque|por que|entao|então|aconteceu|aprendi|importante|explica|curiosidade)\b/i,
 };
 
+const PROMPT_STOPWORDS = new Set([
+  'todos', 'todas', 'todo', 'toda', 'momentos', 'momento', 'partes', 'parte',
+  'cortes', 'corte', 'clipes', 'clipe', 'clips', 'clip', 'compile', 'compilar',
+  'incluir', 'incluindo', 'mais', 'menos', 'muito', 'muita', 'para', 'com',
+  'sobre', 'quando', 'onde', 'como', 'que', 'dos', 'das', 'nos', 'nas', 'uma',
+  'uns', 'umas', 'esse', 'essa', 'isso', 'este', 'esta', 'all', 'the', 'and',
+  'for', 'with', 'from', 'moments', 'moment', 'hilarious', 'funny', 'best',
+]);
+
+const PROMPT_CATEGORY_INTENT: Record<GamingMomentCategory, RegExp> = {
+  clutch: /\b(clutch|virad\w*|1v\d|sobreviv\w*|final|decisiv\w*)\b/i,
+  funny: /\b(engracad\w*|engraçad\w*|hilari\w*|humor\w*|comedi\w*|risad\w*|rir|piad\w*|funny|meme\w*|fail\w*)\b/i,
+  rage: /\b(rage|raiv\w*|brav\w*|surto|grit\w*|tilt\w*|pistola)\b/i,
+  reaction: /\b(rea[cç][aã]o|rea[cç][oõ]es|react\w*|sust\w*|chocado|surpres\w*)\b/i,
+  epic: /\b([eé]pic\w*|insan\w*|mitad\w*|jogad\w*|kill\w*|headshot|ace|highlight\w*)\b/i,
+  interesting: /\b(interessant\w*|curios\w*|dica\w*|explic\w*|hist[oó]ri\w*|segred\w*)\b/i,
+};
+
 function tokenizePrompt(prompt?: string): string[] {
   return (prompt ?? '')
     .toLowerCase()
     .split(/[\s,.;:!?()]+/)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 3);
+    .filter((t) => t.length >= 3 && !PROMPT_STOPWORDS.has(t));
+}
+
+function detectPromptCategoryBoosts(
+  prompt?: string
+): Set<GamingMomentCategory> {
+  const boosted = new Set<GamingMomentCategory>();
+  const text = (prompt ?? '').trim();
+  if (!text) return boosted;
+  for (const [cat, regex] of Object.entries(PROMPT_CATEGORY_INTENT) as Array<
+    [GamingMomentCategory, RegExp]
+  >) {
+    if (regex.test(text)) {
+      boosted.add(cat);
+    }
+  }
+  return boosted;
 }
 
 export function rankGamingMoments(
@@ -57,6 +91,7 @@ export function rankGamingMoments(
       : ['clutch', 'funny', 'rage', 'reaction', 'epic', 'interesting']
   );
   const promptTokens = tokenizePrompt(options.momentsPrompt);
+  const promptBoostedCategories = detectPromptCategoryBoosts(options.momentsPrompt);
 
   const rawSignals = Array.from({ length: totalSeconds }, (_, sec) => {
     const audio = analysis.audio.events[sec] ?? {
@@ -127,7 +162,7 @@ export function rankGamingMoments(
     );
 
     // Category scoring from multimodal cues + optional transcript lexicon
-    const catScores: Record<GamingMomentCategory, number> = {
+    const rawCatScores: Record<GamingMomentCategory, number> = {
       clutch:
         curr.gameplay.motionScore * 0.42 +
         tensionToReleaseDelta * 0.85 +
@@ -161,6 +196,18 @@ export function rankGamingMoments(
         (CATEGORY_LEXICON.interesting.test(curr.segText) ? 28 : 0),
     };
 
+    const catScores = { ...rawCatScores };
+    let promptCategoryBonus = 0;
+    for (const boostedCat of promptBoostedCategories) {
+      if (rawCatScores[boostedCat] >= 12) {
+        catScores[boostedCat] = rawCatScores[boostedCat] * 1.45 + 14;
+      }
+      promptCategoryBonus = Math.max(
+        promptCategoryBonus,
+        Math.min(20, rawCatScores[boostedCat] * 0.35)
+      );
+    }
+
     // Prefer user-selected categories; fallback to highest scoring allowed category
     let bestCat: GamingMomentCategory = 'epic';
     let bestCatScore = -1;
@@ -191,7 +238,7 @@ export function rankGamingMoments(
         (curr.gameplay.flashBurst ? 12 : 0) +
         curr.facial.reactionScore * 0.18 +
         Math.min(24, bestCatScore * 0.26) +
-        Math.min(20, promptMatches * 12) +
+        Math.min(20, promptMatches * 12 + promptCategoryBonus) +
         audioClarityBonus) *
       isolatedNoisePenalty;
 

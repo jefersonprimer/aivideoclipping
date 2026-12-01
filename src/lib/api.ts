@@ -9,12 +9,15 @@ import type {
   GamingConfig,
   LongVideoConfig,
   MediaFile,
+  MusicLibraryTrack,
   ProcessingJob,
   Project,
   SmartCropMode,
   SplitScreenConfig,
   SmartLayoutConfig,
   SubtitleStyle,
+  TalkingEditClipMetadata,
+  TalkingEditConfig,
   Transcript,
   TranscriptSegment,
 } from '../types/studio';
@@ -136,6 +139,7 @@ export const api = {
         momentsPrompt?: string;
         gaming?: GamingConfig;
         longVideo?: LongVideoConfig;
+        talkingEdit?: TalkingEditConfig;
         autoHook?: AutoHookConfig;
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
@@ -148,6 +152,31 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    uploadMusic: async (
+      projectId: string,
+      file: File
+    ): Promise<{ relativePath: string; filename: string; url: string }> => {
+      const formData = new FormData();
+      formData.append('audio', file);
+      const res = await fetch(`/api/v1/projects/${projectId}/music/upload`, {
+        method: 'POST',
+        body: formData,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        relativePath?: string;
+        filename?: string;
+        url?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.relativePath) {
+        throw new Error(data.error || `Erro ao enviar música (${res.status})`);
+      }
+      return {
+        relativePath: data.relativePath,
+        filename: data.filename || file.name,
+        url: data.url || '',
+      };
+    },
     batchExportClips: async (projectId: string, clipIds?: string[]): Promise<void> => {
       const res = await fetch(`/api/v1/projects/${projectId}/clips/batch-export`, {
         method: 'POST',
@@ -231,6 +260,7 @@ export const api = {
         splitScreen?: SplitScreenConfig;
         smartLayout?: SmartLayoutConfig;
         subtitleStyle?: Partial<SubtitleStyle>;
+        talkingEdit?: Partial<TalkingEditClipMetadata>;
       }
     ) =>
       request<{ clip: Clip }>(`/api/v1/clips/${id}`, {
@@ -238,6 +268,38 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    uploadBroll: async (
+      clipId: string,
+      file: File
+    ): Promise<{
+      relativePath: string;
+      filename: string;
+      assetType: 'custom_image' | 'custom_video';
+      url: string;
+    }> => {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch(`/api/v1/clips/${clipId}/broll/upload`, {
+        method: 'POST',
+        body: formData,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        relativePath?: string;
+        filename?: string;
+        assetType?: 'custom_image' | 'custom_video';
+        url?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.relativePath) {
+        throw new Error(data.error || `Erro ao enviar B-Roll (${res.status})`);
+      }
+      return {
+        relativePath: data.relativePath,
+        filename: data.filename || file.name,
+        assetType: data.assetType || 'custom_image',
+        url: data.url || '',
+      };
+    },
     regenerateTitles: (id: string) =>
       request<{ clip: Clip }>(`/api/v1/clips/${id}/regenerate-titles`, {
         method: 'POST',
@@ -276,6 +338,10 @@ export const api = {
   media: {
     getFilmstrip: (id: string) =>
       request<{ frames: string[] }>(`/api/v1/media/${id}/filmstrip`),
+  },
+
+  music: {
+    listLibrary: () => request<{ tracks: MusicLibraryTrack[] }>('/api/v1/music/library'),
   },
 
   settings: {

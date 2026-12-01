@@ -300,8 +300,22 @@ export function generateAssContent(
         ? 0
         : 90;
   const borderStyle = style.backgroundBox ? 3 : 1;
-  const outlineWidth = style.backgroundBox ? 8 : 4;
-  const shadow = style.backgroundBox ? 0 : 2;
+  const outlineWidth =
+    typeof style.outlineWidth === 'number' && Number.isFinite(style.outlineWidth)
+      ? Math.max(0, Math.min(14, style.outlineWidth))
+      : style.backgroundBox
+        ? 8
+        : 4;
+  const shadow =
+    typeof style.shadowDepth === 'number' && Number.isFinite(style.shadowDepth)
+      ? Math.max(0, Math.min(8, style.shadowDepth))
+      : style.backgroundBox
+        ? 0
+        : 2;
+  const letterSpacing =
+    typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+      ? Math.max(-2, Math.min(12, style.letterSpacing))
+      : 0;
   const scaledFontSize =
     aspectRatio === '9:16' ? style.fontSize : Math.round(style.fontSize * 0.85);
 
@@ -349,7 +363,7 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
+Style: Default,${style.fontFamily || 'DejaVu Sans'},${scaledFontSize},${primaryAss},${highlightAss},${outlineAss},${backAss},-1,0,0,0,100,100,${letterSpacing},0,${borderStyle},${outlineWidth},${shadow},${alignment},64,64,${marginV},1
 Style: Hook,${style.fontFamily || 'DejaVu Sans'},${hookFontSize},${hookPrimary},${hookPrimary},${hookOutline},${hookBack},-1,0,0,0,100,100,0,0,${hookBorderStyle},${hookOutlineWidth},${hookShadow},${hookAlignment},72,72,${hookMarginV},1
 
 [Events]
