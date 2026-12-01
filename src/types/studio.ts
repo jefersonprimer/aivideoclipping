@@ -1397,6 +1397,208 @@ export interface AutoColorProgressEvent {
   message: string;
 }
 
+export type VoiceDubbingTranslationStyle = 'natural' | 'conversational' | 'professional';
+export type VoiceDubbingProfileId =
+  | 'cloned_authorized'
+  | 'creator_studio'
+  | 'warm_narrator'
+  | 'deep_host'
+  | 'crisp_presenter'
+  | 'soft_conversational';
+
+export type VoiceDubbingStage =
+  | 'idle'
+  | 'transcribing'
+  | 'diarizing'
+  | 'translating'
+  | 'separating_audio'
+  | 'cloning_voice'
+  | 'synthesizing'
+  | 'synchronizing'
+  | 'mixing'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface DubbedSpeakerProfile {
+  speakerId: string;
+  displayName: string;
+  segmentCount: number;
+  estimatedPitchHz: number;
+  voiceProfileId: VoiceDubbingProfileId;
+  useVoiceCloning: boolean;
+  ownerAuthorized: boolean;
+  referenceSampleRelPath?: string;
+  referenceDurationSec?: number;
+  pitchScale: number;
+  timbrePreset: 'neutral' | 'warm' | 'bright' | 'deep';
+}
+
+export interface DubbedDialogueSegment {
+  id: string;
+  sourceSegmentId: string;
+  speakerId: string;
+  startSec: number;
+  endSec: number;
+  origDurationSec: number;
+  originalText: string;
+  translatedText: string;
+  voiceProfileId: VoiceDubbingProfileId;
+  synthesizedDurationSec?: number;
+  appliedTempo?: number;
+  syncedStartSec?: number;
+  syncedEndSec?: number;
+  status: 'pending' | 'ready' | 'regenerated' | 'error';
+  error?: string;
+}
+
+export interface VoiceDubbingSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  targetLanguage: string;
+  translationStyle: VoiceDubbingTranslationStyle;
+  speakers: DubbedSpeakerProfile[];
+  segments: DubbedDialogueSegment[];
+}
+
+export interface VoiceDubbingConfig {
+  enabled: boolean;
+  originalLanguage: string;
+  detectedLanguage?: string;
+  targetLanguage: string;
+  voiceProfile: VoiceDubbingProfileId;
+  voiceCloning: boolean;
+  ownerConsentGranted: boolean;
+  ownerConsentAttestation?: string;
+  ownerConsentGrantedAt?: string;
+  translationStyle: VoiceDubbingTranslationStyle;
+  preserveBackgroundMusic: boolean;
+  preserveOriginalAudio: boolean;
+  originalAudioMixLevel: number;
+  autoDuckMusic: boolean;
+  providerId?: string;
+  resolvedProvider?: string;
+  speakers: DubbedSpeakerProfile[];
+  segments: DubbedDialogueSegment[];
+  draftSegments?: DubbedDialogueSegment[];
+  hasPendingDraft?: boolean;
+  undoStack: VoiceDubbingSnapshot[];
+  redoStack: VoiceDubbingSnapshot[];
+  previewAudioRelPath?: string;
+  previewMusicBedRelPath?: string;
+  cacheHash?: string;
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: VoiceDubbingStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  error?: string;
+}
+
+export interface VoiceDubbingProgressEvent {
+  clipId: string;
+  status: VoiceDubbingConfig['status'];
+  stage: VoiceDubbingStage;
+  progressPct: number;
+  message: string;
+  provider?: string;
+}
+
+export type CaptionTranslationStyle = 'natural' | 'casual' | 'professional';
+export type CaptionTranslationStage =
+  | 'idle'
+  | 'detecting_language'
+  | 'translating'
+  | 'aligning'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface TranslatedCaptionSegment {
+  id: string;
+  sourceSegmentId: string;
+  start: number;
+  end: number;
+  speaker?: string;
+  originalText: string;
+  translatedText: string;
+  words: TranscriptWord[];
+  emojis?: SubtitleEmojiItem[];
+  editedManually?: boolean;
+}
+
+export interface CaptionTranslationSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  targetLanguage: string;
+  translationStyle: CaptionTranslationStyle;
+  segments: TranslatedCaptionSegment[];
+}
+
+export interface CaptionTranslationConfig {
+  enabled: boolean;
+  originalLanguage: string;
+  detectedLanguage?: string;
+  autoDetectLanguage: boolean;
+  targetLanguage: string;
+  translationStyle: CaptionTranslationStyle;
+  preserveCaptionStyle: boolean;
+  sideBySideView: boolean;
+  providerId?: string;
+  resolvedProvider?: string;
+  segments: TranslatedCaptionSegment[];
+  draftSegments?: TranslatedCaptionSegment[];
+  hasPendingDraft?: boolean;
+  originalSegmentsSnapshot: TranscriptSegment[];
+  undoStack: CaptionTranslationSnapshot[];
+  redoStack: CaptionTranslationSnapshot[];
+  status: 'idle' | 'processing' | 'ready' | 'cancelled' | 'error';
+  progressPct?: number;
+  progressStage?: CaptionTranslationStage;
+  progressMessage?: string;
+  lastGeneratedAt?: string;
+  error?: string;
+}
+
+export interface CaptionTranslationProgressEvent {
+  clipId: string;
+  status: CaptionTranslationConfig['status'];
+  stage: CaptionTranslationStage;
+  progressPct: number;
+  message: string;
+  provider?: string;
+}
+
+export interface ClipLocalizedVersion {
+  language: string;
+  updatedAt: string;
+  voiceDubbing?: {
+    enabled: boolean;
+    originalLanguage: string;
+    targetLanguage: string;
+    voiceProfile: VoiceDubbingProfileId;
+    voiceCloning: boolean;
+    translationStyle: VoiceDubbingTranslationStyle;
+    preserveBackgroundMusic: boolean;
+    preserveOriginalAudio: boolean;
+    originalAudioMixLevel: number;
+    speakers: DubbedSpeakerProfile[];
+    segments: DubbedDialogueSegment[];
+    previewAudioRelPath?: string;
+    cacheHash?: string;
+  };
+  captionTranslation?: {
+    enabled: boolean;
+    originalLanguage: string;
+    targetLanguage: string;
+    translationStyle: CaptionTranslationStyle;
+    preserveCaptionStyle: boolean;
+    segments: TranslatedCaptionSegment[];
+  };
+}
+
 export interface EnhancementOptions {
   motionGraphics: boolean;
   aiEmojis: boolean;
@@ -1530,6 +1732,9 @@ export interface Clip {
   autoZoom?: AutoZoomConfig;
   autoTransitions?: AutoTransitionConfig;
   autoColor?: AutoColorConfig;
+  voiceDubbing?: VoiceDubbingConfig;
+  captionTranslation?: CaptionTranslationConfig;
+  localizedVersions?: Record<string, ClipLocalizedVersion>;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;
