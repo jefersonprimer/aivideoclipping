@@ -1,0 +1,433 @@
+O que você está querendo implementar é um sistema de **AI Smart Layout / Intelligent Scene Composition**. A IA não deve simplesmente detectar uma webcam e colocá-la em uma posição fixa. Ela precisa entender o que está acontecendo no vídeo e montar automaticamente o melhor enquadramento vertical (9:16).
+
+A ideia é fazer o sistema identificar quem está falando, quantas pessoas aparecem, se alguém está mostrando algum objeto, se existe uma tela de gameplay e qual elemento merece mais destaque.
+
+Vou estruturar isso como uma especificação para implementar no seu AI Video Clipper.
+
+# **1. Sistema inteligente de composição de vídeo**
+
+
+
+Feature principal
+
+**AI Smart Layout**
+
+
+
+O sistema deve analisar o vídeo e escolher automaticamente entre diferentes layouts, de acordo com o conteúdo de cada momento.
+
+## **Layout 1 — Uma pessoa falando**
+
+[Lumiere — Stop editing. Start directing.](https://images.openai.com/static-rsc-4/oA-DEUJdmL8bTtO8FZxd0lCY-EVmEiOUlZy3PZ7zpFkYDM6qNBV-dM4BmlI5ECKIitp9giIBT5AkjJDwVEAhz5agUMypYO26dRyGM158spZW-MHevX2y4nKQysSyi5iA0rvTu56VeaRjW9a5XhORwSK5KKsy-I21aCUjEm3r6rA?purpose=inline)
+
+[Cheerful vlogger waving at camera while recording podcast](https://images.openai.com/static-rsc-4/2RfxoQtayjbxbZt8zi7jhFB3xexxRquVuxIgJFd3XcDZMYvBYH1YVgGMCU4yT9Z1wHV9pXCwa6FkKzDx1Pei0FkhOKcUAdREeFG8atDuQ5gD3_x9lm68VqzcPwApjvwb5b4n2Mys9x7V2hZCeSluXoH6yDPBMtOeJUIF4vOY-Pyz7m9MZkrBOOVtZ_WKUKBw?purpose=inline)
+
+[APOB.AI - Creator AI | Personalized AI Portrait | AI Image & Video](https://images.openai.com/static-rsc-4/hyNVO1FlM9Cd7GiChRh6sQCX6n2RgzZH7TC53dexrCIa3J8r0zavdUtd7aAhWVS9Wl1RJEURU3sVMtvDD62v_4Fga1NIluCZs0P-Y9V4abK-uwE-7pYxOEi0G27720gzGnU3Ur9z3spBUmbpFmCjzVAh1z8mNeWkOJxuUu2WnWo?purpose=inline)
+
+11
+
+Quando existe apenas uma pessoa falando e não há outro conteúdo visual importante:
+
+- Mostrar somente a pessoa.
+- Ocupar toda a tela vertical.
+- Acompanhar o rosto da pessoa.
+- Manter a pessoa centralizada.
+- Aplicar zoom inteligente quando necessário.
+
+Não desperdiçar espaço com divisões desnecessárias.
+
+## **Layout 2 — Duas pessoas falando**
+
+[Chico Lachowski: From Runway to Entrepreneurship | Eryck Laframboise posted on the topic | LinkedIn](https://images.openai.com/static-rsc-4/X8k5TR5m_okJ8kVL1FNdMrSYjVKAN36b_COAmY3cQYgI7N79QiA6FekWdjm6eyuQ1Lz9Z8foEydJbxmldb-Sk7eHpCt4rwQZtzuDYgwl0_qTQAJnlXP0OWO63P7rP_UDQRQO6l99UmA7q_ZCQjEnerCuoEC6b3oVJ_v2eUuwkss?purpose=inline)
+
+[พิมรี่พาย - YouTube](https://images.openai.com/static-rsc-4/JWoo3XOVsOCt4LbzCIhAvejdXZmFRFqE8i8TGoClkOeEms6upbLt4gsJzmFuqHjCjS5N4JqGf8FwMRQ8LwcDmKYnYmQPr5TQzpOHTLq_SQbw8OgxrVcmWmMfPitBCW1vprhvhWxV-z1XY71MWf1htZrxGegKzd9wD6qshf8viwU?purpose=inline)
+
+[Why DnD Session Zero Is Crucial for a Smooth Campaign Start](https://images.openai.com/static-rsc-4/KUIFZVLNxOy9EHWarUz_43kVlUch4faAIsf2yryPIeTUQMmh3d8mMIxz7lOb0CQLAzFlq7MG6z9otntgdhk-CsjDuzmucFEJGzpRzsWqKdb18DDgycYwRZsohyAiPcxtIXQn83AW2Bh9znEspIsi1FvDY_CUOx4vzF_lCues8xI?purpose=inline)
+
+8
+
+Quando duas pessoas estão participando ativamente da conversa:
+
+- Dividir a parte superior entre as duas pessoas.
+- Colocar uma pessoa à esquerda e outra à direita dentro da metade superior.
+- Usar a parte inferior para ampliar a composição, ou adaptar o enquadramento para aproveitar a tela.
+- Evitar cortar rostos e partes importantes do corpo.
+
+Uma alternativa é colocar uma pessoa acima e outra abaixo quando a posição original dos participantes favorecer esse enquadramento.
+
+## **Layout 3 — Uma pessoa falando e mostrando algo**
+
+[Indian Uncle Videos](https://images.openai.com/static-rsc-4/cN9lU1gHAwZaDluTZc9essnO84Uxn1g4Ezfsj6ZaDBhTcW2sFtfxhOUj60LXidoJA_0JUWP5J_x-RJ2hhZbtXaNllGZfdE9WHTDhF2wpZ4leXpod3tnv7aho2x0GQS563KIBaw_bwqV7f1f8shrpYS96r_ex9ZF3qWCGLSJz6wA?purpose=inline)
+
+[RAFFALE (@raffale) on X](https://images.openai.com/static-rsc-4/2Lb-b-sVpmCgPCANvjWTzLiZjcaVwMUAeKPhZRMkHC3eZ_mqCbG0rE1lcu3SLrUu_qxF7mkZzgjz8qsc2O33xnFZoZVKe4b-B9AVcfUampsyHpa06RbEtQL4C9ePYI79IgNxFrxaMBX7chmCX1NGHm-G6GUcqTdfz9_8RjPFs3I?purpose=inline)
+
+[Clean Skincare That Actually Works                      – Sabbia Co](https://images.openai.com/static-rsc-4/CHqWHLaWKbdnt_5splfkkyGYfqNvoM9Oc74pn6NUzY6nhkdpsbrTwVFvBTcIuQYL2bONgHtcwfHM4krIQu9HQQdvf17ks1zhA1U-_8E93KEzbujOfX8yspE52faXcyt717vRMlkZr8-PcrgXCgM0LSq3PZGBZAXdLiQFEWtlc_4?purpose=inline)
+
+12
+
+Esse é um dos recursos mais importantes.
+
+Exemplo: duas pessoas estão em um vídeo, mas apenas uma está falando enquanto mostra uma imagem, objeto, produto ou vídeo.
+
+O sistema deve:
+
+- Identificar a pessoa que está falando.
+- Colocar essa pessoa na parte superior.
+- Colocar o objeto, imagem ou conteúdo demonstrado na parte inferior.
+- Dar destaque ao conteúdo que está sendo apresentado.
+- Acompanhar mudanças na demonstração.
+
+Não deve mostrar uma pessoa que não está participando da interação.
+
+## **Layout 4 — Duas pessoas falando e mostrando algo**
+
+[The hack for clearing your countertop | Parenting Out Loud](https://images.openai.com/static-rsc-4/Io_MorZzGr51C7osN7og5r9EOFw2mGY9Fu_KP9-K2KxJBKM4zKDnLIK9Gf34UfuAQtjoIHkU4K9fr7f7cfoy6C7deLc7v41AOAC5vZPjj4VGM_lkWL93GNh4EWuqQdXt6Yu9u4ZinJoT6yiPpRnGBplcHFZKnl-Kh2bTMXAPHkg?purpose=inline)
+
+[TikTok - Make Your Day](https://images.openai.com/static-rsc-4/6BYbI0FG-7wp0PibzwHaq4kPHT-ZRfzhddQ1MN6XBTKdIONEkRZTsqasn221L0K3FMoPq1IGGA5Q9zbF9ccVHIaNU2PBKRocWow1bZNnZQZCkI0iea180ydUm1Dqa7uJm9p_9vwBDjdp9CJZcLXFfST0YJLYCGo5Q_eikAp2XoM?purpose=inline)
+
+[Zach Bryan Songs Referenced by Brianna Chickenfry’s BFFs Dave Portnoy, Josh Richards in Diss Track](https://images.openai.com/static-rsc-4/WVd2eI1X_mGQRtkSHH2-tRdWC1VHWplAv3YslsEYhblpt_TsYe2jzteCix6Lk9mT-jCrkP7NuOPQL73KPh_kBz3H_WSLd0i9a8LVVbnyjpum4TjLQts4Og3gJaAyZjMEHPiV83FJQm4mQFv1SqPvn5Y5Cn1cx3zr34sxu96V97A?purpose=inline)
+
+10
+
+Quando duas pessoas estão falando e existe algo sendo apresentado:
+
+- Parte superior: as duas pessoas, lado a lado.
+- Parte inferior: o conteúdo que estão mostrando.
+- Ajustar automaticamente a proporção de cada área.
+- Preservar rostos, objetos e textos importantes.
+
+## **Layout 5 — Gameplay + Webcam**
+
+Prioridade alta
+
+[ClipFlip - Transform Twitch VODs to Vertical Videos | AI-Powered Video Converter](https://images.openai.com/static-rsc-4/XV6z8xQzuYWH_tevA4Y60QlGvbyH-WSTXAvwYF7Y9Ndyc4-NaZsmema6lnQDRame1kOBeC9VckxfzguK-2CoX6PR_gTP3AfxRPc4hdft72me0V_3qfG4ghkAZyHdEMYC2RRtC-OikNakQgZ6yOn59C8RWDR4xqoyDrtuArUUwVE?purpose=inline)
+
+[Alec | Stream Tech (@AlecBinks) on X](https://images.openai.com/static-rsc-4/kO-1oNTtL-p3LISjE54Ktbn4MjVQXIA0RfovmtXtzwrzCfPBHGIFh1WoohZiwDlsXpUxOaf40YDduVQjhrYUGAsnh1AbqbhONtkyDyvTd7czWJ_06XXQL8dz0_IIErisny5_Z_H4Mq-ssYXVhTxdLA5dP5guSw9YIMcEmaN6btg?purpose=inline)
+
+[Miguelillo_RL - YouTube](https://images.openai.com/static-rsc-4/xPsIYAhApHh6Hs1onm2ABhIFduDW9FMlFwxy2USzUDbZb-ovbxlmEWiT88ItmIz9CuUfZ8qS3mHX9bIapXp1xIKdTz27eUYbm0TDtT2sNVlGAIAE-Z2J6EilvtXbeinjZkNTMJ3-orckWo-IQhq2P_rip-GN0T4O6m9pPRVNLZc?purpose=inline)
+
+8
+
+Aqui está o problema que você mencionou: atualmente sua webcam aparece, mas não ocupa corretamente o espaço disponível.
+
+O comportamento desejado:
+
+**Parte superior — Webcam**
+
+- Webcam deve ocupar 100% da largura disponível.
+- Usar toda a altura destinada à região superior.
+- Não deixar margens ou espaços vazios desnecessários.
+- Redimensionar o vídeo proporcionalmente.
+- Aplicar crop inteligente para preencher o espaço.
+- Manter o rosto do streamer visível.
+- Evitar que a webcam fique pequena ou pareça uma janela flutuante.
+
+**Parte inferior — Gameplay**
+
+- Gameplay ocupa toda a largura disponível.
+- Preencher a região inferior.
+- Preservar o centro da ação.
+- Não deixar barras pretas.
+- Acompanhar a região de maior interesse quando possível.
+
+**Importante:** webcam e gameplay precisam ser tratados como duas fontes de vídeo independentes, e não como uma única imagem que será recortada.
+
+## **Layout 6 — Gameplay com alternância inteligente**
+
+[Alec | Stream Tech (@AlecBinks) on X](https://images.openai.com/static-rsc-4/kO-1oNTtL-p3LISjE54Ktbn4MjVQXIA0RfovmtXtzwrzCfPBHGIFh1WoohZiwDlsXpUxOaf40YDduVQjhrYUGAsnh1AbqbhONtkyDyvTd7czWJ_06XXQL8dz0_IIErisny5_Z_H4Mq-ssYXVhTxdLA5dP5guSw9YIMcEmaN6btg?purpose=inline)
+
+[ClipFlip - Transform Twitch VODs to Vertical Videos | AI-Powered Video Converter](https://images.openai.com/static-rsc-4/XV6z8xQzuYWH_tevA4Y60QlGvbyH-WSTXAvwYF7Y9Ndyc4-NaZsmema6lnQDRame1kOBeC9VckxfzguK-2CoX6PR_gTP3AfxRPc4hdft72me0V_3qfG4ghkAZyHdEMYC2RRtC-OikNakQgZ6yOn59C8RWDR4xqoyDrtuArUUwVE?purpose=inline)
+
+[Miguelillo_RL - YouTube](https://images.openai.com/static-rsc-4/xPsIYAhApHh6Hs1onm2ABhIFduDW9FMlFwxy2USzUDbZb-ovbxlmEWiT88ItmIz9CuUfZ8qS3mHX9bIapXp1xIKdTz27eUYbm0TDtT2sNVlGAIAE-Z2J6EilvtXbeinjZkNTMJ3-orckWo-IQhq2P_rip-GN0T4O6m9pPRVNLZc?purpose=inline)
+
+11
+
+O sistema também deve entender quando trocar de layout.
+
+Exemplos:
+
+| Situação                                     | Layout                         |
+| -------------------------------------------- | ------------------------------ |
+| Streamer falando e jogando                   | Webcam acima + gameplay abaixo |
+| Streamer apenas reagindo                     | Webcam em destaque             |
+| Streamer gritando ou tendo reação importante | Webcam ampliada                |
+| Gameplay com momento importante              | Gameplay ampliada              |
+| Streamer falando enquanto mostra gameplay    | Webcam acima + gameplay abaixo |
+
+# **2. Como a IA deve decidir o layout**
+
+Não basta detectar rostos. É necessário combinar diferentes informações.
+
+| Tecnologia                     | Responsabilidade                                   |
+| ------------------------------ | -------------------------------------------------- |
+| Voice Activity Detection (VAD) | Detectar quando alguém está falando                |
+| Speaker Diarization            | Identificar quantas pessoas estão falando e quando |
+| Face Detection                 | Detectar rostos                                    |
+| Face Tracking                  | Acompanhar a posição dos rostos                    |
+| Active Speaker Detection       | Descobrir quem está falando                        |
+| Object Detection               | Identificar objetos mostrados                      |
+| Screen Detection               | Identificar telas, gameplay e apresentações        |
+| Scene Detection                | Identificar mudanças de cena                       |
+| Audio-Visual Analysis          | Relacionar voz, pessoa e imagem                    |
+
+Uma observação importante: a IA não deve considerar automaticamente que quem está com a boca aberta está falando. Ela precisa cruzar áudio, sincronização labial e identificação de falantes.
+
+# **3. Sistema de decisão automática**
+
+Essa seria a lógica principal:
+
+\#chatgpt-mermaid-\_r_gi\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_gi\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_gi\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_gi\_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_gi\_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_gi\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_gi\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_gi\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_gi\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_gi\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_gi\_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_gi\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_gi\_ p{margin:0;}#chatgpt-mermaid-\_r_gi\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .cluster-label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .cluster-label span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-\_r_gi\_ .label text,#chatgpt-mermaid-\_r_gi\_ span{fill:rgb(237, 237, 237);color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .node rect,#chatgpt-mermaid-\_r_gi\_ .node circle,#chatgpt-mermaid-\_r_gi\_ .node ellipse,#chatgpt-mermaid-\_r_gi\_ .node polygon,#chatgpt-mermaid-\_r_gi\_ .node path{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .rough-node .label text,#chatgpt-mermaid-\_r_gi\_ .node .label text,#chatgpt-mermaid-\_r_gi\_ .image-shape .label,#chatgpt-mermaid-\_r_gi\_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-\_r_gi\_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .rough-node .label,#chatgpt-mermaid-\_r_gi\_ .node .label,#chatgpt-mermaid-\_r_gi\_ .image-shape .label,#chatgpt-mermaid-\_r_gi\_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-\_r_gi\_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-\_r_gi\_ .root .anchor path{fill:rgb(175, 175, 175)!important;stroke-width:0;stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_gi\_ .arrowheadPath{fill:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_gi\_ .edgePath .path{stroke:rgb(175, 175, 175);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .flowchart-link{stroke:rgb(175, 175, 175);fill:none;}#chatgpt-mermaid-\_r_gi\_ .edgeLabel{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_gi\_ .edgeLabel p{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_gi\_ .edgeLabel rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_gi\_ .labelBkg{background-color:rgba(0, 0, 0, 0.5);}#chatgpt-mermaid-\_r_gi\_ .cluster rect{fill:rgb(48, 48, 48);stroke:rgba(255, 255, 255, 0.15);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .cluster text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ .cluster span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:12px;background:rgb(48, 48, 48);border:1px solid rgba(255, 255, 255, 0.15);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-\_r_gi\_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_gi\_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-\_r_gi\_ .icon-shape,#chatgpt-mermaid-\_r_gi\_ .image-shape{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_gi\_ .icon-shape p,#chatgpt-mermaid-\_r_gi\_ .image-shape p{background-color:rgb(0, 0, 0);padding:2px;}#chatgpt-mermaid-\_r_gi\_ .icon-shape .label rect,#chatgpt-mermaid-\_r_gi\_ .image-shape .label rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_gi\_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-\_r_gi\_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-\_r_gi\_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_gi\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_gi\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_gi\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_gi\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_gi\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_gi\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_gi\_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_gi\_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_gi\_ .node tspan[font-weight="normal"],#chatgpt-mermaid-\_r_gi\_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-\_r_gi\_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .node rect,#chatgpt-mermaid-\_r_gi\_ .node circle,#chatgpt-mermaid-\_r_gi\_ .node ellipse,#chatgpt-mermaid-\_r_gi\_ .node polygon,#chatgpt-mermaid-\_r_gi\_ .node path{fill:rgb(0, 40, 77);stroke:rgba(255, 255, 255, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_gi\_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-\_r_gi\_ .mermaid-decision .label-container{fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-dasharray:2,2;}#chatgpt-mermaid-\_r_gi\_ .edgePaths .flowchart-link{stroke:rgb(175, 175, 175);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-\_r_gi\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_gi\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}Analisar vídeo e áudioDetectar pessoas e fontesvisuaisIdentificar quem está falandoDetectar gameplay, objetos etelasQuantas pessoas participam?Está mostrando algo?Existe conteúdodemonstrado?Pessoa em tela cheiaPessoa acima + conteúdoabaixoPessoas em composiçãodivididaPessoas acima + conteúdoabaixoAplicar tracking e cropGerar vídeo vertical 9:16UmaDuas ou maisNãoSimNãoSim
+
+# **4. Prompt para implementar no seu projeto**
+
+Este prompt é para uma IA de programação analisar seu código atual e implementar o recurso sem simplesmente criar um layout novo e desconectado do sistema existente.
+
+# IMPLEMENTAR AI SMART LAYOUT — COMPOSIÇÃO INTELIGENTE DE VÍDEOS
+
+Quero implementar um sistema avançado chamado **AI Smart Layout** no meu projeto de AI Video Clipper.
+
+## 1. OBJETIVO
+
+O objetivo é fazer com que a IA entenda o conteúdo do vídeo e escolha automaticamente a melhor composição visual para gerar vídeos verticais no formato 9:16.
+
+Atualmente, o sistema consegue detectar e utilizar webcams, mas o resultado visual não é satisfatório. A webcam fica pequena, não preenche corretamente a região superior e deixa espaços desnecessários.
+
+Quero corrigir isso e implementar uma composição verdadeiramente inteligente.
+
+Antes de implementar, analise a arquitetura existente, os componentes de edição, o pipeline de processamento, os workers, a detecção de rostos e o sistema atual de crop. Reaproveite o que já funciona e evite duplicar funcionalidades.
+
+## 2. DETECÇÃO INTELIGENTE
+
+Implementar análise audiovisual para identificar:
+
+- Quantas pessoas aparecem no vídeo.
+- Quem está falando em cada momento.
+- Quando duas ou mais pessoas estão conversando.
+- Quando uma pessoa está mostrando um objeto.
+- Quando existe uma imagem, vídeo, apresentação ou tela sendo demonstrada.
+- Quando existe uma webcam e uma gameplay.
+- Quando a webcam está falando, reagindo ou em silêncio.
+- Quando a gameplay contém momentos importantes.
+- Quando ocorre mudança de cena.
+
+Combinar, conforme a disponibilidade da arquitetura:
+
+- Voice Activity Detection.
+- Speaker Diarization.
+- Face Detection.
+- Face Tracking.
+- Active Speaker Detection.
+- Object Detection.
+- Scene Detection.
+- Audio-Visual Synchronization.
+
+Não utilizar somente a quantidade de rostos para decidir o layout.
+
+## 3. LAYOUTS AUTOMÁTICOS
+
+Implementar os seguintes layouts:
+
+### A. SINGLE SPEAKER
+
+Quando existe uma pessoa falando:
+
+- Mostrar a pessoa em tela cheia.
+- Utilizar toda a área vertical.
+- Centralizar o rosto.
+- Fazer acompanhamento inteligente do rosto.
+- Ajustar o zoom automaticamente.
+
+### B. TWO SPEAKERS
+
+Quando duas pessoas estão participando da conversa:
+
+- Mostrar as duas pessoas na composição superior.
+- Dividir o espaço horizontalmente entre elas.
+- Preservar os rostos.
+- Ajustar os enquadramentos individualmente.
+
+### C. SPEAKER + CONTENT
+
+Quando uma pessoa fala enquanto apresenta algo:
+
+- Pessoa na parte superior.
+- Conteúdo apresentado na parte inferior.
+- Detectar automaticamente o objeto, imagem, vídeo ou apresentação.
+- Acompanhar a demonstração durante sua duração.
+
+### D. TWO SPEAKERS + CONTENT
+
+Quando duas pessoas estão conversando e mostrando algo:
+
+- Duas pessoas na parte superior.
+- Conteúdo apresentado na parte inferior.
+- Ajustar automaticamente a proporção das regiões.
+- Garantir que nenhuma informação importante seja cortada.
+
+### E. WEBCAM + GAMEPLAY
+
+Este layout é uma prioridade.
+
+A webcam deve ocupar toda a região superior:
+
+- 100% da largura disponível.
+- 100% da altura da região superior.
+- Sem margens desnecessárias.
+- Sem aparência de janela flutuante.
+- Sem deixar a webcam pequena.
+- Aplicar object-fit: cover ou equivalente no processamento de vídeo.
+- Utilizar crop inteligente para preencher a área.
+- Preservar o rosto do streamer.
+- Manter proporção visual adequada.
+
+A gameplay deve ocupar toda a região inferior:
+
+- 100% da largura.
+- Preencher a altura disponível.
+- Manter a região de ação visível.
+- Não deixar barras pretas.
+- Aplicar crop inteligente quando necessário.
+
+A divisão deve ser proporcional e configurável, com valores iniciais sugeridos de 40% para webcam e 60% para gameplay.
+
+### F. SMART GAMING SWITCH
+
+Criar um sistema que alterne automaticamente entre:
+
+- Webcam superior + gameplay inferior.
+- Webcam em tela cheia.
+- Gameplay em tela cheia.
+
+Exemplos:
+
+- Streamer falando: webcam + gameplay.
+- Streamer tendo uma reação importante: webcam em destaque.
+- Gameplay em momento importante: gameplay em destaque.
+- Streamer em silêncio por muito tempo: priorizar gameplay.
+
+Utilizar análise de áudio e contexto visual para evitar mudanças desnecessárias.
+
+## 4. TRANSIÇÕES
+
+Implementar transições suaves entre layouts:
+
+- Evitar mudanças bruscas.
+- Adicionar duração configurável.
+- Evitar alternâncias repetitivas.
+- Utilizar um tempo mínimo de permanência no layout.
+- Adicionar histerese para evitar oscilações.
+- Não trocar de layout por qualquer pequeno movimento.
+
+## 5. MOTOR DE COMPOSIÇÃO
+
+Criar um sistema central responsável por decidir e executar a composição.
+
+Separar:
+
+1. Análise audiovisual.
+2. Identificação dos participantes.
+3. Identificação de conteúdos demonstrados.
+4. Decisão de layout.
+5. Rastreamento dos elementos.
+6. Renderização e composição.
+7. Transições.
+
+A composição deve ser baseada em regiões independentes, com coordenadas normalizadas.
+
+Exemplo:
+
+- Região superior: x, y, width, height.
+- Região inferior: x, y, width, height.
+- Região da pessoa 1.
+- Região da pessoa 2.
+- Região do conteúdo demonstrado.
+
+Todas as regiões devem respeitar o formato 9:16.
+
+Utilizar FFmpeg para composição e renderização, aproveitando OpenCV ou MediaPipe para processamento visual quando adequado.
+
+Não depender obrigatoriamente de APIs pagas ou serviços externos. Priorizar processamento local quando viável.
+
+## 6. EDITOR E CONTROLES
+
+Adicionar ao editor:
+
+- AI Smart Layout: ativar/desativar.
+- Automatic Layout: escolher automaticamente.
+- Single Speaker.
+- Two Speakers.
+- Speaker + Content.
+- Two Speakers + Content.
+- Webcam + Gameplay.
+- Smart Gaming Switch.
+
+Permitir ao usuário ajustar manualmente:
+
+- Proporção da webcam.
+- Proporção da gameplay.
+- Posição dos participantes.
+- Altura de cada região.
+- Zoom.
+- Crop.
+- Foco principal.
+
+Exibir uma prévia real do layout antes de exportar.
+
+## 7. REQUISITOS DE QUALIDADE
+
+- Não deformar imagens.
+- Não esticar rostos.
+- Não deixar espaços pretos desnecessários.
+- Não cortar cabeças.
+- Não esconder objetos importantes.
+- Não reduzir desnecessariamente a webcam.
+- Preservar a qualidade do vídeo original.
+- Evitar mudanças excessivas de layout.
+- Manter sincronização entre áudio e vídeo.
+- Garantir que o sistema funcione com vídeos horizontais e verticais.
+
+## 8. IMPLEMENTAÇÃO
+
+Primeiro, auditar o sistema existente.
+
+Depois:
+
+1. Identificar e corrigir o problema atual da webcam pequena.
+2. Implementar o motor de composição.
+3. Implementar os layouts individuais.
+4. Implementar a detecção audiovisual.
+5. Implementar as mudanças automáticas de layout.
+6. Integrar tudo ao editor existente.
+7. Testar com podcasts, entrevistas, vídeos de reação e gameplay.
+
+Não entregar apenas uma interface visual ou uma simulação. Todas as funcionalidades devem estar conectadas ao pipeline real de processamento e exportação.
+
+Ao finalizar, apresentar os arquivos alterados, tecnologias utilizadas, funcionalidades implementadas e testes realizados.
+
+# **5. Minha recomendação de arquitetura**
+
+Para seu projeto, eu separaria a funcionalidade em três motores:
+
+**1. AI Analysis Engine**
+
+Entende o que está acontecendo no vídeo.
+
+Detecta falantes, rostos, objetos, gameplay e momentos importantes.
+
+**2. Smart Composition Engine**
+
+Decide como organizar os elementos.
+
+Escolhe os layouts, posições, proporções, zoom e transições.
+
+**3. Rendering Engine**
+
+Transforma a composição em vídeo.
+
+Utiliza FFmpeg para recortar, redimensionar, dividir e renderizar.
+
+**Uma decisão técnica importante:** não faça a IA analisar cada frame individualmente. Faça uma análise por intervalos, por exemplo, a cada 0,5–1 segundo, identificando eventos e mudanças de contexto. Depois, gere uma linha do tempo de layouts e suavize as transições.
+
+Isso reduz processamento e evita que o vídeo fique mudando de composição o tempo inteiro.
+
+**Minha prioridade de implementação seria:** primeiro corrigir a webcam para ocupar 100% da região superior; depois implementar webcam + gameplay; em seguida, detecção de quem está falando; por último, os layouts mais complexos de duas pessoas e conteúdo demonstrado.

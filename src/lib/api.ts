@@ -27,6 +27,7 @@ import type {
   CaptionTranslationProgressEvent,
   Clip,
   ClipLocalizedVersion,
+  ClipTitleGeneratorState,
   DubbedDialogueSegment,
   DubbedSpeakerProfile,
   EnhanceAudioConfig,
@@ -51,6 +52,7 @@ import type {
   SubtitleStyle,
   TalkingEditClipMetadata,
   TalkingEditConfig,
+  TitleToneMode,
   Transcript,
   TranscriptSegment,
   TranslatedCaptionSegment,
@@ -87,18 +89,100 @@ export interface LocalizationProviderOption {
 
 export type SfxLibraryClientItem = SfxLibraryItem & { url: string };
 
+const responseCache = new Map<string, { expiresAt: number; value: unknown }>();
+const inFlightGets = new Map<string, Promise<unknown>>();
+
+function parseRetryAfterMs(res: Response): number | null {
+  const header = res.headers.get('retry-after');
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(10000, Math.max(400, seconds * 1000));
+  }
+  const dateMs = Date.parse(header);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(10000, Math.max(400, dateMs - Date.now()));
+  }
+  return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function fetchWithRetry(
+  url: string,
+  init?: RequestInit,
+  maxRetries = 4
+): Promise<Response> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const retryable503 = method === 'GET' || method === 'HEAD';
+
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, init);
+    const shouldRetry =
+      attempt < maxRetries &&
+      (res.status === 429 || (retryable503 && res.status === 503));
+    if (!shouldRetry) {
+      return res;
+    }
+    const retryAfter = parseRetryAfterMs(res);
+    const backoff = Math.min(8000, 650 * Math.pow(2, attempt)) + Math.floor(Math.random() * 250);
+    await res.body?.cancel().catch(() => undefined);
+    await sleepMs(retryAfter ?? backoff);
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetchWithRetry(url, init);
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
+    if (res.status === 429 && !data.error) {
+      throw new Error(
+        'Limite temporário de requisições atingido (429). Aguarde alguns segundos e tente novamente.'
+      );
+    }
     throw new Error(data.error || `Erro na requisição (${res.status})`);
   }
   return data;
 }
 
+function dedupedGet<T>(url: string, ttlMs = 0): Promise<T> {
+  if (ttlMs > 0) {
+    const cached = responseCache.get(url);
+    if (cached && cached.expiresAt > Date.now()) {
+      return Promise.resolve(cached.value as T);
+    }
+  }
+  const existing = inFlightGets.get(url);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = request<T>(url)
+    .then((data) => {
+      if (ttlMs > 0) {
+        responseCache.set(url, { expiresAt: Date.now() + ttlMs, value: data });
+      }
+      return data;
+    })
+    .finally(() => {
+      inFlightGets.delete(url);
+    });
+  inFlightGets.set(url, promise);
+  return promise;
+}
+
+function invalidateCachePrefix(prefix: string): void {
+  for (const key of responseCache.keys()) {
+    if (key.startsWith(prefix)) {
+      responseCache.delete(key);
+    }
+  }
+}
+
 export const api = {
   projects: {
-    list: () => request<{ projects: EnrichedProject[] }>('/api/v1/projects'),
+    list: () => dedupedGet<{ projects: EnrichedProject[] }>('/api/v1/projects'),
     create: (payload: { name: string; description?: string; language?: string }) =>
       request<{ project: Project }>('/api/v1/projects', {
         method: 'POST',
@@ -106,7 +190,7 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     get: (id: string) =>
-      request<{
+      dedupedGet<{
         project: Project;
         media: MediaFile | null;
         transcript: Transcript | null;
@@ -128,7 +212,7 @@ export const api = {
       file: File,
       onProgress?: (percent: number) => void
     ): Promise<{ media: MediaFile }> => {
-      const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks stay well under proxy body limits
+      const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB chunks stay under 10 MB server limit while halving request bursts
       const { uploadId } = await request<{ uploadId: string }>(
         `/api/v1/projects/${projectId}/upload/init`,
         {
@@ -147,13 +231,14 @@ export const api = {
         const end = Math.min(file.size, offset + CHUNK_SIZE);
         const blob = file.slice(offset, end);
 
-        const res = await fetch(
+        const res = await fetchWithRetry(
           `/api/v1/projects/${projectId}/upload/chunk?uploadId=${encodeURIComponent(uploadId)}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
             body: blob,
-          }
+          },
+          5
         );
 
         if (!res.ok) {
@@ -231,7 +316,7 @@ export const api = {
     ): Promise<{ relativePath: string; filename: string; url: string }> => {
       const formData = new FormData();
       formData.append('audio', file);
-      const res = await fetch(`/api/v1/projects/${projectId}/music/upload`, {
+      const res = await fetchWithRetry(`/api/v1/projects/${projectId}/music/upload`, {
         method: 'POST',
         body: formData,
       });
@@ -313,7 +398,7 @@ export const api = {
 
   clips: {
     get: (id: string) =>
-      request<{
+      dedupedGet<{
         clip: Clip;
         media: MediaFile | null;
         transcript: Transcript | null;
@@ -323,7 +408,9 @@ export const api = {
       payload: {
         title?: string;
         selectedTitleIndex?: number;
+        selectedTitleId?: string;
         titleSuggestions?: string[];
+        titleGenerator?: ClipTitleGeneratorState;
         smartCropMode?: SmartCropMode;
         startTime?: number;
         endTime?: number;
@@ -378,7 +465,7 @@ export const api = {
     }> => {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await fetch(`/api/v1/clips/${clipId}/broll/upload`, {
+      const res = await fetchWithRetry(`/api/v1/clips/${clipId}/broll/upload`, {
         method: 'POST',
         body: formData,
       });
@@ -399,9 +486,26 @@ export const api = {
         url: data.url || '',
       };
     },
-    regenerateTitles: (id: string) =>
-      request<{ clip: Clip }>(`/api/v1/clips/${id}/regenerate-titles`, {
+    regenerateTitles: (id: string, payload?: { mode?: TitleToneMode; count?: number }) =>
+      request<{ clip: Clip; titleGenerator: ClipTitleGeneratorState }>(`/api/v1/clips/${id}/regenerate-titles`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      }),
+    generateTitles: (
+      id: string,
+      payload?: {
+        mode?: TitleToneMode;
+        count?: number;
+        currentTitle?: string;
+        attemptSeed?: number;
+        applyRecommended?: boolean;
+      }
+    ) =>
+      request<{ clip: Clip; titleGenerator: ClipTitleGeneratorState }>(`/api/v1/clips/${id}/titles/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
       }),
     applySmartCrop: (id: string, smartCropMode: SmartCropMode) =>
       request<{ clip: Clip }>(`/api/v1/clips/${id}/smart-crop`, {
@@ -418,12 +522,33 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
       }),
-    suggestSmartLayout: (id: string, camera: SmartLayoutConfig['camera']) =>
-      request<{ clip: Clip }>(`/api/v1/clips/${id}/suggest-smart-layout`, {
+    suggestSmartLayout: (
+      id: string,
+      payload:
+        | SmartLayoutConfig['camera']
+        | {
+            camera?: SmartLayoutConfig['camera'];
+            respectUserCameraBox?: boolean;
+            preset?: SmartLayoutConfig['preset'];
+            webcamRatio?: number;
+            speakerTopRatio?: number;
+            transitionDurationSec?: number;
+            minDwellSec?: number;
+            hysteresisMargin?: number;
+            primaryFocus?: SmartLayoutConfig['primaryFocus'];
+            manualOverrides?: SmartLayoutConfig['manualOverrides'];
+          }
+    ) => {
+      const body =
+        payload && 'x' in payload && 'width' in payload
+          ? { camera: payload }
+          : payload;
+      return request<{ clip: Clip }>(`/api/v1/clips/${id}/suggest-smart-layout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ camera }),
-      }),
+        body: JSON.stringify(body),
+      });
+    },
     delete: (id: string) =>
       request<{ deleted: boolean }>(`/api/v1/clips/${id}`, {
         method: 'DELETE',
@@ -436,27 +561,31 @@ export const api = {
 
   media: {
     getFilmstrip: (id: string) =>
-      request<{ frames: string[] }>(`/api/v1/media/${id}/filmstrip`),
+      dedupedGet<{ frames: string[] }>(`/api/v1/media/${id}/filmstrip`, 5 * 60 * 1000),
   },
 
   music: {
-    listLibrary: () => request<{ tracks: MusicLibraryTrack[] }>('/api/v1/music/library'),
+    listLibrary: () =>
+      dedupedGet<{ tracks: MusicLibraryTrack[] }>('/api/v1/music/library', 5 * 60 * 1000),
   },
 
   settings: {
-    get: () => request<{ settings: AppSettings }>('/api/v1/settings'),
-    update: (payload: Partial<AppSettings>) =>
-      request<{ settings: AppSettings }>('/api/v1/settings', {
+    get: () => dedupedGet<{ settings: AppSettings }>('/api/v1/settings', 10 * 1000),
+    update: (payload: Partial<AppSettings>) => {
+      invalidateCachePrefix('/api/v1/settings');
+      return request<{ settings: AppSettings }>('/api/v1/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }),
+      });
+    },
   },
 
   autoHook: {
     listTemplates: () =>
-      request<{ templates: Array<{ id: AutoHookStyleId; name: string; category: string; description: string }> }>(
-        '/api/v1/autohook/templates'
+      dedupedGet<{ templates: Array<{ id: AutoHookStyleId; name: string; category: string; description: string }> }>(
+        '/api/v1/autohook/templates',
+        5 * 60 * 1000
       ),
     suggestForProject: (
       projectId: string,
@@ -661,13 +790,13 @@ export const api = {
 
   enhanceAudio: {
     listBackends: () =>
-      request<{
+      dedupedGet<{
         backends: {
           ffmpeg_adaptive: boolean;
           rnnoise: boolean;
           deepfilternet: boolean;
         };
-      }>('/api/v1/enhance-audio/backends'),
+      }>('/api/v1/enhance-audio/backends', 5 * 60 * 1000),
     subscribeProgress: (
       clipId: string,
       onUpdate: (event: EnhanceAudioProgressEvent) => void,
@@ -728,8 +857,9 @@ export const api = {
 
   sfx: {
     listLibrary: (category?: SfxCategory) =>
-      request<{ items: SfxLibraryClientItem[] }>(
-        `/api/v1/sfx/library${category ? `?category=${encodeURIComponent(category)}` : ''}`
+      dedupedGet<{ items: SfxLibraryClientItem[] }>(
+        `/api/v1/sfx/library${category ? `?category=${encodeURIComponent(category)}` : ''}`,
+        5 * 60 * 1000
       ),
     upload: async (
       file: File,
@@ -737,7 +867,7 @@ export const api = {
     ): Promise<{ item: SfxLibraryClientItem | null }> => {
       const formData = new FormData();
       formData.append('audio', file);
-      const res = await fetch(
+      const res = await fetchWithRetry(
         `/api/v1/sfx/upload?category=${encodeURIComponent(category)}`,
         {
           method: 'POST',
@@ -751,6 +881,7 @@ export const api = {
       if (!res.ok) {
         throw new Error(data.error || `Erro ao enviar efeito sonoro (${res.status})`);
       }
+      invalidateCachePrefix('/api/v1/sfx/library');
       return { item: data.item ?? null };
     },
   },
@@ -1114,12 +1245,12 @@ export const api = {
 
   localization: {
     getCatalog: () =>
-      request<{
+      dedupedGet<{
         languages: LocalizationLanguageOption[];
         voiceProfiles: LocalizationVoiceProfileOption[];
         translationProviders: LocalizationProviderOption[];
         voiceProviders: LocalizationProviderOption[];
-      }>('/api/v1/localization/catalog'),
+      }>('/api/v1/localization/catalog', 5 * 60 * 1000),
   },
 
   voiceDubbing: {

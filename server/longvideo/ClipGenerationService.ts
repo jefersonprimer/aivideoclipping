@@ -1,5 +1,6 @@
 import type {
   AspectRatio,
+  ClipTitleGeneratorState,
   FramingMode,
   LongVideoClipMetadata,
   LongVideoConfig,
@@ -27,6 +28,7 @@ export interface GeneratedLongVideoCandidate {
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
   longVideo: LongVideoClipMetadata;
+  titleGenerator?: ClipTitleGeneratorState;
 }
 
 export async function generateLongVideoCandidates(params: {
@@ -86,6 +88,9 @@ export async function generateLongVideoCandidates(params: {
       keywords: analysis.understanding.keywords,
       generateTitles: params.config.generateTitles,
       variationSeed: i,
+      absStart,
+      absEnd,
+      allTranscriptSegments: params.allTranscriptSegments,
     });
 
     const cropPlan = resolveSmartCropPlan({
@@ -109,6 +114,7 @@ export async function generateLongVideoCandidates(params: {
       smartCropMode: cropPlan.smartCropMode,
       splitScreen: cropPlan.splitScreen,
       smartLayout: cropPlan.smartLayout,
+      titleGenerator: meta.titleGenerator,
       longVideo: {
         category: sel.category,
         viralityScore: sel.viralityScore,

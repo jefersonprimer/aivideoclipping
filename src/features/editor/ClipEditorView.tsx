@@ -2,21 +2,30 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowLeft,
   ArrowUpDown,
   AudioLines,
+  Captions,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Crosshair,
   Download,
   Eye,
+  FileText,
   Film,
   Globe,
+  Languages,
+  Layout,
   Loader2,
+  Mic,
   Music,
   Palette,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -25,12 +34,16 @@ import {
   Save,
   ScanFace,
   Scissors,
+  Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Type,
   Upload,
   Volume2,
   Wand2,
+  X,
   ZoomIn,
 } from 'lucide-react';
 import {
@@ -43,6 +56,12 @@ import {
 } from '../../lib/api';
 import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
 import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
+import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
+import { SmartLayoutPanel } from './SmartLayoutPanel';
+import {
+  computeCoverCropRect,
+  resolveIntervalCompositionGeometry,
+} from '../../lib/smartLayoutGeometry';
 import {
   createDefaultClientCaptionTranslationConfig,
   createDefaultClientVoiceDubbingConfig,
@@ -124,11 +143,13 @@ import {
   type BRollSuggestionMode,
   type CaptionTranslationConfig,
   type Clip,
+  type ClipTitleGeneratorState,
   type ColorEnhancementPreset,
   type DubbedDialogueSegment,
   type DubbedSpeakerProfile,
   type EnhanceAudioConfig,
   type FramingMode,
+  type GeneratedTitleSuggestion,
   type MediaFile,
   type MotionGraphicsConfig,
   type MusicLibraryTrack,
@@ -145,6 +166,7 @@ import {
   type TalkingEditClipMetadata,
   type TalkingExportCodec,
   type TalkingExportResolution,
+  type TitleToneMode,
   type Transcript,
   type TranscriptSegment,
   type TranscriptWord,
@@ -303,25 +325,6 @@ function computeSplitLiveStyle(
   };
 }
 
-function computeSmartRegionStyle(
-  region: { x: number; y: number; width: number; height: number },
-  srcWidth: number,
-  srcHeight: number,
-  targetAspect: number,
-): React.CSSProperties {
-  let cropW = region.width; let cropH = region.height;
-  const regionAspect = (cropW * srcWidth) / Math.max(1, cropH * srcHeight);
-  if (regionAspect > targetAspect) cropW = cropH * srcHeight * targetAspect / srcWidth;
-  else cropH = cropW * srcWidth / (srcHeight * targetAspect);
-  const x = region.x + (region.width - cropW) / 2;
-  const y = region.y + (region.height - cropH) / 2;
-  return {
-    position: 'absolute', top: 0, left: 0, maxWidth: 'none', maxHeight: 'none',
-    width: `${100 / Math.max(0.01, cropW)}%`, height: `${100 / Math.max(0.01, cropH)}%`,
-    transform: `translate(${-x / Math.max(0.01, cropW) * 100}%, ${-y / Math.max(0.01, cropH) * 100}%)`,
-  };
-}
-
 interface ClipEditorViewProps {
   clipId: string;
   onBack: (projectId?: string) => void;
@@ -342,6 +345,8 @@ export function ClipEditorView({
   const [title, setTitle] = useState('');
   const [titleSuggestions, setTitleSuggestions] = useState<string[]>([]);
   const [selectedTitleIndex, setSelectedTitleIndex] = useState(0);
+  const [titleGenerator, setTitleGenerator] = useState<ClipTitleGeneratorState | null>(null);
+  const [savingTitleOnly, setSavingTitleOnly] = useState(false);
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(10);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
@@ -352,8 +357,17 @@ export function ClipEditorView({
     createDefaultSplitScreen
   );
   const [smartLayout, setSmartLayout] = useState<SmartLayoutConfig>({
+    enabled: true,
+    preset: 'auto',
     camera: { x: 0.68, y: 0.58, width: 0.29, height: 0.39 },
-    intervals: [{ start: 0, end: 10, mode: 'stacked' }], autoDetected: false,
+    webcamRatio: 0.4,
+    speakerTopRatio: 0.45,
+    transitionDurationSec: 0.35,
+    minDwellSec: 3.0,
+    hysteresisMargin: 0.15,
+    primaryFocus: 'auto',
+    intervals: [{ start: 0, end: 10, mode: 'webcam_gameplay' }],
+    autoDetected: false,
   });
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
     SUBTITLE_PRESETS[0].style
@@ -494,6 +508,7 @@ export function ClipEditorView({
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
     | 'trim'
+    | 'titles'
     | 'autohook'
     | 'motion'
     | 'cleanup'
@@ -509,6 +524,11 @@ export function ClipEditorView({
     | 'transcript'
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
+  const [showTimeline, setShowTimeline] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [transcriptSearchOpen, setTranscriptSearchOpen] = useState(false);
+  const [transcriptSearch, setTranscriptSearch] = useState('');
+  const [editingTranscriptSegId, setEditingTranscriptSegId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [rendering, setRendering] = useState(false);
@@ -520,8 +540,10 @@ export function ClipEditorView({
   // Player & Timeline state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const bottomVideoRef = useRef<HTMLVideoElement | null>(null);
+  const rightVideoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const cameraSelectionStart = useRef<{ x: number; y: number } | null>(null);
+  const userDrewCameraRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(
@@ -541,6 +563,7 @@ export function ClipEditorView({
       setTitle(data.clip.title);
       setTitleSuggestions(data.clip.longVideo?.titleSuggestions ?? []);
       setSelectedTitleIndex(data.clip.longVideo?.selectedTitleIndex ?? 0);
+      setTitleGenerator(data.clip.titleGenerator ?? null);
       setStartTime(data.clip.startTime);
       setEndTime(data.clip.endTime);
       setAspectRatio(data.clip.aspectRatio);
@@ -556,9 +579,19 @@ export function ClipEditorView({
       );
       setCropOffsetX(data.clip.cropOffsetX);
       setSplitScreen(data.clip.splitScreen ?? createDefaultSplitScreen());
+      userDrewCameraRef.current = false;
       setSmartLayout(data.clip.smartLayout ?? {
+        enabled: true,
+        preset: 'auto',
         camera: { x: 0.68, y: 0.58, width: 0.29, height: 0.39 },
-        intervals: [{ start: 0, end: data.clip.endTime - data.clip.startTime, mode: 'stacked' }], autoDetected: false,
+        webcamRatio: 0.4,
+        speakerTopRatio: 0.45,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'auto',
+        intervals: [{ start: 0, end: data.clip.endTime - data.clip.startTime, mode: 'webcam_gameplay' }],
+        autoDetected: false,
       });
       setSubtitleStyle(data.clip.subtitleStyle);
       setTalkingEdit(data.clip.talkingEdit ?? null);
@@ -746,16 +779,24 @@ export function ClipEditorView({
     if (framingMode !== 'smart_layout') setSelectingCamera(false);
   }, [framingMode]);
 
-  // Keep live video inside [startTime, endTime] and sync split-screen bottom video
+  // Reset playing indicator when switching video element modes
+  useEffect(() => {
+    setIsPlaying(false);
+  }, [previewMode, framingMode, selectingCamera]);
+
+  // Keep live video inside [startTime, endTime] without interrupting active seeks or playback
   useEffect(() => {
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
     if (!video || previewMode !== 'live') return;
-    if (video.currentTime < startTime || video.currentTime > endTime) {
-      video.currentTime = startTime;
+    if (video.readyState >= 1 && !video.seeking) {
+      if (video.currentTime < startTime - 0.25 || video.currentTime > endTime + 0.25) {
+        video.currentTime = startTime;
+      }
     }
+    const rgt = rightVideoRef.current;
     if (bot && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
-      if (Math.abs(bot.currentTime - video.currentTime) > 0.08) {
+      if (bot.readyState >= 1 && !bot.seeking && !video.seeking && Math.abs(bot.currentTime - video.currentTime) > 0.3) {
         bot.currentTime = video.currentTime;
       }
       if (!video.paused && bot.paused) {
@@ -764,7 +805,17 @@ export function ClipEditorView({
         bot.pause();
       }
     }
-  }, [startTime, endTime, previewMode, framingMode, currentTime]);
+    if (rgt && framingMode === 'smart_layout') {
+      if (rgt.readyState >= 1 && !rgt.seeking && !video.seeking && Math.abs(rgt.currentTime - video.currentTime) > 0.3) {
+        rgt.currentTime = video.currentTime;
+      }
+      if (!video.paused && rgt.paused) {
+        void rgt.play().catch(() => undefined);
+      } else if (video.paused && !rgt.paused) {
+        rgt.pause();
+      }
+    }
+  }, [startTime, endTime, previewMode, framingMode]);
 
   const syncCutSkip = useCallback(
     (video: HTMLVideoElement): boolean => {
@@ -949,14 +1000,27 @@ export function ClipEditorView({
         if (
           bottomVideoRef.current &&
           (framingMode === 'split_screen' || framingMode === 'smart_layout') &&
-          Math.abs(bottomVideoRef.current.currentTime - video.currentTime) > 0.1
+          bottomVideoRef.current.readyState >= 1 &&
+          !bottomVideoRef.current.seeking &&
+          Math.abs(bottomVideoRef.current.currentTime - video.currentTime) > 0.3
         ) {
           bottomVideoRef.current.currentTime = video.currentTime;
         }
         if (
+          rightVideoRef.current &&
+          framingMode === 'smart_layout' &&
+          rightVideoRef.current.readyState >= 1 &&
+          !rightVideoRef.current.seeking &&
+          Math.abs(rightVideoRef.current.currentTime - video.currentTime) > 0.3
+        ) {
+          rightVideoRef.current.currentTime = video.currentTime;
+        }
+        if (
           beforeCompareVideoRef.current &&
           colorSplitActive &&
-          Math.abs(beforeCompareVideoRef.current.currentTime - video.currentTime) > 0.1
+          beforeCompareVideoRef.current.readyState >= 1 &&
+          !beforeCompareVideoRef.current.seeking &&
+          Math.abs(beforeCompareVideoRef.current.currentTime - video.currentTime) > 0.35
         ) {
           beforeCompareVideoRef.current.currentTime = video.currentTime;
         }
@@ -1004,24 +1068,58 @@ export function ClipEditorView({
     }
   };
 
+  const handleVideoElementError = (
+    event: React.SyntheticEvent<HTMLVideoElement>,
+    contextLabel: string
+  ) => {
+    const mediaErr = event.currentTarget.error;
+    if (mediaErr && mediaErr.code === 1) return;
+    if (previewMode === 'live' && clip?.renderStatus === 'ready') {
+      setError(null);
+      setPreviewMode('rendered');
+      return;
+    }
+    const detail = mediaErr?.message || (mediaErr?.code ? `código ${mediaErr.code}` : '');
+    setError(
+      detail
+        ? `Erro ao carregar ${contextLabel} (${detail}).`
+        : `Erro ao carregar ${contextLabel}.`
+    );
+  };
+
   const togglePlay = () => {
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
+    const rgt = rightVideoRef.current;
     const cmp = beforeCompareVideoRef.current;
     const da = dubAudioRef.current;
     const ea = enhancedAudioRef.current;
     const sm = sfxMixAudioRef.current;
     if (!video) return;
     if (video.paused) {
-      if (previewMode === 'live' && (video.currentTime < startTime || video.currentTime >= endTime)) {
+      if (
+        previewMode === 'live' &&
+        video.readyState >= 1 &&
+        (video.currentTime < startTime - 0.15 || video.currentTime >= endTime)
+      ) {
         video.currentTime = startTime;
       }
       if (bot && previewMode === 'live' && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
-        bot.currentTime = video.currentTime;
+        if (bot.readyState >= 1) {
+          bot.currentTime = video.currentTime;
+        }
         void bot.play().catch(() => undefined);
       }
+      if (rgt && previewMode === 'live' && framingMode === 'smart_layout') {
+        if (rgt.readyState >= 1) {
+          rgt.currentTime = video.currentTime;
+        }
+        void rgt.play().catch(() => undefined);
+      }
       if (cmp && previewMode === 'live' && colorSplitActive) {
-        cmp.currentTime = video.currentTime;
+        if (cmp.readyState >= 1) {
+          cmp.currentTime = video.currentTime;
+        }
         void cmp.play().catch(() => undefined);
       }
       if (da && usingDubbedAudioTrack) {
@@ -1036,10 +1134,27 @@ export function ClipEditorView({
         sm.currentTime = Math.max(0, video.currentTime - startTime);
         void sm.play().catch(() => undefined);
       }
-      void video.play().catch(() => undefined);
+      const playPromise = video.play();
+      if (playPromise) {
+        void playPromise.catch((err) => {
+          if (err instanceof DOMException && err.name === 'NotAllowedError' && !video.muted) {
+            video.muted = true;
+            void video.play().catch((retryErr) => {
+              if (!(retryErr instanceof DOMException && retryErr.name === 'AbortError')) {
+                setError('Não foi possível iniciar a reprodução do vídeo.');
+              }
+            });
+            return;
+          }
+          if (!(err instanceof DOMException && err.name === 'AbortError')) {
+            setError('Não foi possível reproduzir o vídeo.');
+          }
+        });
+      }
     } else {
       video.pause();
       bot?.pause();
+      rgt?.pause();
       cmp?.pause();
       da?.pause();
       ea?.pause();
@@ -1057,6 +1172,9 @@ export function ClipEditorView({
     video.currentTime = target;
     if (bottomVideoRef.current && previewMode === 'live') {
       bottomVideoRef.current.currentTime = target;
+    }
+    if (rightVideoRef.current && previewMode === 'live') {
+      rightVideoRef.current.currentTime = target;
     }
     if (beforeCompareVideoRef.current && previewMode === 'live') {
       beforeCompareVideoRef.current.currentTime = target;
@@ -1128,12 +1246,26 @@ export function ClipEditorView({
     }
   };
 
-  const handleSuggestSmartLayout = async () => {
+  const handleSuggestSmartLayout = async (
+    overrides?: Partial<SmartLayoutConfig> & { respectUserCameraBox?: boolean }
+  ) => {
     if (!clip) return;
     setDetectingSplit(true);
     setError(null);
     try {
-      const { clip: updated } = await api.clips.suggestSmartLayout(clip.id, smartLayout.camera);
+      const { clip: updated } = await api.clips.suggestSmartLayout(clip.id, {
+        camera: overrides?.camera ?? smartLayout.camera,
+        respectUserCameraBox: overrides?.respectUserCameraBox ?? userDrewCameraRef.current,
+        preset: overrides?.preset ?? smartLayout.preset ?? 'auto',
+        webcamRatio: overrides?.webcamRatio ?? smartLayout.webcamRatio ?? 0.4,
+        speakerTopRatio: overrides?.speakerTopRatio ?? smartLayout.speakerTopRatio,
+        transitionDurationSec:
+          overrides?.transitionDurationSec ?? smartLayout.transitionDurationSec ?? 0.35,
+        minDwellSec: overrides?.minDwellSec ?? smartLayout.minDwellSec ?? 3.0,
+        hysteresisMargin: overrides?.hysteresisMargin ?? smartLayout.hysteresisMargin ?? 0.15,
+        primaryFocus: overrides?.primaryFocus ?? smartLayout.primaryFocus ?? 'auto',
+        manualOverrides: overrides?.manualOverrides ?? smartLayout.manualOverrides,
+      });
       setClip(updated);
       setSmartLayout(updated.smartLayout ?? smartLayout);
       setFramingMode('smart_layout');
@@ -1141,7 +1273,9 @@ export function ClipEditorView({
       onClipUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao sugerir layouts.');
-    } finally { setDetectingSplit(false); }
+    } finally {
+      setDetectingSplit(false);
+    }
   };
 
   const pointerPosition = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -1156,6 +1290,7 @@ export function ClipEditorView({
     if (!selectingCamera) return;
     const point = pointerPosition(event);
     cameraSelectionStart.current = point;
+    userDrewCameraRef.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
     setSmartLayout((prev) => ({ ...prev, autoDetected: false, camera: { ...prev.camera, x: point.x, y: point.y, width: 0.02, height: 0.02 } }));
   };
@@ -1180,23 +1315,96 @@ export function ClipEditorView({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
 
-  const handleRegenerateTitles = async () => {
+  const handleGenerateTitles = async (mode: TitleToneMode = 'balanced') => {
     if (!clip) return;
     setRegeneratingTitles(true);
     setError(null);
     try {
-      const { clip: updated } = await api.clips.regenerateTitles(clip.id);
+      const { clip: updated, titleGenerator: nextGen } = await api.clips.generateTitles(clip.id, {
+        mode,
+        count: 7,
+        currentTitle: title,
+      });
       setClip(updated);
-      setTitle(updated.title);
-      setTitleSuggestions(updated.longVideo?.titleSuggestions ?? [updated.title]);
-      setSelectedTitleIndex(updated.longVideo?.selectedTitleIndex ?? 0);
+      setTitleGenerator(nextGen);
+      setTitleSuggestions(nextGen.suggestions.map((s) => s.title));
       onClipUpdated();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Erro ao regenerar sugestões de título.'
+        err instanceof Error ? err.message : 'Erro ao gerar sugestões de título.'
       );
     } finally {
       setRegeneratingTitles(false);
+    }
+  };
+
+  const handleSelectTitleSuggestion = async (suggestion: GeneratedTitleSuggestion) => {
+    if (!clip) return;
+    setTitle(suggestion.title);
+    const nextIdx = titleSuggestions.findIndex((t) => t === suggestion.title);
+    if (nextIdx >= 0) setSelectedTitleIndex(nextIdx);
+    const nextGenerator: ClipTitleGeneratorState | undefined = titleGenerator
+      ? {
+          ...titleGenerator,
+          selectedTitleId: suggestion.id,
+          selectedTitle: suggestion.title,
+          updatedAt: new Date().toISOString(),
+        }
+      : undefined;
+    if (nextGenerator) setTitleGenerator(nextGenerator);
+
+    setSavingTitleOnly(true);
+    setError(null);
+    try {
+      const { clip: updated } = await api.clips.update(clip.id, {
+        title: suggestion.title,
+        selectedTitleId: suggestion.id,
+        titleGenerator: nextGenerator,
+      });
+      setClip(updated);
+      if (updated.titleGenerator) setTitleGenerator(updated.titleGenerator);
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 2000);
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao selecionar título.');
+    } finally {
+      setSavingTitleOnly(false);
+    }
+  };
+
+  const handleSaveTitleOnly = async () => {
+    if (!clip || !title.trim()) return;
+    setSavingTitleOnly(true);
+    setError(null);
+    const cleanTitle = title.trim();
+    const matched = titleGenerator?.suggestions.find(
+      (s) => s.title.trim().toLowerCase() === cleanTitle.toLowerCase()
+    );
+    const nextGenerator: ClipTitleGeneratorState | undefined = titleGenerator
+      ? {
+          ...titleGenerator,
+          selectedTitleId: matched?.id,
+          selectedTitle: cleanTitle,
+          updatedAt: new Date().toISOString(),
+        }
+      : undefined;
+    try {
+      const { clip: updated } = await api.clips.update(clip.id, {
+        title: cleanTitle,
+        selectedTitleId: matched?.id,
+        titleGenerator: nextGenerator,
+      });
+      setClip(updated);
+      setTitle(updated.title);
+      if (updated.titleGenerator) setTitleGenerator(updated.titleGenerator);
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 2000);
+      onClipUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar título.');
+    } finally {
+      setSavingTitleOnly(false);
     }
   };
 
@@ -1242,7 +1450,9 @@ export function ClipEditorView({
       const { clip: updated } = await api.clips.update(clip.id, {
         title,
         selectedTitleIndex: nextSuggestions ? selectedTitleIndex : undefined,
+        selectedTitleId: titleGenerator?.selectedTitleId,
         titleSuggestions: nextSuggestions,
+        titleGenerator: titleGenerator ?? undefined,
         smartCropMode,
         startTime,
         endTime,
@@ -1270,6 +1480,9 @@ export function ClipEditorView({
         talkingEdit: talkingEdit ?? undefined,
       });
       setClip(updated);
+      if (updated.titleGenerator) {
+        setTitleGenerator(updated.titleGenerator);
+      }
       if (updated.longVideo?.titleSuggestions) {
         setTitleSuggestions(updated.longVideo.titleSuggestions);
         setSelectedTitleIndex(updated.longVideo.selectedTitleIndex ?? 0);
@@ -2283,6 +2496,11 @@ export function ClipEditorView({
       bot.currentTime = startAt;
       void bot.play().catch(() => undefined);
     }
+    const rgt = rightVideoRef.current;
+    if (rgt && framingMode === 'smart_layout') {
+      rgt.currentTime = startAt;
+      void rgt.play().catch(() => undefined);
+    }
   };
 
   const handleToggleMusicPreview = () => {
@@ -3174,38 +3392,138 @@ export function ClipEditorView({
   const fullStartPct = (startTime / Math.max(1, media.durationSec)) * 100;
   const fullEndPct = (endTime / Math.max(1, media.durationSec)) * 100;
 
+  const handleExtendClip = (edge: 'start' | 'end', deltaSec = 2) => {
+    if (edge === 'start') {
+      setStartTime((prev) =>
+        Math.max(0, Math.min(endTime - 1, Number((prev - deltaSec).toFixed(1))))
+      );
+    } else {
+      setEndTime((prev) =>
+        Math.min(media.durationSec, Math.max(startTime + 1, Number((prev + deltaSec).toFixed(1))))
+      );
+    }
+  };
+
+  const openInspectorTool = (tab: typeof inspectorTab) => {
+    if (inspectorTab === tab && inspectorOpen) {
+      setInspectorOpen(false);
+    } else {
+      setInspectorTab(tab);
+      setInspectorOpen(true);
+    }
+  };
+
+  const cycleAspectRatio = () => {
+    const order: AspectRatio[] = ['9:16', '1:1', '16:9'];
+    const next = order[(order.indexOf(aspectRatio) + 1) % order.length];
+    setAspectRatio(next);
+    if (framingMode === 'split_screen' && next !== '9:16') {
+      setFramingMode('center');
+    }
+  };
+
+  const framingLabel =
+    framingMode === 'split_screen'
+      ? 'Tela Dividida'
+      : framingMode === 'smart_layout'
+        ? 'Smart Layout'
+        : framingMode === 'manual'
+          ? 'Manual'
+          : 'Centro';
+
+  const railTools: Array<{
+    id: typeof inspectorTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    activeIndicator?: boolean;
+  }> = [
+    { id: 'trim', label: 'Recorte', icon: Scissors },
+    { id: 'titles', label: 'Títulos IA', icon: Pencil, activeIndicator: Boolean(titleGenerator?.suggestions?.length) },
+    { id: 'autohook', label: 'Auto Hook', icon: Sparkles, activeIndicator: autoHook.enabled },
+    { id: 'subtitles', label: 'Legendas', icon: Captions, activeIndicator: subtitleStyle.enabled },
+    {
+      id: 'caption_translation',
+      label: 'Trad. Leg.',
+      icon: Languages,
+      activeIndicator: captionTranslation.enabled,
+    },
+    {
+      id: 'dubbing',
+      label: 'Dublagem',
+      icon: Mic,
+      activeIndicator: voiceDubbing.enabled,
+    },
+    { id: 'audio', label: 'Áudio IA', icon: Volume2, activeIndicator: enhanceAudio.enabled },
+    { id: 'sfx', label: 'Auto SFX', icon: Music, activeIndicator: autoSfx.enabled },
+    {
+      id: 'motion',
+      label: 'Motion',
+      icon: Type,
+      activeIndicator: motionGraphics.enabled,
+    },
+    { id: 'zoom', label: 'Auto Zoom', icon: ZoomIn, activeIndicator: autoZoom.enabled },
+    {
+      id: 'transitions',
+      label: 'Transições',
+      icon: Wand2,
+      activeIndicator: autoTransitions.enabled,
+    },
+    {
+      id: 'autocolor',
+      label: 'Cor',
+      icon: Palette,
+      activeIndicator: autoColor.enabled,
+    },
+    {
+      id: 'cleanup',
+      label: 'Limpeza',
+      icon: AudioLines,
+      activeIndicator: speechCleanup.enabled,
+    },
+    ...(talkingEdit
+      ? [{ id: 'talking' as const, label: 'Pós-Prod.', icon: SlidersHorizontal }]
+      : []),
+    { id: 'transcript', label: 'Texto', icon: FileText },
+  ];
+
+  const activeToolTitle =
+    railTools.find((t) => t.id === inspectorTab)?.label ?? 'Inspetor';
+
+  const filteredTranscriptSegments = transcriptSearch.trim()
+    ? clipSegments.filter((seg) =>
+        seg.text.toLowerCase().includes(transcriptSearch.trim().toLowerCase())
+      )
+    : clipSegments;
+
   return (
-    <div className="flex h-[calc(100vh-56px)] flex-col bg-[#09090B]">
-      {/* Editor Top Sub-bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-[#111114] px-5 py-3">
-        <div className="flex items-center gap-3 min-w-0">
+    <div className="flex h-[calc(100vh-56px)] flex-col bg-[#050507] text-zinc-100">
+      {/* Editor Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#0B0B0D] px-4 py-2.5 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             onClick={() => onBack(clip.projectId)}
-            className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors shrink-0"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
             aria-label="Voltar para o projeto"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ChevronLeft className="h-4 w-4" />
           </button>
-          <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold text-zinc-100">
-              {title || clip.title}
-            </h1>
-            <p className="text-xs font-mono text-zinc-400 tabular-nums">
-              {formatTimecode(startTime)} – {formatTimecode(endTime)} ·{' '}
-              {formatTimecode(clipDuration)} · {aspectRatio}
-            </p>
-          </div>
+          <h1 className="truncate font-display text-sm font-semibold tracking-tight text-zinc-100 max-w-[260px] sm:max-w-[380px]">
+            {title || clip.title}
+          </h1>
+          <span className="hidden md:inline-block font-mono text-[11px] text-zinc-500 tabular-nums shrink-0">
+            {formatTimecode(startTime)} – {formatTimecode(endTime)} · {aspectRatio}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {(talkingEdit || autoColor.enabled || speechCleanup.changes.some((c) => c.status === 'approved')) &&
             previewMode === 'live' && (
-            <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+            <div className="hidden xl:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#050507] p-0.5">
               <button
                 type="button"
                 onClick={() => handleChangeColorCompareMode('before')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   colorCompareMode === 'before'
                     ? 'bg-zinc-800 text-zinc-100'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -3217,7 +3535,7 @@ export function ClipEditorView({
               <button
                 type="button"
                 onClick={() => handleChangeColorCompareMode('split')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   colorCompareMode === 'split'
                     ? 'bg-amber-600 text-white'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -3228,7 +3546,7 @@ export function ClipEditorView({
               <button
                 type="button"
                 onClick={() => handleChangeColorCompareMode('after')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   colorCompareMode === 'after'
                     ? 'bg-indigo-600 text-white'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -3239,11 +3557,11 @@ export function ClipEditorView({
             </div>
           )}
 
-          <div className="hidden sm:flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] p-1">
+          <div className="hidden sm:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#050507] p-0.5">
             <button
               type="button"
               onClick={() => setPreviewMode('live')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 previewMode === 'live'
                   ? 'bg-zinc-800 text-zinc-100'
                   : 'text-zinc-400 hover:text-zinc-200'
@@ -3255,7 +3573,7 @@ export function ClipEditorView({
               type="button"
               disabled={clip.renderStatus !== 'ready'}
               onClick={() => setPreviewMode('rendered')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer ${
                 previewMode === 'rendered'
                   ? 'bg-zinc-800 text-zinc-100'
                   : 'text-zinc-400 hover:text-zinc-200'
@@ -3269,7 +3587,7 @@ export function ClipEditorView({
             type="button"
             disabled={saving}
             onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#161619] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {savedNotice ? (
               <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -3283,12 +3601,12 @@ export function ClipEditorView({
             type="button"
             disabled={rendering}
             onClick={handleRender}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#1A1A1F] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {rendering ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
             )}
             {rendering ? 'Renderizando...' : 'Renderizar MP4'}
           </button>
@@ -3297,7 +3615,7 @@ export function ClipEditorView({
             <button
               type="button"
               onClick={() => setExportMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               Exportar
@@ -3306,14 +3624,14 @@ export function ClipEditorView({
             {exportMenuOpen && (
               <div
                 onMouseLeave={() => setExportMenuOpen(false)}
-                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-zinc-800 bg-[#141416] p-1.5 shadow-2xl space-y-1 text-xs"
+                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-white/[0.1] bg-[#141417] p-1.5 shadow-2xl space-y-1 text-xs"
               >
                 {clip.renderStatus === 'ready' && (
                   <a
                     href={api.clips.getDownloadUrl(clip.id)}
                     download
                     onClick={() => setExportMenuOpen(false)}
-                    className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-100 hover:bg-zinc-800"
+                    className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-100 hover:bg-white/[0.06]"
                   >
                     <span>MP4 Renderizado (Ativo)</span>
                     <Download className="h-3.5 w-3.5 text-zinc-400" />
@@ -3326,7 +3644,7 @@ export function ClipEditorView({
                   })}
                   download
                   onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                  className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
                 >
                   <span>MP4 Original (Áudio + Leg. Original)</span>
                   <Download className="h-3.5 w-3.5 text-zinc-400" />
@@ -3340,7 +3658,7 @@ export function ClipEditorView({
                       })}
                       download
                       onClick={() => setExportMenuOpen(false)}
-                      className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                      className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
                     >
                       <span>MP4 Leg. Traduzida ({getLanguageShortTag(captionTranslation.targetLanguage)})</span>
                       <Download className="h-3.5 w-3.5 text-indigo-400" />
@@ -3352,7 +3670,7 @@ export function ClipEditorView({
                       })}
                       download
                       onClick={() => setExportMenuOpen(false)}
-                      className="flex items-center justify-between rounded-md px-2.5 py-2 text-zinc-200 hover:bg-zinc-800"
+                      className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
                     >
                       <span>MP4 Legenda Bilíngue</span>
                       <Download className="h-3.5 w-3.5 text-zinc-400" />
@@ -3370,13 +3688,13 @@ export function ClipEditorView({
                     })}
                     download
                     onClick={() => setExportMenuOpen(false)}
-                    className="flex items-center justify-between rounded-md px-2.5 py-2 text-emerald-200 hover:bg-zinc-800"
+                    className="flex items-center justify-between rounded-lg px-2.5 py-2 text-emerald-200 hover:bg-white/[0.06]"
                   >
                     <span>MP4 Dublado ({getLanguageShortTag(voiceDubbing.targetLanguage)})</span>
                     <Download className="h-3.5 w-3.5 text-emerald-400" />
                   </a>
                 )}
-                <div className="my-1 border-t border-zinc-800" />
+                <div className="my-1 border-t border-white/[0.08]" />
                 <a
                   href={api.captionTranslation.getExportSubtitlesUrl(clip.id, {
                     format: 'srt',
@@ -3384,7 +3702,7 @@ export function ClipEditorView({
                   })}
                   download
                   onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-md px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06]"
                 >
                   <span>Baixar Legendas .SRT</span>
                   <span className="font-mono text-[10px] text-zinc-500">SRT</span>
@@ -3396,7 +3714,7 @@ export function ClipEditorView({
                   })}
                   download
                   onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-md px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06]"
                 >
                   <span>Baixar Legendas .VTT</span>
                   <span className="font-mono text-[10px] text-zinc-500">VTT</span>
@@ -3408,27 +3726,331 @@ export function ClipEditorView({
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 border-b border-red-900/50 bg-red-950/30 px-5 py-2 text-xs text-red-300">
+        <div className="flex items-center gap-2 border-b border-red-900/50 bg-red-950/30 px-5 py-2 text-xs text-red-300 shrink-0">
           <AlertCircle className="h-3.5 w-3.5 text-red-400" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* Main Studio Area */}
-      <div className="flex flex-1 flex-col overflow-hidden lg:flex-row">
-        {/* Left/Center Video Stage + Timeline */}
-        <div className="flex flex-1 flex-col justify-between overflow-y-auto p-5">
+      {/* Main 3-Pane Studio Area */}
+      <div className="flex flex-1 min-h-0 flex-col overflow-y-auto lg:overflow-hidden lg:flex-row">
+        {/* Left Pane: Interactive Transcript & Quick Cleanup */}
+        <section
+          aria-label="Transcrição do corte"
+          className="flex w-full shrink-0 flex-col border-b border-white/[0.08] bg-[#0B0B0D] lg:w-[360px] xl:w-[410px] lg:border-b-0 lg:border-r max-h-[240px] lg:max-h-none min-h-0"
+        >
+          {/* Transcript Toolbar */}
+          <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => openInspectorTool('cleanup')}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                inspectorTab === 'cleanup' && inspectorOpen
+                  ? 'border-white/25 bg-white/10 text-white'
+                  : 'border-white/[0.1] bg-[#141417] text-zinc-200 hover:bg-zinc-800'
+              }`}
+            >
+              <AudioLines className="h-3.5 w-3.5 text-zinc-300" />
+              <span>Speech cleanup</span>
+            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setTranscriptSearchOpen((prev) => !prev)}
+                title="Buscar na transcrição"
+                aria-label="Buscar na transcrição"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                  transcriptSearchOpen || transcriptSearch
+                    ? 'bg-white/10 text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
+                }`}
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openInspectorTool('subtitles')}
+                title="Estilo das legendas"
+                aria-label="Estilo das legendas"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                  inspectorTab === 'subtitles' && inspectorOpen
+                    ? 'bg-white/10 text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
+                }`}
+              >
+                <Captions className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openInspectorTool('transcript')}
+                title="Abrir editor completo da transcrição"
+                aria-label="Abrir editor completo da transcrição"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                  inspectorTab === 'transcript' && inspectorOpen
+                    ? 'bg-white/10 text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
+                }`}
+              >
+                <FileText className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {transcriptSearchOpen && (
+            <div className="border-b border-white/[0.06] px-4 py-2 shrink-0">
+              <div className="flex items-center gap-2 rounded-lg border border-white/[0.1] bg-[#050507] px-2.5 py-1.5">
+                <Search className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                <input
+                  type="text"
+                  value={transcriptSearch}
+                  onChange={(e) => setTranscriptSearch(e.target.value)}
+                  placeholder="Filtrar palavras na transcrição..."
+                  className="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                />
+                {transcriptSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setTranscriptSearch('')}
+                    className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                    aria-label="Limpar busca"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Transcript Scroll Body */}
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#141417] p-1">
+                <button
+                  type="button"
+                  onClick={() => handleExtendClip('start', 2)}
+                  disabled={startTime <= 0}
+                  title="Antecipar início em 2s"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>2s início</span>
+                </button>
+                <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => handleExtendClip('end', 2)}
+                  disabled={endTime >= media.durationSec}
+                  title="Estender fim em 2s"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Estender +2s</span>
+                </button>
+              </div>
+              <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                {clipSegments.length} {clipSegments.length === 1 ? 'fala' : 'falas'}
+              </span>
+            </div>
+
+            {filteredTranscriptSegments.length === 0 ? (
+              <p className="py-8 text-center text-xs text-zinc-500">
+                {transcriptSearch
+                  ? 'Nenhum trecho encontrado para esta busca.'
+                  : 'Nenhum segmento transcrito dentro deste intervalo.'}
+              </p>
+            ) : (
+              <div className="space-y-3 text-[15px] leading-[1.75] text-zinc-300">
+                {filteredTranscriptSegments.map((seg, idx) => {
+                  const prevSeg = idx > 0 ? filteredTranscriptSegments[idx - 1] : null;
+                  const gapSec = prevSeg ? Number((seg.start - prevSeg.end).toFixed(2)) : 0;
+                  const isActiveSeg =
+                    currentTime >= seg.start && currentTime <= seg.end + 0.05;
+                  const isEditing = editingTranscriptSegId === seg.id;
+
+                  return (
+                    <div key={seg.id} className="group space-y-1">
+                      {gapSec >= 0.35 && (
+                        <button
+                          type="button"
+                          onClick={() => seekToAbsolute(prevSeg!.end)}
+                          title="Pausa detectada — clique para ir até este ponto"
+                          className="mr-1.5 inline-flex items-center rounded border border-white/[0.1] bg-[#161619] px-1.5 py-0.5 align-middle font-mono text-[11px] text-zinc-400 hover:border-white/25 hover:text-zinc-200 tabular-nums cursor-pointer"
+                        >
+                          {gapSec.toFixed(2)}s
+                        </button>
+                      )}
+
+                      {isEditing ? (
+                        <div className="rounded-lg border border-indigo-500/40 bg-[#050507] p-2.5 space-y-2">
+                          <textarea
+                            rows={2}
+                            autoFocus
+                            value={seg.text}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setSegments((prev) =>
+                                prev.map((item) =>
+                                  item.id === seg.id ? { ...item, text: val } : item
+                                )
+                              );
+                            }}
+                            className="w-full bg-transparent text-sm text-zinc-100 focus:outline-none resize-none"
+                          />
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => setEditingTranscriptSegId(null)}
+                              className="rounded bg-white px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-zinc-200 cursor-pointer"
+                            >
+                              Concluir
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          className={`relative rounded-lg px-2 py-1 -mx-2 transition-colors ${
+                            isActiveSeg
+                              ? 'bg-white/[0.07] text-white'
+                              : 'hover:bg-white/[0.03]'
+                          }`}
+                        >
+                          {seg.words && seg.words.length > 0 ? (
+                            <span className="inline">
+                              {seg.words.map((w, wIdx) => {
+                                const isActiveWord =
+                                  currentTime >= w.start && currentTime <= w.end + 0.08;
+                                return (
+                                  <button
+                                    key={`${seg.id}-w-${wIdx}`}
+                                    type="button"
+                                    onClick={() => seekToAbsolute(w.start)}
+                                    className={`inline text-left transition-colors cursor-pointer ${
+                                      isActiveWord
+                                        ? 'text-white underline decoration-indigo-400 underline-offset-4'
+                                        : isActiveSeg
+                                          ? 'text-zinc-100'
+                                          : 'text-zinc-300 hover:text-white'
+                                    }`}
+                                  >
+                                    {w.word}{' '}
+                                  </button>
+                                );
+                              })}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => seekToAbsolute(seg.start)}
+                              className="inline text-left cursor-pointer"
+                            >
+                              {seg.text}
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setEditingTranscriptSegId(seg.id)}
+                            title="Editar fala"
+                            aria-label="Editar fala"
+                            className="ml-2 inline-flex h-5 w-5 items-center justify-center rounded text-zinc-500 opacity-0 group-hover:opacity-100 hover:bg-white/[0.08] hover:text-zinc-200 transition-opacity align-middle cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Center Video Stage */}
+        <div className="flex flex-1 min-w-0 min-h-[300px] flex-col bg-[#050507] overflow-hidden">
+          {/* Quick Stage Toolbar */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 border-b border-white/[0.06] bg-[#08080A] px-4 py-2 text-xs shrink-0">
+            <button
+              type="button"
+              onClick={cycleAspectRatio}
+              title="Clique para alternar a proporção (9:16, 1:1, 16:9)"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className="font-mono text-[11px] font-medium text-white tabular-nums">
+                {aspectRatio}
+              </span>
+            </button>
+
+            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => openInspectorTool('trim')}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Layout className="h-3.5 w-3.5 text-zinc-400" />
+              <span>Layout: {framingLabel}</span>
+            </button>
+
+            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => openInspectorTool('autocolor')}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Palette className="h-3.5 w-3.5 text-zinc-400" />
+              <span>
+                Cor:{' '}
+                <span className={autoColor.enabled ? 'text-emerald-300' : 'text-zinc-400'}>
+                  {autoColor.enabled ? 'ON' : 'OFF'}
+                </span>
+              </span>
+            </button>
+
+            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => openInspectorTool('subtitles')}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Captions className="h-3.5 w-3.5 text-zinc-400" />
+              <span>
+                Legendas:{' '}
+                <span className={subtitleStyle.enabled ? 'text-white' : 'text-zinc-400'}>
+                  {subtitleStyle.enabled ? 'ON' : 'OFF'}
+                </span>
+              </span>
+            </button>
+
+            {voiceDubbing.enabled && (
+              <>
+                <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => openInspectorTool('dubbing')}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-indigo-300 hover:bg-white/[0.06] hover:text-indigo-200 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  <span>Dublagem: {getLanguageShortTag(voiceDubbing.targetLanguage)}</span>
+                </button>
+              </>
+            )}
+          </div>
+
           {/* Aspect Ratio Video Frame */}
-          <div className="flex flex-1 items-center justify-center min-h-[340px]">
+          <div className="flex flex-1 min-h-[240px] items-center justify-center p-3 sm:p-5 overflow-hidden">
             <div
-              className={`relative overflow-hidden rounded-xl border border-zinc-800 bg-black shadow-2xl ${
+              className={`relative overflow-hidden rounded-xl border border-white/[0.12] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)] ${
                 selectingCamera && framingMode === 'smart_layout'
-                  ? 'w-full max-w-2xl max-h-[54vh]'
+                  ? 'w-full max-w-2xl max-h-full'
                   : aspectRatio === '9:16'
-                  ? 'aspect-[9/16] h-[54vh] max-h-[540px]'
-                  : aspectRatio === '1:1'
-                    ? 'aspect-square h-[52vh] max-h-[480px]'
-                    : 'aspect-video w-full max-w-2xl'
+                    ? 'aspect-[9/16] h-full max-h-[540px] min-h-[220px] w-auto max-w-full'
+                    : aspectRatio === '1:1'
+                      ? 'aspect-square h-full max-h-[480px] min-h-[220px] w-auto max-w-full'
+                      : 'aspect-video w-full max-w-2xl max-h-full'
               }`}
               style={selectingCamera && framingMode === 'smart_layout' ? { aspectRatio: `${media.width}/${media.height}` } : undefined}
             >
@@ -3436,12 +4058,17 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
+                    playsInline
+                    preload="auto"
                     muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
-                    onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
+                    onLoadedMetadata={(event) => {
+                      event.currentTarget.currentTime = Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                    }}
                     onTimeUpdate={handleTimeUpdate}
                     onPlay={() => setIsPlaying(true)}
                     onPause={() => setIsPlaying(false)}
+                    onError={(e) => handleVideoElementError(e, 'o vídeo para reprodução')}
                     className="pointer-events-none absolute inset-0 h-full w-full object-fill"
                   />
                   <div
@@ -3473,10 +4100,17 @@ export function ClipEditorView({
               ) : previewMode === 'rendered' && clip.renderStatus === 'ready' ? (
                 <video
                   ref={videoRef}
+                  playsInline
+                  preload="auto"
                   src={`/api/v1/clips/${clip.id}/stream?t=${clip.renderedAt || ''}`}
+                  onLoadedMetadata={(event) => {
+                    const rel = Math.max(0, Math.min(clipDuration, currentTime - startTime));
+                    if (rel > 0.05) event.currentTarget.currentTime = rel;
+                  }}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
                   onTimeUpdate={handleTimeUpdate}
+                  onError={(e) => handleVideoElementError(e, 'o vídeo renderizado')}
                   onClick={togglePlay}
                   loop
                   className="h-full w-full object-contain cursor-pointer"
@@ -3484,28 +4118,171 @@ export function ClipEditorView({
               ) : framingMode === 'smart_layout' ? (
                 (() => {
                   const relative = Math.max(0, currentTime - startTime);
-                  const interval = smartLayout.intervals.find((item) => relative >= item.start && relative < item.end);
-                  const mode = interval?.mode ?? 'stacked';
-                  const fullCam = mode === 'camera_full';
-                  const fullGameplay = mode === 'gameplay_full';
-                  const fx = interval?.focus?.x ?? 0.5;
-                  const fy = interval?.focus?.y ?? 0.5;
-                  const gpWidth = Math.min(1, (media.height * 9) / (16 * Math.max(1, media.width)));
-                  const focusRegion = {
-                    x: Math.max(0, Math.min(1 - gpWidth, fx - gpWidth / 2)),
-                    y: Math.max(0, Math.min(0.2, fy - 0.5)),
-                    width: gpWidth,
-                    height: 1,
+                  const activeInterval =
+                    smartLayout.intervals.find(
+                      (item) => relative >= item.start && relative < item.end
+                    ) ??
+                    smartLayout.intervals[smartLayout.intervals.length - 1] ?? {
+                      start: 0,
+                      end: Math.max(1, endTime - startTime),
+                      mode: 'webcam_gameplay' as const,
+                    };
+
+                  const transMs = Math.round((smartLayout.transitionDurationSec ?? 0.35) * 1000);
+
+                  if (smartLayout.enabled === false) {
+                    const fallbackCrop = computeCoverCropRect({
+                      srcWidth: media.width,
+                      srcHeight: media.height,
+                      targetWidth: 1080,
+                      targetHeight: 1920,
+                    });
+                    return (
+                      <div
+                        className="relative h-full w-full overflow-hidden bg-black cursor-pointer"
+                        style={{
+                          transform: liveTransitionEval.videoStyle.transform,
+                          opacity: liveTransitionEval.videoStyle.opacity,
+                          filter: composedLiveFilter,
+                        }}
+                        onClick={togglePlay}
+                      >
+                        <video
+                          ref={videoRef}
+                          playsInline
+                          preload="auto"
+                          muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
+                          src={`/api/v1/media/${media.id}/stream`}
+                          onLoadedMetadata={(event) => {
+                            event.currentTarget.currentTime = Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                          }}
+                          onPlay={() => setIsPlaying(true)}
+                          onPause={() => setIsPlaying(false)}
+                          onTimeUpdate={handleTimeUpdate}
+                          onError={(e) => handleVideoElementError(e, 'o vídeo para reprodução')}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            maxWidth: 'none',
+                            maxHeight: 'none',
+                            width: `${(1 / Math.max(0.01, fallbackCrop.normW)) * 100}%`,
+                            height: `${(1 / Math.max(0.01, fallbackCrop.normH)) * 100}%`,
+                            objectFit: 'fill',
+                            transform: `translate3d(${(-fallbackCrop.normX / Math.max(0.01, fallbackCrop.normW)) * 100}%, ${(-fallbackCrop.normY / Math.max(0.01, fallbackCrop.normH)) * 100}%, 0)`,
+                          }}
+                        />
+                      </div>
+                    );
+                  }
+
+                  const geom = resolveIntervalCompositionGeometry({
+                    config: smartLayout,
+                    interval: activeInterval,
+                    srcWidth: media.width,
+                    srcHeight: media.height,
+                    roundToEven: false,
+                  });
+
+                  const renderVideoCell = (
+                    cell: (typeof geom.cells)[number],
+                    cellIdx: number
+                  ) => {
+                    const isPrimary = cellIdx === 0;
+                    const isSecond = cellIdx === 1;
+                    const cellRef = isPrimary
+                      ? videoRef
+                      : isSecond
+                        ? bottomVideoRef
+                        : rightVideoRef;
+
+                    const crop = cell.crop;
+                    const coverStyle: React.CSSProperties = {
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      maxWidth: 'none',
+                      maxHeight: 'none',
+                      width: `${(1 / Math.max(0.01, crop.normW)) * 100}%`,
+                      height: `${(1 / Math.max(0.01, crop.normH)) * 100}%`,
+                      objectFit: 'fill',
+                      transform: `translate3d(${(-crop.normX / Math.max(0.01, crop.normW)) * 100}%, ${(-crop.normY / Math.max(0.01, crop.normH)) * 100}%, 0)`,
+                      transition:
+                        transMs > 0 ? `transform ${Math.min(450, transMs)}ms ease-out` : undefined,
+                    };
+
+                    return (
+                      <div
+                        key={`${cell.id}-${cellIdx}`}
+                        className="absolute overflow-hidden bg-black"
+                        style={{
+                          left: `${(cell.outX / geom.canvasWidth) * 100}%`,
+                          top: `${(cell.outY / geom.canvasHeight) * 100}%`,
+                          width: `${(cell.outW / geom.canvasWidth) * 100}%`,
+                          height: `${(cell.outH / geom.canvasHeight) * 100}%`,
+                          transition:
+                            transMs > 0
+                              ? `top ${transMs}ms ease, height ${transMs}ms ease, left ${transMs}ms ease, width ${transMs}ms ease`
+                              : undefined,
+                        }}
+                      >
+                        <video
+                          ref={cellRef}
+                          playsInline
+                          preload="auto"
+                          muted={
+                            isPrimary
+                              ? usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive
+                              : true
+                          }
+                          src={`/api/v1/media/${media.id}/stream${isPrimary ? '' : `?layer=${cell.id}_${cellIdx}`}`}
+                          onLoadedMetadata={(event) => {
+                            const syncTarget =
+                              !isPrimary && videoRef.current && videoRef.current.readyState >= 1
+                                ? videoRef.current.currentTime
+                                : Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                            event.currentTarget.currentTime = syncTarget;
+                            if (!isPrimary && videoRef.current && !videoRef.current.paused) {
+                              void event.currentTarget.play().catch(() => undefined);
+                            }
+                          }}
+                          onPlay={
+                            isPrimary
+                              ? () => {
+                                  setIsPlaying(true);
+                                  const mainT = videoRef.current?.currentTime ?? startTime;
+                                  [bottomVideoRef.current, rightVideoRef.current].forEach((sec) => {
+                                    if (!sec) return;
+                                    if (sec.readyState >= 1) sec.currentTime = mainT;
+                                    void sec.play().catch(() => undefined);
+                                  });
+                                }
+                              : undefined
+                          }
+                          onPause={
+                            isPrimary
+                              ? () => {
+                                  setIsPlaying(false);
+                                  bottomVideoRef.current?.pause();
+                                  rightVideoRef.current?.pause();
+                                }
+                              : undefined
+                          }
+                          onTimeUpdate={isPrimary ? handleTimeUpdate : undefined}
+                          onError={
+                            isPrimary
+                              ? (e) => handleVideoElementError(e, 'o vídeo para reprodução')
+                              : undefined
+                          }
+                          style={coverStyle}
+                        />
+                      </div>
+                    );
                   };
-                  const stackedContentRegion = {
-                    x: Math.max(0, Math.min(0.35, fx - 0.325)),
-                    y: 0,
-                    width: 0.65,
-                    height: 1,
-                  };
+
                   return (
                     <div
-                      className="flex h-full w-full flex-col cursor-pointer"
+                      className="relative h-full w-full cursor-pointer overflow-hidden bg-black"
                       style={{
                         transform: liveTransitionEval.videoStyle.transform,
                         opacity: liveTransitionEval.videoStyle.opacity,
@@ -3513,52 +4290,7 @@ export function ClipEditorView({
                       }}
                       onClick={togglePlay}
                     >
-                      {fullGameplay ? (
-                        <div className="relative h-full w-full overflow-hidden bg-black">
-                          <video
-                            ref={videoRef}
-                            muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
-                            src={`/api/v1/media/${media.id}/stream`}
-                            onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
-                            onPlay={() => setIsPlaying(true)}
-                            onPause={() => setIsPlaying(false)}
-                            onTimeUpdate={handleTimeUpdate}
-                            style={computeSmartRegionStyle(focusRegion, media.width, media.height, 1080 / 1920)}
-                          />
-                        </div>
-                      ) : (
-                        <>
-                          <div className={`relative w-full overflow-hidden bg-black ${fullCam ? 'h-full' : 'h-[37.5%] border-b border-zinc-800/70'}`}>
-                            <video
-                              ref={videoRef}
-                              muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
-                              src={`/api/v1/media/${media.id}/stream`}
-                              onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
-                              onPlay={() => {
-                                setIsPlaying(true);
-                                if (!fullCam && bottomVideoRef.current && videoRef.current) {
-                                  bottomVideoRef.current.currentTime = videoRef.current.currentTime;
-                                  void bottomVideoRef.current.play().catch(() => undefined);
-                                }
-                              }}
-                              onPause={() => { setIsPlaying(false); bottomVideoRef.current?.pause(); }}
-                              onTimeUpdate={handleTimeUpdate}
-                              style={computeSmartRegionStyle(smartLayout.camera, media.width, media.height, fullCam ? 1080 / 1920 : 1080 / 720)}
-                            />
-                          </div>
-                          {!fullCam && (
-                            <div className="relative h-[62.5%] w-full overflow-hidden bg-black">
-                              <video
-                                ref={bottomVideoRef}
-                                muted
-                                src={`/api/v1/media/${media.id}/stream`}
-                                onLoadedMetadata={(event) => { event.currentTarget.currentTime = currentTime; }}
-                                style={computeSmartRegionStyle(stackedContentRegion, media.width, media.height, 1080 / 1200)}
-                              />
-                            </div>
-                          )}
-                        </>
-                      )}
+                      {geom.cells.map((cell, idx) => renderVideoCell(cell, idx))}
                     </div>
                   );
                 })()
@@ -3572,13 +4304,20 @@ export function ClipEditorView({
                     <div className="relative h-1/2 w-full overflow-hidden border-b border-zinc-800/70 bg-black">
                       <video
                         ref={videoRef}
+                        playsInline
+                        preload="auto"
                         muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                         src={`/api/v1/media/${media.id}/stream`}
+                        onLoadedMetadata={(event) => {
+                          event.currentTarget.currentTime = Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                        }}
                         onPlay={() => {
                           setIsPlaying(true);
                           if (bottomVideoRef.current && videoRef.current) {
-                            bottomVideoRef.current.currentTime =
-                              videoRef.current.currentTime;
+                            if (bottomVideoRef.current.readyState >= 1) {
+                              bottomVideoRef.current.currentTime =
+                                videoRef.current.currentTime;
+                            }
                             void bottomVideoRef.current.play().catch(() => undefined);
                           }
                         }}
@@ -3587,6 +4326,7 @@ export function ClipEditorView({
                           bottomVideoRef.current?.pause();
                         }}
                         onTimeUpdate={handleTimeUpdate}
+                        onError={(e) => handleVideoElementError(e, 'o vídeo para reprodução')}
                         style={{
                           ...computeSplitLiveStyle(
                             splitScreen.swapPositions
@@ -3603,8 +4343,20 @@ export function ClipEditorView({
                     <div className="relative h-1/2 w-full overflow-hidden bg-black">
                       <video
                         ref={bottomVideoRef}
+                        playsInline
+                        preload="auto"
                         muted
-                        src={`/api/v1/media/${media.id}/stream`}
+                        src={`/api/v1/media/${media.id}/stream?layer=bottom`}
+                        onLoadedMetadata={(event) => {
+                          const syncTarget =
+                            videoRef.current && videoRef.current.readyState >= 1
+                              ? videoRef.current.currentTime
+                              : Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                          event.currentTarget.currentTime = syncTarget;
+                          if (videoRef.current && !videoRef.current.paused) {
+                            void event.currentTarget.play().catch(() => undefined);
+                          }
+                        }}
                         style={{
                           ...computeSplitLiveStyle(
                             splitScreen.swapPositions
@@ -3692,8 +4444,13 @@ export function ClipEditorView({
                 <>
                   <video
                     ref={videoRef}
+                    playsInline
+                    preload="auto"
                     muted={usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={`/api/v1/media/${media.id}/stream`}
+                    onLoadedMetadata={(event) => {
+                      event.currentTarget.currentTime = Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                    }}
                     onPlay={() => {
                       setIsPlaying(true);
                       if (usingDubbedAudioTrack && dubAudioRef.current && videoRef.current) {
@@ -3716,6 +4473,7 @@ export function ClipEditorView({
                       sfxMixAudioRef.current?.pause();
                     }}
                     onTimeUpdate={handleTimeUpdate}
+                    onError={(e) => handleVideoElementError(e, 'o vídeo para reprodução')}
                     onClick={togglePlay}
                     className="h-full w-full object-cover cursor-pointer"
                     style={{
@@ -3816,8 +4574,10 @@ export function ClipEditorView({
                     >
                       <video
                         ref={beforeCompareVideoRef}
+                        playsInline
+                        preload="auto"
                         muted
-                        src={`/api/v1/media/${media.id}/stream`}
+                        src={`/api/v1/media/${media.id}/stream?layer=compare`}
                         onLoadedMetadata={(e) => {
                           e.currentTarget.currentTime = currentTime;
                           if (isPlaying) {
@@ -4186,536 +4946,12 @@ export function ClipEditorView({
                     </div>
                   </>
                 )}
-            </div>
-          </div>
-
-          {/* Transport & Interactive Trim Timeline */}
-          <div className="mt-5 rounded-xl border border-zinc-800 bg-[#111114] p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => seekToAbsolute(currentTime - 5)}
-                  className="rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-800"
-                  title="Voltar 5s"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors"
-                >
-                  {isPlaying ? (
-                    <>
-                      <Pause className="h-3.5 w-3.5" />
-                      Pausar
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3.5 w-3.5" />
-                      Reproduzir
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => seekToAbsolute(currentTime + 5)}
-                  className="rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-800"
-                  title="Avançar 5s"
-                >
-                  <RotateCw className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-3">
-                {previewMode === 'live' && hasCachedDubbedAudio && (
-                  <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setDubAbMode('original')}
-                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
-                        dubAbMode === 'original'
-                          ? 'bg-zinc-800 text-zinc-100'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      Original
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDubAbMode('dubbed')}
-                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
-                        dubAbMode === 'dubbed'
-                          ? 'bg-indigo-600/35 text-indigo-200'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      Dublagem ({getLanguageShortTag(voiceDubbing.targetLanguage)})
-                    </button>
-                  </div>
-                )}
-                {previewMode === 'live' && hasCachedEnhancedAudio && !usingDubbedAudioTrack && (
-                  <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090B] p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setAbAudioMode('original')}
-                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
-                        abAudioMode === 'original'
-                          ? 'bg-zinc-800 text-zinc-100'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      Original
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAbAudioMode('enhanced')}
-                      className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap ${
-                        abAudioMode === 'enhanced'
-                          ? 'bg-emerald-500/20 text-emerald-200'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      Áudio IA
-                    </button>
-                  </div>
-                )}
-                <div className="font-mono text-xs text-zinc-300 tabular-nums">
-                  {formatTimecode(Math.max(0, currentTime - startTime))} /{' '}
-                  <span className="text-zinc-500">
-                    {formatTimecode(clipDuration)}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Full Video Range Timeline with Draggable Trim Handles */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 tabular-nums">
-                <span>Linha do tempo original ({formatTimecode(media.durationSec)})</span>
-                <span>
-                  Janela: {formatTimecode(startTime)} – {formatTimecode(endTime)}
-                </span>
-              </div>
-
-              <div
-                ref={timelineRef}
-                onClick={(e) => {
-                  if (!timelineRef.current || draggingHandle) return;
-                  const rect = timelineRef.current.getBoundingClientRect();
-                  const ratio = Math.max(
-                    0,
-                    Math.min(1, (e.clientX - rect.left) / rect.width)
-                  );
-                  seekToAbsolute(ratio * media.durationSec);
-                }}
-                className="relative h-10 w-full cursor-pointer select-none rounded-lg border border-zinc-800 bg-[#09090B]"
-              >
-                {/* Selected clip window */}
-                <div
-                  className="absolute top-0 bottom-0 bg-indigo-500/20 border-y border-indigo-500/60"
-                  style={{
-                    left: `${fullStartPct}%`,
-                    width: `${Math.max(1, fullEndPct - fullStartPct)}%`,
-                  }}
-                >
-                  {/* Start Handle */}
-                  <div
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      setDraggingHandle('start');
-                    }}
-                    className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-indigo-500 flex items-center justify-center"
-                    title="Arrastar início do corte"
-                  >
-                    <span className="h-4 w-0.5 bg-white/80 rounded" />
-                  </div>
-
-                  {/* End Handle */}
-                  <div
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      setDraggingHandle('end');
-                    }}
-                    className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-indigo-500 flex items-center justify-center"
-                    title="Arrastar fim do corte"
-                  >
-                    <span className="h-4 w-0.5 bg-white/80 rounded" />
-                  </div>
-                </div>
-
-                {/* Playhead */}
-                <div
-                  className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                  style={{
-                    left: `${
-                      fullStartPct +
-                      (relPlayhead / 100) * Math.max(0.5, fullEndPct - fullStartPct)
-                    }%`,
-                  }}
-                />
-              </div>
-            </div>
-
-            {/* 5-Track Post-Production Timeline (Talking Videos) */}
-            {talkingEdit && (
-              <div className="space-y-1.5 border-t border-zinc-800/80 pt-3">
-                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span className="font-medium text-zinc-300">
-                    Timeline multipista (5 faixas)
-                  </span>
-                  <span className="font-mono tabular-nums text-zinc-500">
-                    {talkingEdit.smartCuts.cutCount} cortes · -
-                    {talkingEdit.smartCuts.savedSec.toFixed(1)}s economizados
-                  </span>
-                </div>
-
-                {/* Track 1: Vídeo & Cortes */}
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="w-24 shrink-0 text-zinc-400">Vídeo &amp; Cortes</span>
-                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
-                    {talkingEdit.smartCuts.segments.map((seg) => {
-                      const left = (seg.start / clipDuration) * 100;
-                      const width = Math.max(
-                        0.8,
-                        ((seg.end - seg.start) / clipDuration) * 100
-                      );
-                      const isCut = seg.kind !== 'keep';
-                      return (
-                        <button
-                          key={seg.id}
-                          type="button"
-                          onClick={() => {
-                            seekToAbsolute(startTime + seg.start);
-                          }}
-                          title={`${seg.reason} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s)`}
-                          style={{ left: `${left}%`, width: `${width}%` }}
-                          className={`absolute top-0.5 bottom-0.5 rounded-sm ${
-                            isCut
-                              ? seg.approved
-                                ? 'bg-red-500/75 border border-red-400/60'
-                                : 'bg-amber-500/45 border border-amber-400/50'
-                              : 'bg-indigo-500/40'
-                          }`}
-                        />
-                      );
-                    })}
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                      style={{ left: `${relPlayhead}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Track 2: Áudio & Música */}
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="w-24 shrink-0 text-zinc-400">Áudio &amp; Música</span>
-                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80 flex items-center px-2">
-                    <span className="truncate font-mono text-[9px] text-emerald-300/90">
-                      {talkingEdit.audioEnhancement.enabled
-                        ? AUDIO_PRESET_LABELS[talkingEdit.audioEnhancement.preset]
-                        : 'Voz Original'}
-                      {talkingEdit.backgroundMusic.enabled
-                        ? ` + Música (${Math.round(talkingEdit.backgroundMusic.volume * 100)}%${talkingEdit.backgroundMusic.autoDucking ? ' · Ducking' : ''})`
-                        : ''}
-                    </span>
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                      style={{ left: `${relPlayhead}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Track 3: Legendas */}
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="w-24 shrink-0 text-zinc-400">Legendas</span>
-                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
-                    {subtitleStyle.enabled &&
-                      clipSegments.map((seg) => {
-                        const relS = Math.max(0, seg.start - startTime);
-                        const relE = Math.min(clipDuration, seg.end - startTime);
-                        const left = (relS / clipDuration) * 100;
-                        const width = Math.max(1, ((relE - relS) / clipDuration) * 100);
-                        return (
-                          <button
-                            key={seg.id}
-                            type="button"
-                            onClick={() => seekToAbsolute(seg.start)}
-                            title={seg.text}
-                            style={{ left: `${left}%`, width: `${width}%` }}
-                            className="absolute top-1 bottom-1 rounded-sm bg-amber-400/50 hover:bg-amber-400/80"
-                          />
-                        );
-                      })}
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                      style={{ left: `${relPlayhead}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Track 4: Gráficos & Hooks */}
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="w-24 shrink-0 text-zinc-400">Gráficos</span>
-                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
-                    {talkingEdit.hooks.enabled && !talkingEdit.hooks.keepOriginal && (
-                      <button
-                        type="button"
-                        onClick={() => seekToAbsolute(startTime)}
-                        style={{
-                          left: '0%',
-                          width: `${Math.min(100, (3.2 / clipDuration) * 100)}%`,
-                        }}
-                        title="Gancho de abertura"
-                        className="absolute top-1 bottom-1 rounded-sm bg-fuchsia-500/65"
-                      />
-                    )}
-                    {talkingEdit.graphics.enabled &&
-                      talkingEdit.graphics.items
-                        .filter((g) => g.enabled)
-                        .map((g) => (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => seekToAbsolute(startTime + g.start)}
-                            title={g.text}
-                            style={{
-                              left: `${(g.start / clipDuration) * 100}%`,
-                              width: `${Math.max(1.5, ((g.end - g.start) / clipDuration) * 100)}%`,
-                            }}
-                            className="absolute top-1 bottom-1 rounded-sm bg-sky-500/70 hover:bg-sky-400"
-                          />
-                        ))}
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                      style={{ left: `${relPlayhead}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Track 5: B-Roll */}
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="w-24 shrink-0 text-zinc-400">B-Roll</span>
-                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#09090B] border border-zinc-800/80">
-                    {talkingEdit.broll.suggestions
-                      .filter((b) => b.status !== 'rejected')
-                      .map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => seekToAbsolute(startTime + b.start)}
-                          title={`${b.title}${b.isIllustrative ? ' (Ilustrativo)' : ''}`}
-                          style={{
-                            left: `${(b.start / clipDuration) * 100}%`,
-                            width: `${Math.max(1.5, ((b.end - b.start) / clipDuration) * 100)}%`,
-                          }}
-                          className={`absolute top-1 bottom-1 rounded-sm ${
-                            b.status === 'accepted'
-                              ? 'bg-emerald-500/75'
-                              : 'bg-zinc-600/70'
-                          }`}
-                        />
-                      ))}
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                      style={{ left: `${relPlayhead}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {speechCleanup.changes.length > 0 && (
-              <div className="space-y-1.5 border-t border-zinc-800/80 pt-3">
-                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab('cleanup')}
-                    className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white"
-                  >
-                    <AudioLines className="h-3.5 w-3.5 text-indigo-400" />
-                    <span>Speech Cleanup</span>
-                  </button>
-                  <span className="font-mono tabular-nums text-zinc-500">
-                    -{speechCleanup.stats.savedSec.toFixed(1)}s ·{' '}
-                    {speechCleanup.stats.removedPausesCount +
-                      speechCleanup.stats.removedFillersCount +
-                      speechCleanup.stats.removedBadTakesCount}{' '}
-                    cortes
-                  </span>
-                </div>
-                <div className="relative h-5 w-full overflow-hidden rounded border border-zinc-800/80 bg-[#09090B]">
-                  {speechCleanup.changes.map((c) => {
-                    const left = (c.originalStartSec / clipDuration) * 100;
-                    const width = Math.max(
-                      0.9,
-                      ((c.originalEndSec - c.originalStartSec) / clipDuration) * 100
-                    );
-                    const tone =
-                      c.status === 'approved'
-                        ? 'bg-red-500/70 hover:bg-red-400'
-                        : c.status === 'pending'
-                          ? 'bg-amber-500/75 hover:bg-amber-400'
-                          : 'bg-emerald-500/55 hover:bg-emerald-400';
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => {
-                          seekToAbsolute(startTime + c.originalStartSec);
-                          setInspectorTab('cleanup');
-                        }}
-                        title={`${c.reason} (${c.originalStartSec.toFixed(1)}s–${c.originalEndSec.toFixed(1)}s)`}
-                        style={{ left: `${left}%`, width: `${width}%` }}
-                        className={`absolute top-1 bottom-1 rounded-sm ${tone}`}
-                      />
-                    );
-                  })}
-                  <div
-                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
-                    style={{ left: `${relPlayhead}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            <MotionGraphicsTimeline
-              config={motionGraphics}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              selectedElementId={selectedMotionId}
-              onChange={(next) => {
-                setMotionGraphics(next);
-                setPreviewMode('live');
-                setCompareView('after');
-              }}
-              onSelectElement={(id) => {
-                setSelectedMotionId(id);
-                if (id) setInspectorTab('motion');
-              }}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-            />
-
-            <SfxTimelineTrack
-              config={autoSfx}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              library={sfxLibrary}
-              selectedEventId={selectedSfxId}
-              playingSoloSfxId={playingSoloSfxId}
-              onSelectEvent={(id) => {
-                setSelectedSfxId(id);
-                if (id) setInspectorTab('sfx');
-              }}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-              onUpdateEvent={(eventId, patch) =>
-                void handleAutoSfxAction({
-                  action: 'update_event',
-                  eventId,
-                  eventPatch: patch,
-                })
-              }
-              onDeleteEvent={(eventId) =>
-                void handleAutoSfxAction({ action: 'delete_event', eventId })
-              }
-              onUndo={() => void handleAutoSfxAction({ action: 'undo' })}
-              onRedo={() => void handleAutoSfxAction({ action: 'redo' })}
-              onPlaySoloSfx={handlePlaySoloSfx}
-              onOpenSfxTab={() => setInspectorTab('sfx')}
-            />
-
-            <ZoomTimelineTrack
-              config={autoZoom}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              selectedKeyframeId={selectedZoomId}
-              onSelectKeyframe={(id) => {
-                setSelectedZoomId(id);
-                if (id) setInspectorTab('zoom');
-              }}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-              onUpdateKeyframe={(keyframeId, patch) =>
-                void handleAutoZoomAction({
-                  action: 'update_keyframe',
-                  keyframeId,
-                  keyframePatch: patch,
-                })
-              }
-              onDeleteKeyframe={(keyframeId) =>
-                void handleAutoZoomAction({ action: 'delete_keyframe', keyframeId })
-              }
-              onAddManualKeyframe={(sec) =>
-                void handleAutoZoomAction({
-                  action: 'add_manual_keyframe',
-                  manualKeyframe: { startSec: sec },
-                })
-              }
-              onUndo={() => void handleAutoZoomAction({ action: 'undo' })}
-              onRedo={() => void handleAutoZoomAction({ action: 'redo' })}
-              onOpenZoomTab={() => setInspectorTab('zoom')}
-            />
-
-            <TransitionsTimelineTrack
-              config={autoTransitions}
-              autoSfx={autoSfx}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              selectedEventId={selectedTransitionId}
-              onSelectEvent={(id) => {
-                setSelectedTransitionId(id);
-                if (id) setInspectorTab('transitions');
-              }}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-              onPreviewEvent={handlePreviewTransitionEvent}
-              onUpdateEvent={(eventId, patch) =>
-                void handleAutoTransitionsAction({
-                  action: 'update_event',
-                  eventId,
-                  patch,
-                })
-              }
-              onDeleteEvent={(eventId) =>
-                void handleAutoTransitionsAction({ action: 'delete_event', eventId })
-              }
-              onAddManualEvent={(sec) =>
-                void handleAutoTransitionsAction({
-                  action: 'add_manual_event',
-                  event: { startSec: sec, type: 'cross_dissolve' },
-                })
-              }
-              onUndo={() => void handleAutoTransitionsAction({ action: 'undo' })}
-              onRedo={() => void handleAutoTransitionsAction({ action: 'redo' })}
-              onOpenTransitionsTab={() => setInspectorTab('transitions')}
-              onSuggestSfxForTransition={(sec, type) =>
-                void handleSuggestSfxForTransition(sec, type)
-              }
-            />
-
-            <ColorTimelineTrack
-              config={autoColor}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              selectedSegmentId={selectedColorSegmentId}
-              onSelectSegment={(id) => setSelectedColorSegmentId(id)}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-              onSplitAtPlayhead={() =>
-                void handleAutoColorAction({
-                  action: 'split_segment',
-                  atSec: relPlayheadSec,
-                  clipDurationSec: clipDuration,
-                })
-              }
-              onReset={() => void handleAutoColorAction({ action: 'reset' })}
-              onUndo={() => void handleAutoColorAction({ action: 'undo' })}
-              onRedo={() => void handleAutoColorAction({ action: 'redo' })}
-              onOpenColorTab={() => setInspectorTab('autocolor')}
-            />
           </div>
         </div>
+        </div>
 
-        {/* Right Studio Inspector */}
-        <aside className="w-full lg:w-[390px] shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-800 bg-[#111114] flex flex-col">
+        {/* Right Side: Collapsible Inspector Drawer + Vertical Icon Tool Rail */}
+        <aside className="flex shrink-0 border-t border-white/[0.08] bg-[#0B0B0D] lg:border-t-0 lg:border-l min-h-0">
           <audio
             ref={audioPreviewRef}
             onEnded={() => setPreviewingMusic(false)}
@@ -4753,109 +4989,89 @@ export function ClipEditorView({
               className="hidden"
             />
           )}
-          <div className="border-b border-zinc-800 p-3 space-y-2">
-            <div className="flex items-center gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-[#09090B] p-1">
-              {(
-                [
-                  { id: 'trim', label: 'Recorte' },
-                  { id: 'autohook', label: 'Auto Hook' },
-                  { id: 'motion', label: 'Motion' },
-                  { id: 'cleanup', label: 'Limpeza' },
-                  { id: 'audio', label: 'Áudio IA' },
-                  { id: 'dubbing', label: 'Voice Dubbing' },
-                  { id: 'caption_translation', label: 'Trad. Legendas' },
-                  { id: 'sfx', label: 'Auto SFX' },
-                  { id: 'zoom', label: 'Auto Zoom' },
-                  { id: 'transitions', label: 'Auto Transitions' },
-                  { id: 'autocolor', label: 'Auto Color Correction' },
-                  ...(talkingEdit
-                    ? [{ id: 'talking' as const, label: 'Pós-Prod.' }]
-                    : []),
-                  { id: 'subtitles', label: 'Legendas' },
-                  { id: 'transcript', label: 'Transcrição' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setInspectorTab(tab.id)}
-                  className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    inspectorTab === tab.id
-                      ? 'bg-zinc-800 text-zinc-100'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
 
-            {(inspectorTab === 'dubbing' ||
-              inspectorTab === 'caption_translation' ||
-              Object.keys(clip.localizedVersions ?? {}).length > 0) && (
-              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/80 bg-[#09090B] px-2.5 py-1.5 text-[11px]">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="inline-flex items-center gap-1 text-zinc-400 mr-1">
-                    <Globe className="h-3 w-3 text-indigo-400" />
-                    Versões:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleActivateLocalizedVersion('original')}
-                    className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap ${
-                      !clip.activeLocalizedLanguage
-                        ? 'bg-zinc-800 text-zinc-100'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    Original
-                  </button>
-                  {Object.keys(clip.localizedVersions ?? {}).map((langKey) => {
-                    const isActive = clip.activeLocalizedLanguage === langKey;
-                    return (
-                      <div key={langKey} className="inline-flex items-center gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleActivateLocalizedVersion(langKey)}
-                          className={`rounded-l px-2 py-0.5 font-mono font-medium transition-colors whitespace-nowrap ${
-                            isActive
-                              ? 'bg-indigo-600 text-white'
-                              : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                          }`}
-                        >
-                          {getLanguageShortTag(langKey)}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteLocalizedVersion(langKey)}
-                          title={`Remover versão ${langKey}`}
-                          className="rounded-r bg-zinc-900 px-1 py-0.5 text-zinc-500 hover:text-red-300"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-
+          {inspectorOpen && (
+            <div className="flex w-full flex-col border-r border-white/[0.08] bg-[#0E0E11] lg:w-[360px] min-h-0">
+              <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-2.5 shrink-0">
+                <h2 className="font-display text-xs font-semibold tracking-wide text-zinc-200 truncate">
+                  {activeToolTitle}
+                </h2>
                 <button
                   type="button"
-                  disabled={savingLocalizedVersion}
-                  onClick={() => void handleSaveLocalizedVersion()}
-                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap"
+                  onClick={() => setInspectorOpen(false)}
+                  title="Recolher painel"
+                  aria-label="Recolher painel"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
                 >
-                  {savingLocalizedVersion ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Save className="h-2.5 w-2.5" />
-                  )}
-                  Salvar Idioma
+                  <PanelRightClose className="h-4 w-4" />
                 </button>
               </div>
-            )}
-          </div>
 
-          <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {(inspectorTab === 'dubbing' ||
+                inspectorTab === 'caption_translation' ||
+                Object.keys(clip.localizedVersions ?? {}).length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/[0.07] bg-[#09090B] px-3 py-2 text-[11px] shrink-0">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="inline-flex items-center gap-1 text-zinc-400 mr-1">
+                      <Globe className="h-3 w-3 text-indigo-400" />
+                      Versões:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleActivateLocalizedVersion('original')}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        !clip.activeLocalizedLanguage
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Original
+                    </button>
+                    {Object.keys(clip.localizedVersions ?? {}).map((langKey) => {
+                      const isActive = clip.activeLocalizedLanguage === langKey;
+                      return (
+                        <div key={langKey} className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleActivateLocalizedVersion(langKey)}
+                            className={`rounded-l px-2 py-0.5 font-mono font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                              isActive
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                            }`}
+                          >
+                            {getLanguageShortTag(langKey)}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteLocalizedVersion(langKey)}
+                            title={`Remover versão ${langKey}`}
+                            className="rounded-r bg-zinc-900 px-1 py-0.5 text-zinc-500 hover:text-red-300 cursor-pointer"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={savingLocalizedVersion}
+                    onClick={() => void handleSaveLocalizedVersion()}
+                    className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                  >
+                    {savingLocalizedVersion ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Save className="h-2.5 w-2.5" />
+                    )}
+                    Salvar Idioma
+                  </button>
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-5">
             {inspectorTab === 'dubbing' && (
               <VoiceDubbingPanel
                 value={voiceDubbing}
@@ -4913,79 +5129,31 @@ export function ClipEditorView({
                 onSeekTo={seekToAbsolute}
               />
             )}
+            {inspectorTab === 'titles' && (
+              <AiTitleGeneratorPanel
+                title={title}
+                titleGenerator={titleGenerator}
+                generating={regeneratingTitles}
+                savingTitle={savingTitleOnly}
+                onChangeTitle={setTitle}
+                onGenerate={(mode) => void handleGenerateTitles(mode)}
+                onSelectSuggestion={(item) => void handleSelectTitleSuggestion(item)}
+                onSaveTitle={() => void handleSaveTitleOnly()}
+              />
+            )}
+
             {inspectorTab === 'trim' && (
               <>
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="block text-xs font-medium text-zinc-400">
-                      Título do corte
-                    </label>
-                    <button
-                      type="button"
-                      disabled={regeneratingTitles}
-                      onClick={() => void handleRegenerateTitles()}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 disabled:opacity-50"
-                    >
-                      {regeneratingTitles ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3 w-3" />
-                      )}
-                      {titleSuggestions.length > 0
-                        ? 'Regenerar 3 títulos'
-                        : 'Sugerir 3 títulos'}
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    value={title}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setTitle(val);
-                      if (titleSuggestions.length > 0) {
-                        setTitleSuggestions((prev) =>
-                          prev.map((item, idx) =>
-                            idx === selectedTitleIndex ? val : item
-                          )
-                        );
-                      }
-                    }}
-                    className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                  />
-
-                  {titleSuggestions.length > 0 && (
-                    <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-[#09090B] p-2.5">
-                      <span className="block text-[11px] font-medium text-zinc-400">
-                        3 sugestões de título (clique para selecionar)
-                      </span>
-                      <div className="space-y-1">
-                        {titleSuggestions.map((suggestion, idx) => {
-                          const active = idx === selectedTitleIndex;
-                          return (
-                            <button
-                              key={`${idx}-${suggestion}`}
-                              type="button"
-                              onClick={() => {
-                                setSelectedTitleIndex(idx);
-                                setTitle(suggestion);
-                              }}
-                              className={`flex w-full items-start gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                active
-                                  ? 'bg-indigo-500/20 text-indigo-100 border border-indigo-500/40'
-                                  : 'text-zinc-300 hover:bg-zinc-900 border border-transparent'
-                              }`}
-                            >
-                              <span className="font-mono text-[10px] text-zinc-500 pt-0.5 shrink-0">
-                                #{idx + 1}
-                              </span>
-                              <span className="leading-snug">{suggestion}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <AiTitleGeneratorPanel
+                  title={title}
+                  titleGenerator={titleGenerator}
+                  generating={regeneratingTitles}
+                  savingTitle={savingTitleOnly}
+                  onChangeTitle={setTitle}
+                  onGenerate={(mode) => void handleGenerateTitles(mode)}
+                  onSelectSuggestion={(item) => void handleSelectTitleSuggestion(item)}
+                  onSaveTitle={() => void handleSaveTitleOnly()}
+                />
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -5341,12 +5509,13 @@ export function ClipEditorView({
                   )}
 
                   {framingMode === 'smart_layout' && (
-                    <div className="mt-3 space-y-3 rounded-lg border border-zinc-800 bg-[#09090B] p-3">
-                      <div>
-                        <p className="text-xs font-medium text-zinc-200">Câmera e análise automática</p>
-                        <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">Marque a webcam uma vez; a análise ignora essa área ao medir a atividade do conteúdo e usa esse recorte nos layouts.</p>
-                      </div>
-                      <button type="button" onClick={() => {
+                    <SmartLayoutPanel
+                      smartLayout={smartLayout}
+                      setSmartLayout={setSmartLayout}
+                      clipDuration={Math.max(0.5, endTime - startTime)}
+                      currentRelTime={Math.max(0, currentTime - startTime)}
+                      selectingCamera={selectingCamera}
+                      onToggleSelectCamera={() => {
                         if (!selectingCamera) {
                           setPreviewMode('live');
                           videoRef.current?.pause();
@@ -5354,62 +5523,9 @@ export function ClipEditorView({
                         }
                         setSelectingCamera((active) => !active);
                       }}
-                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${selectingCamera ? 'border-fuchsia-400 bg-fuchsia-500/15 text-fuchsia-200' : 'border-zinc-700 text-zinc-200 hover:bg-zinc-900'}`}>
-                        <Crosshair className="h-3.5 w-3.5" />
-                        {selectingCamera ? 'Concluir seleção da webcam' : 'Desenhar área da webcam no vídeo'}
-                      </button>
-                      {selectingCamera && (
-                        <p className="text-[11px] leading-relaxed text-fuchsia-200/80">Arraste do canto superior esquerdo ao canto inferior direito da webcam. Você também pode arrastar na direção inversa.</p>
-                      )}
-                      <button type="button" onClick={() => {
-                        setSmartLayout((prev) => ({
-                          ...prev,
-                          autoDetected: false,
-                          intervals: [{ start: 0, end: Math.max(0.2, endTime - startTime), mode: 'stacked' }],
-                        }));
-                        setPreviewMode('live');
-                        setSelectingCamera(false);
-                      }}
-                        className="inline-flex w-full items-center justify-center rounded-lg border border-emerald-700/60 bg-emerald-950/30 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/40">
-                        Webcam em cima + conteúdo embaixo no corte inteiro
-                      </button>
-                      {([
-                        ['x', 'Posição X'], ['y', 'Posição Y'], ['width', 'Largura'], ['height', 'Altura'],
-                      ] as const).map(([key, label]) => (
-                        <label key={key} className="block text-[11px] text-zinc-400">
-                          <span className="mb-1 flex justify-between"><span>{label}</span><span>{Math.round(smartLayout.camera[key] * 100)}%</span></span>
-                          <input type="range" min={0.02} max={0.98} step={0.01} value={smartLayout.camera[key]}
-                            onChange={(event) => setSmartLayout((prev) => ({ ...prev, autoDetected: false, camera: { ...prev.camera, [key]: Number(event.target.value) } }))}
-                            className="w-full accent-indigo-500" />
-                        </label>
-                      ))}
-                      <button type="button" disabled={detectingSplit} onClick={() => void handleSuggestSmartLayout()}
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600/20 border border-indigo-500/40 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-50">
-                        {detectingSplit ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                        {detectingSplit ? 'Analisando vídeo...' : smartLayout.autoDetected ? 'Analisar novamente' : 'Sugerir layouts'}
-                      </button>
-                      <div className="space-y-1.5 border-t border-zinc-800 pt-2">
-                        <p className="text-[11px] font-medium text-zinc-400">Timeline · tempos relativos ao corte</p>
-                        {smartLayout.intervals.map((interval, index) => (
-                          <div key={`${interval.start}-${index}`} className="flex items-center gap-1.5 text-[10px]">
-                            <span className="w-20 font-mono text-zinc-500">{formatTimecode(interval.start)}–{formatTimecode(interval.end)}</span>
-                            <select value={interval.mode} onChange={(event) => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: event.target.value as 'stacked' | 'camera_full' | 'gameplay_full' } : item) }))}
-                              className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-zinc-300">
-                              <option value="stacked">Webcam + conteúdo</option>
-                              <option value="gameplay_full">Gameplay em tela cheia</option>
-                              <option value="camera_full">Criador em tela cheia</option>
-                            </select>
-                            <button type="button" title="Usar webcam + conteúdo neste trecho" onClick={() => setSmartLayout((prev) => ({ ...prev, intervals: prev.intervals.map((item, i) => i === index ? { ...item, mode: 'stacked' } : item) }))} className="px-1 text-zinc-500 hover:text-zinc-200">↺</button>
-                          </div>
-                        ))}
-                        <button type="button" onClick={() => {
-                          const at = Math.max(0, Math.min(endTime - startTime - 0.2, currentTime - startTime));
-                          const intervals = smartLayout.intervals.flatMap((item) => item.end <= at ? [item] : item.start < at ? [{ ...item, end: at }] : []);
-                          intervals.push({ start: at, end: Math.max(at + 0.2, endTime - startTime), mode: 'camera_full' as const });
-                          setSmartLayout((prev) => ({ ...prev, intervals, autoDetected: false }));
-                        }} className="text-[11px] text-indigo-300 hover:text-indigo-200">+ Tela cheia do ponto atual até o fim</button>
-                      </div>
-                    </div>
+                      detecting={detectingSplit}
+                      onAnalyzeAndGenerate={handleSuggestSmartLayout}
+                    />
                   )}
                 </div>
 
@@ -7352,8 +7468,621 @@ export function ClipEditorView({
                 )}
               </div>
             )}
-          </div>
+              </div>
+            </div>
+          )}
+
+          {/* Rightmost Vertical Studio Tool Rail */}
+          <nav
+            aria-label="Ferramentas do editor"
+            className="flex w-full overflow-x-auto lg:w-[76px] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden items-center gap-1 bg-[#0B0B0D] px-2 py-2.5 shrink-0"
+          >
+            {!inspectorOpen && (
+              <button
+                type="button"
+                onClick={() => setInspectorOpen(true)}
+                title="Abrir painel da ferramenta"
+                aria-label="Abrir painel da ferramenta"
+                className="mb-1 hidden lg:flex h-8 w-12 items-center justify-center rounded-lg border border-white/[0.08] text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+              >
+                <PanelRightOpen className="h-4 w-4" />
+              </button>
+            )}
+
+            {railTools.map((tool) => {
+              const Icon = tool.icon;
+              const isSelected = inspectorTab === tool.id && inspectorOpen;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => openInspectorTool(tool.id)}
+                  title={tool.label}
+                  className={`relative flex min-w-[60px] lg:w-full flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2.5 text-center transition-colors shrink-0 cursor-pointer ${
+                    isSelected
+                      ? 'bg-white/[0.1] text-white'
+                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="text-[10px] font-medium leading-tight whitespace-nowrap">
+                    {tool.label}
+                  </span>
+                  {tool.activeIndicator && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-indigo-400"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </aside>
+      </div>
+
+      {/* Bottom Full-Width Transport & Collapsible Timeline Dock */}
+      <div className="border-t border-white/[0.08] bg-[#0B0B0D] shrink-0">
+        {/* Transport Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-white/[0.06]">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowTimeline((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#141417] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {showTimeline ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" />
+              )}
+              <span>{showTimeline ? 'Ocultar timeline' : 'Mostrar timeline'}</span>
+            </button>
+
+            {previewMode === 'live' && hasCachedDubbedAudio && (
+              <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#050507] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setDubAbMode('original')}
+                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    dubAbMode === 'original'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Original
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDubAbMode('dubbed')}
+                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    dubAbMode === 'dubbed'
+                      ? 'bg-indigo-600/40 text-indigo-200'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Dublagem ({getLanguageShortTag(voiceDubbing.targetLanguage)})
+                </button>
+              </div>
+            )}
+
+            {previewMode === 'live' && hasCachedEnhancedAudio && !usingDubbedAudioTrack && (
+              <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#050507] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setAbAudioMode('original')}
+                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    abAudioMode === 'original'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Original
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAbAudioMode('enhanced')}
+                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    abAudioMode === 'enhanced'
+                      ? 'bg-emerald-500/20 text-emerald-200'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Áudio IA
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => seekToAbsolute(currentTime - 5)}
+              className="rounded-lg border border-white/[0.08] p-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+              title="Voltar 5s"
+              aria-label="Voltar 5 segundos"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer"
+            >
+              {isPlaying ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  Pausar
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  Reproduzir
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => seekToAbsolute(currentTime + 5)}
+              className="rounded-lg border border-white/[0.08] p-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+              title="Avançar 5s"
+              aria-label="Avançar 5 segundos"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+            </button>
+
+            <div className="ml-2 font-mono text-xs text-zinc-200 tabular-nums">
+              {formatTimecode(Math.max(0, currentTime - startTime))}{' '}
+              <span className="text-zinc-500">/ {formatTimecode(clipDuration)}</span>
+            </div>
+          </div>
+
+          <div className="hidden md:block font-mono text-[11px] text-zinc-500 tabular-nums">
+            Janela: {formatTimecode(startTime)} – {formatTimecode(endTime)} / {formatTimecode(media.durationSec)}
+          </div>
+        </div>
+
+        {/* Collapsible Timeline Tracks Area */}
+        {showTimeline && (
+          <div className="max-h-[175px] overflow-y-auto bg-[#08080A] px-4 py-3 space-y-2.5">
+            <div
+              ref={timelineRef}
+              onClick={(e) => {
+                if (!timelineRef.current || draggingHandle) return;
+                const rect = timelineRef.current.getBoundingClientRect();
+                const ratio = Math.max(
+                  0,
+                  Math.min(1, (e.clientX - rect.left) / rect.width)
+                );
+                seekToAbsolute(ratio * media.durationSec);
+              }}
+              className="relative h-9 w-full cursor-pointer select-none rounded-lg border border-white/[0.08] bg-[#0D0D10]"
+            >
+              {/* Selected clip window */}
+              <div
+                className="absolute top-0 bottom-0 bg-indigo-500/20 border-y border-indigo-400/70"
+                style={{
+                  left: `${fullStartPct}%`,
+                  width: `${Math.max(1, fullEndPct - fullStartPct)}%`,
+                }}
+              >
+                <div
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    setDraggingHandle('start');
+                  }}
+                  className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-indigo-400 flex items-center justify-center"
+                  title="Arrastar início do corte"
+                >
+                  <span className="h-4 w-0.5 bg-zinc-950 rounded" />
+                </div>
+
+                <div
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    setDraggingHandle('end');
+                  }}
+                  className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-indigo-400 flex items-center justify-center"
+                  title="Arrastar fim do corte"
+                >
+                  <span className="h-4 w-0.5 bg-zinc-950 rounded" />
+                </div>
+              </div>
+
+              {/* Playhead */}
+              <div
+                className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                style={{
+                  left: `${
+                    fullStartPct +
+                    (relPlayhead / 100) * Math.max(0.5, fullEndPct - fullStartPct)
+                  }%`,
+                }}
+              />
+            </div>
+
+            {talkingEdit && (
+              <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <span className="font-medium text-zinc-300">
+                    Timeline multipista (5 faixas)
+                  </span>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    {talkingEdit.smartCuts.cutCount} cortes · -
+                    {talkingEdit.smartCuts.savedSec.toFixed(1)}s economizados
+                  </span>
+                </div>
+
+                {/* Track 1: Vídeo & Cortes */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Vídeo &amp; Cortes</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#0D0D10] border border-white/[0.07]">
+                    {talkingEdit.smartCuts.segments.map((seg) => {
+                      const left = (seg.start / clipDuration) * 100;
+                      const width = Math.max(
+                        0.8,
+                        ((seg.end - seg.start) / clipDuration) * 100
+                      );
+                      const isCut = seg.kind !== 'keep';
+                      return (
+                        <button
+                          key={seg.id}
+                          type="button"
+                          onClick={() => {
+                            seekToAbsolute(startTime + seg.start);
+                          }}
+                          title={`${seg.reason} (${seg.start.toFixed(1)}s–${seg.end.toFixed(1)}s)`}
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          className={`absolute top-0.5 bottom-0.5 rounded-sm ${
+                            isCut
+                              ? seg.approved
+                                ? 'bg-red-500/75 border border-red-400/60'
+                                : 'bg-amber-500/45 border border-amber-400/50'
+                              : 'bg-indigo-500/40'
+                          }`}
+                        />
+                      );
+                    })}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 2: Áudio & Música */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Áudio &amp; Música</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#0D0D10] border border-white/[0.07] flex items-center px-2">
+                    <span className="truncate font-mono text-[9px] text-emerald-300/90">
+                      {talkingEdit.audioEnhancement.enabled
+                        ? AUDIO_PRESET_LABELS[talkingEdit.audioEnhancement.preset]
+                        : 'Voz Original'}
+                      {talkingEdit.backgroundMusic.enabled
+                        ? ` + Música (${Math.round(talkingEdit.backgroundMusic.volume * 100)}%${talkingEdit.backgroundMusic.autoDucking ? ' · Ducking' : ''})`
+                        : ''}
+                    </span>
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 3: Legendas */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Legendas</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#0D0D10] border border-white/[0.07]">
+                    {subtitleStyle.enabled &&
+                      clipSegments.map((seg) => {
+                        const relS = Math.max(0, seg.start - startTime);
+                        const relE = Math.min(clipDuration, seg.end - startTime);
+                        const left = (relS / clipDuration) * 100;
+                        const width = Math.max(1, ((relE - relS) / clipDuration) * 100);
+                        return (
+                          <button
+                            key={seg.id}
+                            type="button"
+                            onClick={() => seekToAbsolute(seg.start)}
+                            title={seg.text}
+                            style={{ left: `${left}%`, width: `${width}%` }}
+                            className="absolute top-1 bottom-1 rounded-sm bg-amber-400/50 hover:bg-amber-400/80"
+                          />
+                        );
+                      })}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 4: Gráficos & Hooks */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">Gráficos</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#0D0D10] border border-white/[0.07]">
+                    {talkingEdit.hooks.enabled && !talkingEdit.hooks.keepOriginal && (
+                      <button
+                        type="button"
+                        onClick={() => seekToAbsolute(startTime)}
+                        style={{
+                          left: '0%',
+                          width: `${Math.min(100, (3.2 / clipDuration) * 100)}%`,
+                        }}
+                        title="Gancho de abertura"
+                        className="absolute top-1 bottom-1 rounded-sm bg-fuchsia-500/65"
+                      />
+                    )}
+                    {talkingEdit.graphics.enabled &&
+                      talkingEdit.graphics.items
+                        .filter((g) => g.enabled)
+                        .map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => seekToAbsolute(startTime + g.start)}
+                            title={g.text}
+                            style={{
+                              left: `${(g.start / clipDuration) * 100}%`,
+                              width: `${Math.max(1.5, ((g.end - g.start) / clipDuration) * 100)}%`,
+                            }}
+                            className="absolute top-1 bottom-1 rounded-sm bg-sky-500/70 hover:bg-sky-400"
+                          />
+                        ))}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Track 5: B-Roll */}
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span className="w-24 shrink-0 text-zinc-400">B-Roll</span>
+                  <div className="relative h-5 flex-1 overflow-hidden rounded bg-[#0D0D10] border border-white/[0.07]">
+                    {talkingEdit.broll.suggestions
+                      .filter((b) => b.status !== 'rejected')
+                      .map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => seekToAbsolute(startTime + b.start)}
+                          title={`${b.title}${b.isIllustrative ? ' (Ilustrativo)' : ''}`}
+                          style={{
+                            left: `${(b.start / clipDuration) * 100}%`,
+                            width: `${Math.max(1.5, ((b.end - b.start) / clipDuration) * 100)}%`,
+                          }}
+                          className={`absolute top-1 bottom-1 rounded-sm ${
+                            b.status === 'accepted'
+                              ? 'bg-emerald-500/75'
+                              : 'bg-zinc-600/70'
+                          }`}
+                        />
+                      ))}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                      style={{ left: `${relPlayhead}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {speechCleanup.changes.length > 0 && (
+              <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectorTab('cleanup');
+                      setInspectorOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
+                  >
+                    <AudioLines className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>Speech Cleanup</span>
+                  </button>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    -{speechCleanup.stats.savedSec.toFixed(1)}s ·{' '}
+                    {speechCleanup.stats.removedPausesCount +
+                      speechCleanup.stats.removedFillersCount +
+                      speechCleanup.stats.removedBadTakesCount}{' '}
+                    cortes
+                  </span>
+                </div>
+                <div className="relative h-5 w-full overflow-hidden rounded border border-white/[0.07] bg-[#0D0D10]">
+                  {speechCleanup.changes.map((c) => {
+                    const left = (c.originalStartSec / clipDuration) * 100;
+                    const width = Math.max(
+                      0.9,
+                      ((c.originalEndSec - c.originalStartSec) / clipDuration) * 100
+                    );
+                    const tone =
+                      c.status === 'approved'
+                        ? 'bg-red-500/70 hover:bg-red-400'
+                        : c.status === 'pending'
+                          ? 'bg-amber-500/75 hover:bg-amber-400'
+                          : 'bg-emerald-500/55 hover:bg-emerald-400';
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          seekToAbsolute(startTime + c.originalStartSec);
+                          setInspectorTab('cleanup');
+                          setInspectorOpen(true);
+                        }}
+                        title={`${c.reason} (${c.originalStartSec.toFixed(1)}s–${c.originalEndSec.toFixed(1)}s)`}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        className={`absolute top-1 bottom-1 rounded-sm ${tone}`}
+                      />
+                    );
+                  })}
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                    style={{ left: `${relPlayhead}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <MotionGraphicsTimeline
+              config={motionGraphics}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedElementId={selectedMotionId}
+              onChange={(next) => {
+                setMotionGraphics(next);
+                setPreviewMode('live');
+                setCompareView('after');
+              }}
+              onSelectElement={(id) => {
+                setSelectedMotionId(id);
+                if (id) {
+                  setInspectorTab('motion');
+                  setInspectorOpen(true);
+                }
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+            />
+
+            <SfxTimelineTrack
+              config={autoSfx}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              library={sfxLibrary}
+              selectedEventId={selectedSfxId}
+              playingSoloSfxId={playingSoloSfxId}
+              onSelectEvent={(id) => {
+                setSelectedSfxId(id);
+                if (id) {
+                  setInspectorTab('sfx');
+                  setInspectorOpen(true);
+                }
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onUpdateEvent={(eventId, patch) =>
+                void handleAutoSfxAction({
+                  action: 'update_event',
+                  eventId,
+                  eventPatch: patch,
+                })
+              }
+              onDeleteEvent={(eventId) =>
+                void handleAutoSfxAction({ action: 'delete_event', eventId })
+              }
+              onUndo={() => void handleAutoSfxAction({ action: 'undo' })}
+              onRedo={() => void handleAutoSfxAction({ action: 'redo' })}
+              onPlaySoloSfx={handlePlaySoloSfx}
+              onOpenSfxTab={() => {
+                setInspectorTab('sfx');
+                setInspectorOpen(true);
+              }}
+            />
+
+            <ZoomTimelineTrack
+              config={autoZoom}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedKeyframeId={selectedZoomId}
+              onSelectKeyframe={(id) => {
+                setSelectedZoomId(id);
+                if (id) {
+                  setInspectorTab('zoom');
+                  setInspectorOpen(true);
+                }
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onUpdateKeyframe={(keyframeId, patch) =>
+                void handleAutoZoomAction({
+                  action: 'update_keyframe',
+                  keyframeId,
+                  keyframePatch: patch,
+                })
+              }
+              onDeleteKeyframe={(keyframeId) =>
+                void handleAutoZoomAction({ action: 'delete_keyframe', keyframeId })
+              }
+              onAddManualKeyframe={(sec) =>
+                void handleAutoZoomAction({
+                  action: 'add_manual_keyframe',
+                  manualKeyframe: { startSec: sec },
+                })
+              }
+              onUndo={() => void handleAutoZoomAction({ action: 'undo' })}
+              onRedo={() => void handleAutoZoomAction({ action: 'redo' })}
+              onOpenZoomTab={() => {
+                setInspectorTab('zoom');
+                setInspectorOpen(true);
+              }}
+            />
+
+            <TransitionsTimelineTrack
+              config={autoTransitions}
+              autoSfx={autoSfx}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedEventId={selectedTransitionId}
+              onSelectEvent={(id) => {
+                setSelectedTransitionId(id);
+                if (id) {
+                  setInspectorTab('transitions');
+                  setInspectorOpen(true);
+                }
+              }}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onPreviewEvent={handlePreviewTransitionEvent}
+              onUpdateEvent={(eventId, patch) =>
+                void handleAutoTransitionsAction({
+                  action: 'update_event',
+                  eventId,
+                  patch,
+                })
+              }
+              onDeleteEvent={(eventId) =>
+                void handleAutoTransitionsAction({ action: 'delete_event', eventId })
+              }
+              onAddManualEvent={(sec) =>
+                void handleAutoTransitionsAction({
+                  action: 'add_manual_event',
+                  event: { startSec: sec, type: 'cross_dissolve' },
+                })
+              }
+              onUndo={() => void handleAutoTransitionsAction({ action: 'undo' })}
+              onRedo={() => void handleAutoTransitionsAction({ action: 'redo' })}
+              onOpenTransitionsTab={() => {
+                setInspectorTab('transitions');
+                setInspectorOpen(true);
+              }}
+              onSuggestSfxForTransition={(sec, type) =>
+                void handleSuggestSfxForTransition(sec, type)
+              }
+            />
+
+            <ColorTimelineTrack
+              config={autoColor}
+              clipDuration={clipDuration}
+              relPlayheadSec={relPlayheadSec}
+              selectedSegmentId={selectedColorSegmentId}
+              onSelectSegment={(id) => setSelectedColorSegmentId(id)}
+              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+              onSplitAtPlayhead={() =>
+                void handleAutoColorAction({
+                  action: 'split_segment',
+                  atSec: relPlayheadSec,
+                  clipDurationSec: clipDuration,
+                })
+              }
+              onReset={() => void handleAutoColorAction({ action: 'reset' })}
+              onUndo={() => void handleAutoColorAction({ action: 'undo' })}
+              onRedo={() => void handleAutoColorAction({ action: 'redo' })}
+              onOpenColorTab={() => {
+                setInspectorTab('autocolor');
+                setInspectorOpen(true);
+              }}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

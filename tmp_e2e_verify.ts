@@ -381,16 +381,43 @@ async function runSuite(): Promise<void> {
   assert.ok(gSelected.length >= 1, 'Gaming Clipper regression should remain functional');
 
   const regenTitles = await regenerateTitlesForClipData({
-    excerpt: podcast2Segs[1].text,
-    category: 'interesting',
-    contentType: 'podcast',
-    peakTime: 12,
-    keywords: ['foco', 'produtividade'],
-    signals: ['Hook forte no início'],
+    clip: {
+      id: 'tmp-clip',
+      projectId: 'tmp-proj',
+      mediaId: 'tmp-media',
+      title: 'Draft',
+      reason: 'Hook forte no início',
+      score: 85,
+      startTime: 0,
+      endTime: 24,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      longVideo: {
+        category: 'interesting',
+        viralityScore: 85,
+        viralityTier: 'alto',
+        hookScore: 84,
+        contentType: 'podcast',
+        smartCropMode: 'smart_dynamic',
+        titleSuggestions: [],
+        selectedTitleIndex: 0,
+        summary: '',
+        description: '',
+        hashtags: ['#podcast'],
+        keywords: ['foco', 'produtividade'],
+      },
+      subtitleStyle: DEFAULT_SUBTITLE_STYLE,
+      renderStatus: 'idle',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+    segments: podcast2Segs,
+    count: 5,
     attemptSeed: 42,
   });
-  assert.equal(regenTitles.length, 3, 'Should regenerate 3 title suggestions');
-  assert.equal(new Set(regenTitles).size, 3, 'All 3 regenerated titles should be distinct');
+  assert.ok(regenTitles.suggestions.length >= 5, 'Should regenerate 5+ title suggestions');
+  assert.equal(new Set(regenTitles.suggestions.map((s) => s.title)).size, regenTitles.suggestions.length, 'All regenerated titles should be distinct');
 
   const manualCrop = resolveSmartCropPlan({
     mode: 'manual',

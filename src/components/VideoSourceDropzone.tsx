@@ -63,7 +63,7 @@ export function VideoSourceDropzone({
           }}
         />
 
-        <div className="mx-auto flex w-full max-w-3xl flex-col items-center justify-center gap-3 sm:flex-row">
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-center justify-center gap-3 sm:flex-row">
           <form
             onSubmit={handleUrlSubmit}
             onDragOver={(e) => {
@@ -78,10 +78,10 @@ export function VideoSourceDropzone({
               const file = e.dataTransfer.files?.[0];
               if (file) onSelectFile(file);
             }}
-            className={`flex w-full flex-1 items-center rounded-full border p-1.5 pl-4 transition-colors ${
+            className={`flex w-full flex-1 items-center rounded-full border p-1.5 pl-4 transition-all duration-150 shadow-[0_18px_45px_rgba(0,0,0,0.65)] ${
               dragActive
-                ? 'border-indigo-500 bg-indigo-950/25'
-                : 'border-zinc-800/90 bg-[#1B1B1E] focus-within:border-zinc-600'
+                ? 'border-white/40 bg-white/[0.08]'
+                : 'border-white/[0.12] bg-[#161619] hover:border-white/20 focus-within:border-white/30'
             }`}
           >
             <button
@@ -90,7 +90,7 @@ export function VideoSourceDropzone({
               onClick={() => fileInputRef.current?.click()}
               aria-label="Selecionar arquivo de vídeo"
               title="Selecionar arquivo de vídeo do computador"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:text-zinc-100 disabled:opacity-50 transition-colors"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
             >
               {uploading ? (
                 <Loader2 className="h-5 w-5 animate-spin text-zinc-200" />
@@ -120,7 +120,7 @@ export function VideoSourceDropzone({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center justify-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-full bg-white px-5 py-2 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {importingUrl || uploading ? (
                 <>
@@ -133,13 +133,13 @@ export function VideoSourceDropzone({
             </button>
           </form>
 
-          <span className="text-sm text-zinc-400 shrink-0">ou</span>
+          <span className="text-sm text-zinc-500 shrink-0">ou</span>
 
           <button
             type="button"
             disabled={busy}
             onClick={onCreateDemo}
-            className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-full border border-zinc-800 bg-[#121215] px-6 py-3 text-sm font-semibold text-zinc-100 hover:bg-zinc-900 hover:border-zinc-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-full border border-white/[0.12] bg-[#0E0E11] px-6 py-2.5 text-sm font-semibold text-zinc-100 hover:bg-zinc-900 hover:border-white/25 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {creatingDemo ? (
               <>

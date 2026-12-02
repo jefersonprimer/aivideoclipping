@@ -24,6 +24,7 @@ import type {
   AutoBrollMode,
   AutoHookConfig,
   BRollSuggestionMode,
+  ClipTitleGeneratorState,
   ColorEnhancementPreset,
   EnhancementOptions,
   FramingMode,
@@ -53,6 +54,7 @@ import type {
   TalkingEditPreset,
   TalkingExportCodec,
   TalkingExportResolution,
+  TitleToneMode,
   TranscriptSegment,
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
@@ -64,6 +66,7 @@ import { resolveLongVideoDurationWindow } from './server/longvideo/ClipBoundaryD
 import { analyzeLongVideoContent } from './server/longvideo/LongVideoAnalyzer.ts';
 import { regenerateTitlesForClipData } from './server/longvideo/MetadataGenerationService.ts';
 import { resolveSmartCropPlan } from './server/longvideo/SmartCropService.ts';
+import { generateTitlesForClip } from './server/titles/TitleGeneratorService.ts';
 import {
   MUSIC_LIBRARY_TRACKS,
   ensureLibraryMusicTrack,
@@ -260,11 +263,14 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg'
 const ALLOWED_BROLL_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const ALLOWED_BROLL_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
+const MAX_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
+
 function streamVideoWithRange(
   req: express.Request,
   res: express.Response,
   filePath: string,
-  downloadName?: string
+  downloadName?: string,
+  cacheControl = 'no-transform'
 ): void {
   if (!fs.existsSync(filePath)) {
     res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
@@ -293,13 +299,33 @@ function streamVideoWithRange(
   const range = req.headers.range;
   if (range) {
     const parts = range.replace(/bytes=/, '').split('-');
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    let start: number;
+    let requestedEnd: number;
 
-    if (Number.isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
+    if (!parts[0] && parts[1]) {
+      const suffixLength = parseInt(parts[1], 10);
+      start = Math.max(0, fileSize - suffixLength);
+      requestedEnd = fileSize - 1;
+    } else {
+      start = parseInt(parts[0], 10);
+      requestedEnd = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    }
+
+    if (
+      Number.isNaN(start) ||
+      Number.isNaN(requestedEnd) ||
+      start < 0 ||
+      start >= fileSize ||
+      requestedEnd < start
+    ) {
       res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
       return;
     }
+
+    const boundedEnd = Math.min(fileSize - 1, requestedEnd);
+    const end = downloadName
+      ? boundedEnd
+      : Math.min(boundedEnd, start + MAX_STREAM_CHUNK_BYTES - 1);
 
     const chunkSize = end - start + 1;
     res.writeHead(206, {
@@ -307,15 +333,33 @@ function streamVideoWithRange(
       'Accept-Ranges': 'bytes',
       'Content-Length': chunkSize,
       'Content-Type': contentType,
+      'Cache-Control': cacheControl,
     });
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(filePath, { start, end });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
   } else {
     res.writeHead(200, {
       'Content-Length': fileSize,
       'Accept-Ranges': 'bytes',
       'Content-Type': contentType,
+      'Cache-Control': 'no-transform',
     });
-    fs.createReadStream(filePath).pipe(res);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(filePath);
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
   }
 }
 
@@ -911,7 +955,7 @@ async function bootstrap() {
       return;
     }
     const filePath = storage.getFilePath(media.relativePath);
-    streamVideoWithRange(req, res, filePath);
+    streamVideoWithRange(req, res, filePath, undefined, 'private, max-age=3600, no-transform');
   });
 
   const filmstripTasks = new Map<string, Promise<string[]>>();
@@ -981,11 +1025,13 @@ async function bootstrap() {
       res.status(404).end();
       return;
     }
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     res.sendFile(storage.getFilePath(relPath));
   });
 
   // Music Library & Custom Music / B-Roll Asset endpoints
   app.get('/api/v1/music/library', (_req, res) => {
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       tracks: MUSIC_LIBRARY_TRACKS.map((t) => ({
         id: t.id,
@@ -1007,6 +1053,7 @@ async function bootstrap() {
     try {
       const filePath = await ensureLibraryMusicTrack(track.id);
       res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
       res.sendFile(filePath);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao gerar áudio da trilha.';
@@ -1858,7 +1905,9 @@ async function bootstrap() {
     const body = req.body as {
       title?: string;
       selectedTitleIndex?: number;
+      selectedTitleId?: string;
       titleSuggestions?: string[];
+      titleGenerator?: ClipTitleGeneratorState;
       smartCropMode?: SmartCropMode;
       startTime?: number;
       endTime?: number;
@@ -1886,6 +1935,18 @@ async function bootstrap() {
     const prevEnd = clip.endTime;
 
     if (
+      body.titleGenerator &&
+      typeof body.titleGenerator === 'object' &&
+      Array.isArray(body.titleGenerator.suggestions)
+    ) {
+      clip.titleGenerator = {
+        ...body.titleGenerator,
+        suggestions: body.titleGenerator.suggestions.slice(0, 10),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    if (
       Array.isArray(body.titleSuggestions) &&
       body.titleSuggestions.length > 0 &&
       clip.longVideo
@@ -1893,7 +1954,7 @@ async function bootstrap() {
       const cleaned = body.titleSuggestions
         .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
         .map((t) => t.trim().slice(0, 120))
-        .slice(0, 3);
+        .slice(0, 10);
       if (cleaned.length > 0) {
         clip.longVideo.titleSuggestions = cleaned;
       }
@@ -1911,9 +1972,24 @@ async function bootstrap() {
       clip.longVideo.selectedTitleIndex = idx;
       clip.title = clip.longVideo.titleSuggestions[idx];
     }
+    if (typeof body.selectedTitleId === 'string' && clip.titleGenerator) {
+      const found = clip.titleGenerator.suggestions.find((s) => s.id === body.selectedTitleId);
+      if (found) {
+        clip.titleGenerator.selectedTitleId = found.id;
+        clip.titleGenerator.selectedTitle = found.title;
+        clip.title = found.title;
+      }
+    }
     if (typeof body.title === 'string' && body.title.trim()) {
       const cleanTitle = body.title.trim().slice(0, 120);
       clip.title = cleanTitle;
+      if (clip.titleGenerator) {
+        clip.titleGenerator.selectedTitle = cleanTitle;
+        const matched = clip.titleGenerator.suggestions.find(
+          (s) => s.title.trim().toLowerCase() === cleanTitle.toLowerCase()
+        );
+        clip.titleGenerator.selectedTitleId = matched?.id;
+      }
       if (clip.longVideo && clip.longVideo.titleSuggestions.length > 0) {
         const idx = Math.max(
           0,
@@ -2016,39 +2092,135 @@ async function bootstrap() {
 
     if (body.smartLayout && typeof body.smartLayout === 'object') {
       const incoming = body.smartLayout;
-      const clamp = (value: number, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+      const clamp01 = (value: number, fallback: number) =>
+        Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+      const clampRange = (value: number, min: number, max: number, fallback: number) =>
+        Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
       const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
       const camera = incoming.camera ?? base.camera;
-      const x = clamp(Number(camera.x), base.camera.x);
-      const y = clamp(Number(camera.y), base.camera.y);
-      const width = Math.max(0.05, Math.min(1 - x, clamp(Number(camera.width), base.camera.width)));
-      const height = Math.max(0.05, Math.min(1 - y, clamp(Number(camera.height), base.camera.height)));
-      const intervals = Array.isArray(incoming.intervals) ? incoming.intervals.slice(0, 500).map((item) => ({
-        start: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.start) || 0)),
-        end: Math.max(0, Math.min(clip.endTime - clip.startTime, Number(item.end) || 0)),
-        mode:
-          item.mode === 'camera_full'
-            ? ('camera_full' as const)
-            : item.mode === 'gameplay_full'
-              ? ('gameplay_full' as const)
-              : ('stacked' as const),
-        confidence: Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, Number(item.confidence))) : undefined,
-        focus: item.focus
-          ? {
-              x: clamp(Number(item.focus.x), 0.5),
-              y: clamp(Number(item.focus.y), 0.5),
-              width: clamp(Number(item.focus.width), 0.56),
-              height: clamp(Number(item.focus.height), 1),
-            }
-          : undefined,
-      })).filter((item) => item.end > item.start) : base.intervals;
+      const x = clamp01(Number(camera.x), base.camera.x);
+      const y = clamp01(Number(camera.y), base.camera.y);
+      const width = Math.max(0.05, Math.min(1 - x, clamp01(Number(camera.width), base.camera.width)));
+      const height = Math.max(0.05, Math.min(1 - y, clamp01(Number(camera.height), base.camera.height)));
+      const allowedPresets = new Set([
+        'auto',
+        'single_speaker',
+        'two_speakers',
+        'speaker_content',
+        'two_speakers_content',
+        'webcam_gameplay',
+        'smart_gaming_switch',
+      ]);
+      const allowedModes = new Set([
+        'stacked',
+        'camera_full',
+        'gameplay_full',
+        'single_speaker',
+        'two_speakers',
+        'speaker_content',
+        'two_speakers_content',
+        'webcam_gameplay',
+      ]);
+      const allowedFocus = new Set(['auto', 'speaker', 'content', 'balanced']);
+
+      const sanitizeRegion = (
+        reg?: Partial<NonNullable<NonNullable<SmartLayoutConfig['intervals'][number]['regions']>['person1']>>
+      ) => {
+        if (!reg || typeof reg !== 'object') return undefined;
+        const rx = clamp01(Number(reg.x ?? 0), 0);
+        const ry = clamp01(Number(reg.y ?? 0), 0);
+        return {
+          x: rx,
+          y: ry,
+          width: clampRange(Number(reg.width ?? 0.4), 0.04, 1 - rx, 0.4),
+          height: clampRange(Number(reg.height ?? 0.5), 0.04, 1 - ry, 0.5),
+          ...(typeof reg.faceCx === 'number' && Number.isFinite(reg.faceCx) ? { faceCx: clamp01(reg.faceCx, 0.5) } : {}),
+          ...(typeof reg.faceCy === 'number' && Number.isFinite(reg.faceCy) ? { faceCy: clamp01(reg.faceCy, 0.45) } : {}),
+          ...(typeof reg.faceHeight === 'number' && Number.isFinite(reg.faceHeight) ? { faceHeight: clampRange(reg.faceHeight, 0.04, 0.9, 0.24) } : {}),
+          ...(typeof reg.zoom === 'number' && Number.isFinite(reg.zoom) ? { zoom: clampRange(reg.zoom, 0.8, 2.4, 1) } : {}),
+          ...(typeof reg.offsetX === 'number' && Number.isFinite(reg.offsetX) ? { offsetX: clampRange(reg.offsetX, -0.45, 0.45, 0) } : {}),
+          ...(typeof reg.offsetY === 'number' && Number.isFinite(reg.offsetY) ? { offsetY: clampRange(reg.offsetY, -0.45, 0.45, 0) } : {}),
+        };
+      };
+
+      const sanitizeOverride = (
+        ov?: Partial<NonNullable<NonNullable<SmartLayoutConfig['manualOverrides']>['webcam']>>
+      ) => {
+        if (!ov || typeof ov !== 'object') return undefined;
+        return {
+          ...(typeof ov.x === 'number' && Number.isFinite(ov.x) ? { x: clamp01(ov.x, 0) } : {}),
+          ...(typeof ov.y === 'number' && Number.isFinite(ov.y) ? { y: clamp01(ov.y, 0) } : {}),
+          ...(typeof ov.width === 'number' && Number.isFinite(ov.width) ? { width: clampRange(ov.width, 0.05, 1, 0.3) } : {}),
+          ...(typeof ov.height === 'number' && Number.isFinite(ov.height) ? { height: clampRange(ov.height, 0.05, 1, 0.3) } : {}),
+          ...(typeof ov.zoom === 'number' && Number.isFinite(ov.zoom) ? { zoom: clampRange(ov.zoom, 0.8, 2.4, 1) } : {}),
+          ...(typeof ov.offsetX === 'number' && Number.isFinite(ov.offsetX) ? { offsetX: clampRange(ov.offsetX, -0.45, 0.45, 0) } : {}),
+          ...(typeof ov.offsetY === 'number' && Number.isFinite(ov.offsetY) ? { offsetY: clampRange(ov.offsetY, -0.45, 0.45, 0) } : {}),
+        };
+      };
+
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      const intervals = Array.isArray(incoming.intervals)
+        ? incoming.intervals
+            .slice(0, 500)
+            .map((item) => ({
+              start: Math.max(0, Math.min(clipDur, Number(item.start) || 0)),
+              end: Math.max(0, Math.min(clipDur, Number(item.end) || 0)),
+              mode: (allowedModes.has(String(item.mode)) ? item.mode : 'webcam_gameplay') as SmartLayoutConfig['intervals'][number]['mode'],
+              confidence: Number.isFinite(item.confidence) ? clamp01(Number(item.confidence), 0.7) : undefined,
+              focus: item.focus
+                ? {
+                    x: clamp01(Number(item.focus.x), 0.5),
+                    y: clamp01(Number(item.focus.y), 0.5),
+                    width: clamp01(Number(item.focus.width), 0.62),
+                    height: clamp01(Number(item.focus.height), 0.88),
+                  }
+                : undefined,
+              regions: item.regions
+                ? {
+                    ...(item.regions.topRegion ? { topRegion: { y: clamp01(Number(item.regions.topRegion.y), 0), height: clamp01(Number(item.regions.topRegion.height), 0.4) } } : {}),
+                    ...(item.regions.bottomRegion ? { bottomRegion: { y: clamp01(Number(item.regions.bottomRegion.y), 0.4), height: clamp01(Number(item.regions.bottomRegion.height), 0.6) } } : {}),
+                    ...(item.regions.person1 ? { person1: sanitizeRegion(item.regions.person1) } : {}),
+                    ...(item.regions.person2 ? { person2: sanitizeRegion(item.regions.person2) } : {}),
+                    ...(item.regions.contentRegion ? { contentRegion: sanitizeRegion(item.regions.contentRegion) } : {}),
+                    ...(typeof item.regions.splitRatioTop === 'number' && Number.isFinite(item.regions.splitRatioTop)
+                      ? { splitRatioTop: clampRange(item.regions.splitRatioTop, 0, 1, 0.4) }
+                      : {}),
+                  }
+                : undefined,
+              activeSpeakerIds: Array.isArray(item.activeSpeakerIds)
+                ? item.activeSpeakerIds.slice(0, 6).map(String)
+                : undefined,
+              reason: typeof item.reason === 'string' ? item.reason.slice(0, 140) : undefined,
+            }))
+            .filter((item) => item.end > item.start)
+        : base.intervals;
+
       clip.smartLayout = {
+        enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : base.enabled ?? true,
+        preset: allowedPresets.has(String(incoming.preset)) ? incoming.preset : base.preset ?? 'auto',
         camera: { x, y, width, height },
+        webcamRatio: clampRange(Number(incoming.webcamRatio ?? base.webcamRatio ?? 0.4), 0.25, 0.7, 0.4),
+        speakerTopRatio: clampRange(Number(incoming.speakerTopRatio ?? base.speakerTopRatio ?? 0.45), 0.3, 1.0, 0.45),
+        transitionDurationSec: clampRange(Number(incoming.transitionDurationSec ?? base.transitionDurationSec ?? 0.35), 0, 1.2, 0.35),
+        minDwellSec: clampRange(Number(incoming.minDwellSec ?? base.minDwellSec ?? 3.0), 1.2, 10.0, 3.0),
+        hysteresisMargin: clampRange(Number(incoming.hysteresisMargin ?? base.hysteresisMargin ?? 0.15), 0.03, 0.45, 0.15),
+        primaryFocus: allowedFocus.has(String(incoming.primaryFocus))
+          ? incoming.primaryFocus
+          : base.primaryFocus ?? 'auto',
+        manualOverrides: incoming.manualOverrides
+          ? {
+              webcam: sanitizeOverride(incoming.manualOverrides.webcam),
+              person1: sanitizeOverride(incoming.manualOverrides.person1),
+              person2: sanitizeOverride(incoming.manualOverrides.person2),
+              content: sanitizeOverride(incoming.manualOverrides.content),
+            }
+          : base.manualOverrides,
         intervals,
         autoDetected: Boolean(incoming.autoDetected) && clip.startTime === prevStart && clip.endTime === prevEnd,
-        facecamDetected: base.facecamDetected,
-        facecamConfidence: base.facecamConfidence,
+        facecamDetected: typeof incoming.facecamDetected === 'boolean' ? incoming.facecamDetected : base.facecamDetected,
+        facecamConfidence: typeof incoming.facecamConfidence === 'number' ? clamp01(incoming.facecamConfidence, 0.5) : base.facecamConfidence,
         contentType: base.contentType,
+        analysisSummary: incoming.analysisSummary ?? base.analysisSummary,
       };
     } else if (clip.smartLayout && (clip.startTime !== prevStart || clip.endTime !== prevEnd)) {
       clip.smartLayout.autoDetected = false;
@@ -5077,13 +5249,41 @@ async function bootstrap() {
     const media = state.mediaFiles.find((item) => item.id === clip.mediaId);
     if (!media) { res.status(404).json({ error: 'Vídeo original associado não encontrado.' }); return; }
     try {
-      const body = (req.body ?? {}) as { camera?: SmartLayoutConfig['camera'] };
+      const body = (req.body ?? {}) as {
+        camera?: SmartLayoutConfig['camera'];
+        respectUserCameraBox?: boolean;
+        preset?: SmartLayoutConfig['preset'];
+        webcamRatio?: number;
+        speakerTopRatio?: number;
+        transitionDurationSec?: number;
+        minDwellSec?: number;
+        hysteresisMargin?: number;
+        primaryFocus?: SmartLayoutConfig['primaryFocus'];
+        manualOverrides?: SmartLayoutConfig['manualOverrides'];
+      };
       const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
       const camera = body.camera ?? base.camera;
       const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
       clip.smartLayout = await suggestSmartLayout(
-        storage.getFilePath(media.relativePath), clip.startTime, clip.endTime,
-        transcript?.segments ?? [], camera,
+        storage.getFilePath(media.relativePath),
+        clip.startTime,
+        clip.endTime,
+        transcript?.segments ?? [],
+        camera,
+        {
+          hasAudio: media.hasAudio,
+          srcWidth: media.width,
+          srcHeight: media.height,
+          respectUserCameraBox: Boolean(body.respectUserCameraBox),
+          preset: body.preset ?? base.preset ?? 'auto',
+          webcamRatio: body.webcamRatio ?? base.webcamRatio ?? 0.4,
+          speakerTopRatio: body.speakerTopRatio ?? base.speakerTopRatio,
+          transitionDurationSec: body.transitionDurationSec ?? base.transitionDurationSec ?? 0.35,
+          minDwellSec: body.minDwellSec ?? base.minDwellSec ?? 3.0,
+          hysteresisMargin: body.hysteresisMargin ?? base.hysteresisMargin ?? 0.15,
+          primaryFocus: body.primaryFocus ?? base.primaryFocus ?? 'auto',
+          manualOverrides: body.manualOverrides ?? base.manualOverrides,
+        }
       );
       clip.framingMode = 'smart_layout';
       clip.aspectRatio = '9:16';
@@ -5096,6 +5296,77 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/v1/clips/:id/titles/generate', async (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((item) => item.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId) ?? null;
+    const project = state.projects.find((p) => p.id === clip.projectId) ?? null;
+    const transcript = state.transcripts.find(
+      (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
+    );
+
+    const body = (req.body ?? {}) as {
+      mode?: TitleToneMode;
+      count?: number;
+      currentTitle?: string;
+      attemptSeed?: number;
+      applyRecommended?: boolean;
+    };
+
+    const allowedModes: TitleToneMode[] = ['balanced', 'shorter', 'creative', 'direct'];
+    const mode: TitleToneMode =
+      body.mode && allowedModes.includes(body.mode) ? body.mode : 'balanced';
+    const count =
+      typeof body.count === 'number' && Number.isFinite(body.count)
+        ? Math.max(5, Math.min(10, Math.round(body.count)))
+        : 7;
+
+    try {
+      const titleGenerator = await generateTitlesForClip({
+        clip,
+        segments: transcript?.segments ?? [],
+        media,
+        project,
+        mode,
+        count,
+        attemptSeed:
+          typeof body.attemptSeed === 'number' && Number.isFinite(body.attemptSeed)
+            ? body.attemptSeed
+            : Math.floor(Math.random() * 1000),
+        currentTitle: typeof body.currentTitle === 'string' ? body.currentTitle : clip.title,
+      });
+
+      clip.titleGenerator = titleGenerator;
+      const suggestionTitles = titleGenerator.suggestions.map((s) => s.title);
+
+      if (clip.longVideo) {
+        clip.longVideo.titleSuggestions = suggestionTitles;
+        if (body.applyRecommended) {
+          clip.longVideo.selectedTitleIndex = 0;
+        }
+      }
+
+      if (body.applyRecommended && suggestionTitles[0]) {
+        clip.title = suggestionTitles[0];
+        clip.titleGenerator.selectedTitleId = titleGenerator.suggestions[0]?.id;
+        clip.titleGenerator.selectedTitle = suggestionTitles[0];
+      }
+
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      res.json({ clip, titleGenerator });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Falha ao gerar sugestões de título.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   app.post('/api/v1/clips/:id/regenerate-titles', async (req, res) => {
     const state = db.get();
     const clip = state.clips.find((item) => item.id === req.params.id);
@@ -5103,26 +5374,35 @@ async function bootstrap() {
       res.status(404).json({ error: 'Corte não encontrado.' });
       return;
     }
+    const media = state.mediaFiles.find((m) => m.id === clip.mediaId) ?? null;
+    const project = state.projects.find((p) => p.id === clip.projectId) ?? null;
     const transcript = state.transcripts.find(
       (t) => t.projectId === clip.projectId && t.mediaId === clip.mediaId
     );
-    const excerpt = (transcript?.segments ?? [])
-      .filter((s) => s.end > clip.startTime && s.start < clip.endTime)
-      .map((s) => s.text.trim())
-      .join(' ')
-      .trim();
+    const body = (req.body ?? {}) as { mode?: TitleToneMode; count?: number };
+    const allowedModes: TitleToneMode[] = ['balanced', 'shorter', 'creative', 'direct'];
+    const mode: TitleToneMode =
+      body.mode && allowedModes.includes(body.mode) ? body.mode : 'balanced';
 
     try {
-      const seed = Math.floor(Math.random() * 100);
-      const suggestions = await regenerateTitlesForClipData({
-        excerpt,
-        category: clip.longVideo?.category ?? 'interesting',
-        contentType: clip.longVideo?.contentType ?? 'conversation',
-        peakTime: (clip.startTime + clip.endTime) / 2,
-        keywords: clip.longVideo?.keywords ?? [],
-        signals: clip.reason ? [clip.reason.slice(0, 80)] : [],
+      const seed = Math.floor(Math.random() * 1000);
+      const titleGenerator = await regenerateTitlesForClipData({
+        clip,
+        segments: transcript?.segments ?? [],
+        media,
+        project,
+        mode,
+        count: typeof body.count === 'number' ? body.count : 7,
         attemptSeed: seed,
       });
+
+      const suggestions = titleGenerator.suggestions.map((s) => s.title);
+      clip.titleGenerator = titleGenerator;
+      const excerpt = (transcript?.segments ?? [])
+        .filter((s) => s.end > clip.startTime && s.start < clip.endTime)
+        .map((s) => s.text.trim())
+        .join(' ')
+        .trim();
 
       if (clip.longVideo) {
         clip.longVideo.titleSuggestions = suggestions;
@@ -5150,10 +5430,10 @@ async function bootstrap() {
           keywords: [],
         };
       }
-      clip.title = suggestions[0];
+      clip.title = suggestions[0] || clip.title;
       clip.updatedAt = new Date().toISOString();
       db.commit();
-      res.json({ clip });
+      res.json({ clip, titleGenerator });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Falha ao regenerar sugestões de título.';

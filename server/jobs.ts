@@ -80,6 +80,7 @@ import {
 } from './autotransitions/AutoTransitionsSelectionService.ts';
 import { analyzeClipForAutoColor } from './autocolor/AutoColorAnalyzer.ts';
 import { createDefaultAutoColorConfig } from './autocolor/AutoColorSelectionService.ts';
+import { generateTitlesForClip } from './titles/TitleGeneratorService.ts';
 import { db, storage } from './storage.ts';
 import type {
   AiEmojiConfig,
@@ -88,6 +89,7 @@ import type {
   AutoTransitionConfig,
   AutoZoomConfig,
   Clip,
+  ClipTitleGeneratorState,
   EnhanceAudioConfig,
   FramingMode,
   GamingClipMetadata,
@@ -315,6 +317,7 @@ async function runPipeline(
       gaming?: GamingClipMetadata;
       longVideo?: LongVideoClipMetadata;
       talkingEdit?: TalkingEditClipMetadata;
+      titleGenerator?: ClipTitleGeneratorState;
     }> = [];
 
     const isGamingMode = Boolean(options.gaming?.enabled);
@@ -892,6 +895,7 @@ async function runPipeline(
         gaming: cand.gaming,
         longVideo: cand.longVideo,
         talkingEdit: cand.talkingEdit,
+        titleGenerator: cand.titleGenerator,
         autoHook: preparedAutoHook,
         motionGraphics: preparedMotion,
         speechCleanup: preparedSpeechCleanup,
@@ -909,6 +913,21 @@ async function runPipeline(
         createdAt: now,
         updatedAt: now,
       };
+      if (!nextClip.titleGenerator) {
+        try {
+          nextClip.titleGenerator = await generateTitlesForClip({
+            clip: nextClip,
+            segments: transcript?.segments ?? [],
+            media,
+            project,
+            mode: 'balanced',
+            count: 7,
+            attemptSeed: idx,
+          });
+        } catch {
+          // Non-fatal; user can generate titles anytime in editor
+        }
+      }
       if (nextClip.talkingEdit && nextClip.speechCleanup) {
         syncTalkingEditFromSpeechCleanup(nextClip);
       }
@@ -1165,7 +1184,16 @@ export async function renderClipAsset(
       try {
         const defaults = createDefaultSmartLayout(clip.endTime - clip.startTime);
         clip.smartLayout = await suggestSmartLayout(
-          originalPath, clip.startTime, clip.endTime, transcript?.segments ?? [], defaults.camera,
+          originalPath,
+          clip.startTime,
+          clip.endTime,
+          transcript?.segments ?? [],
+          defaults.camera,
+          {
+            hasAudio: media.hasAudio,
+            srcWidth: media.width,
+            srcHeight: media.height,
+          }
         );
         db.commit();
       } catch (error) {

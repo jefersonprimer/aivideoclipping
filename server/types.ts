@@ -59,6 +59,27 @@ export interface GamingClipMetadata {
   facecamReactionScore?: number;
 }
 
+export type SmartLayoutPreset =
+  | 'auto'
+  | 'single_speaker'
+  | 'two_speakers'
+  | 'speaker_content'
+  | 'two_speakers_content'
+  | 'webcam_gameplay'
+  | 'smart_gaming_switch';
+
+export type SmartLayoutIntervalMode =
+  | 'stacked'
+  | 'camera_full'
+  | 'gameplay_full'
+  | 'single_speaker'
+  | 'two_speakers'
+  | 'speaker_content'
+  | 'two_speakers_content'
+  | 'webcam_gameplay';
+
+export type SmartLayoutPrimaryFocus = 'auto' | 'speaker' | 'content' | 'balanced';
+
 export interface SmartLayoutFocusRegion {
   x: number;
   y: number;
@@ -66,21 +87,70 @@ export interface SmartLayoutFocusRegion {
   height: number;
 }
 
+export interface SmartLayoutRegionAdjustment {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  faceCx?: number;
+  faceCy?: number;
+  faceHeight?: number;
+  zoom?: number;
+  offsetX?: number;
+  offsetY?: number;
+}
+
+export interface SmartLayoutCompositionRegions {
+  topRegion?: { y: number; height: number };
+  bottomRegion?: { y: number; height: number };
+  person1?: SmartLayoutRegionAdjustment;
+  person2?: SmartLayoutRegionAdjustment;
+  contentRegion?: SmartLayoutRegionAdjustment;
+  splitRatioTop?: number;
+}
+
 export interface SmartLayoutInterval {
   start: number;
   end: number;
-  mode: 'stacked' | 'camera_full' | 'gameplay_full';
+  mode: SmartLayoutIntervalMode;
   confidence?: number;
   focus?: SmartLayoutFocusRegion;
+  regions?: SmartLayoutCompositionRegions;
+  activeSpeakerIds?: string[];
+  reason?: string;
+}
+
+export interface SmartLayoutAnalysisSummary {
+  detectedScenario: SmartLayoutPreset;
+  speakerCount: number;
+  faceCount: number;
+  hasWebcam: boolean;
+  hasContentRegion: boolean;
+  usedVisionWorker: boolean;
 }
 
 export interface SmartLayoutConfig {
+  enabled?: boolean;
+  preset?: SmartLayoutPreset;
   camera: { x: number; y: number; width: number; height: number };
+  webcamRatio?: number;
+  speakerTopRatio?: number;
+  transitionDurationSec?: number;
+  minDwellSec?: number;
+  hysteresisMargin?: number;
+  primaryFocus?: SmartLayoutPrimaryFocus;
+  manualOverrides?: {
+    webcam?: Partial<SmartLayoutRegionAdjustment>;
+    person1?: Partial<SmartLayoutRegionAdjustment>;
+    person2?: Partial<SmartLayoutRegionAdjustment>;
+    content?: Partial<SmartLayoutRegionAdjustment>;
+  };
   intervals: SmartLayoutInterval[];
   autoDetected: boolean;
   facecamDetected?: boolean;
   facecamConfidence?: number;
   contentType?: GamingContentType | LongVideoContentType;
+  analysisSummary?: SmartLayoutAnalysisSummary;
 }
 
 export type LongVideoContentType =
@@ -144,6 +214,58 @@ export interface LongVideoClipMetadata {
   description: string;
   hashtags: string[];
   keywords: string[];
+}
+
+export type TitleStyle =
+  | 'curiosity'
+  | 'humor'
+  | 'surprise'
+  | 'reaction'
+  | 'controversial'
+  | 'direct'
+  | 'storytelling';
+
+export type TitleToneMode = 'balanced' | 'shorter' | 'creative' | 'direct';
+
+export interface TitleScoreBreakdown {
+  relevance: number;   // 0..30
+  curiosity: number;   // 0..25
+  clarity: number;     // 0..20
+  originality: number; // 0..15
+  engagement: number;  // 0..10
+}
+
+export interface GeneratedTitleSuggestion {
+  id: string;
+  title: string;
+  style: TitleStyle;
+  score: number;
+  breakdown: TitleScoreBreakdown;
+  rationale: string;
+  recommended?: boolean;
+}
+
+export interface TitleContentAnalysis {
+  mainSubject: string;
+  keyEvent: string;
+  emotions: string[];
+  memorableQuotes: string[];
+  contextBefore?: string;
+  contextAfter?: string;
+  visualSummary?: string;
+  detectedEntities: string[];
+  hasTranscript: boolean;
+  usedBeforeAfterContext: boolean;
+}
+
+export interface ClipTitleGeneratorState {
+  suggestions: GeneratedTitleSuggestion[];
+  selectedTitleId?: string;
+  selectedTitle?: string;
+  mode: TitleToneMode;
+  provider: string;
+  analysis: TitleContentAnalysis;
+  updatedAt: string;
 }
 export type SubtitlePosition = 'top' | 'middle' | 'bottom';
 export type SubtitlePresetId =
@@ -1699,6 +1821,7 @@ export interface Clip {
   gaming?: GamingClipMetadata;
   longVideo?: LongVideoClipMetadata;
   talkingEdit?: TalkingEditClipMetadata;
+  titleGenerator?: ClipTitleGeneratorState;
   autoHook?: AutoHookConfig;
   motionGraphics?: MotionGraphicsConfig;
   speechCleanup?: SpeechCleanupConfig;

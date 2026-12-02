@@ -634,7 +634,10 @@ export function ProjectWorkspace({
     };
   }, [media?.id, media?.durationSec]);
 
-  // Subscribe to SSE if active job is running
+  const onProjectsChangedRef = useRef(onProjectsChanged);
+  onProjectsChangedRef.current = onProjectsChanged;
+
+  // Subscribe to SSE if active job is running (with backed-off fallback so proxy drops never storm 429)
   useEffect(() => {
     if (
       !activeJob ||
@@ -643,25 +646,39 @@ export function ProjectWorkspace({
       return;
     }
 
+    let retryTimer: number | null = null;
+    let disposed = false;
+
     const unsubscribe = api.jobs.subscribe(
       activeJob.id,
       (updated) => {
+        if (disposed) return;
         setActiveJob(updated);
         if (updated.status === 'completed') {
           setWorkspaceMode('clips');
           setActiveTab('clips');
           void loadProject();
-          onProjectsChanged();
+          onProjectsChangedRef.current();
         }
       },
       () => {
-        // Fallback refresh on SSE close
-        void loadProject();
+        if (disposed) return;
+        retryTimer = window.setTimeout(() => {
+          if (!disposed) {
+            void loadProject();
+          }
+        }, 3000);
       }
     );
 
-    return unsubscribe;
-  }, [activeJob?.id, activeJob?.status, loadProject, onProjectsChanged]);
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      unsubscribe();
+    };
+  }, [activeJob?.id, activeJob?.status, loadProject]);
 
   const handleLanguageChange = async (language: string) => {
     if (!project) return;

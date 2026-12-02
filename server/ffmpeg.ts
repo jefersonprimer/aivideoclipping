@@ -7,6 +7,7 @@ import {
   createDefaultSplitScreenConfig,
 } from './splitScreen.ts';
 import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
+import { buildSmartLayoutFilterGraph } from './smartlayout/SmartLayoutRenderer.ts';
 import type {
   AiEmojiConfig,
   AspectRatio,
@@ -1123,90 +1124,31 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   let renderedOutW = getTargetDimensions(aspectRatio).width;
   let renderedOutH = getTargetDimensions(aspectRatio).height;
 
-  if (framingMode === 'smart_layout') {
+  if (framingMode === 'smart_layout' && params.smartLayout?.enabled !== false) {
     renderedOutW = 1080;
     renderedOutH = 1920;
     const config = params.smartLayout;
-    if (!config?.intervals.length) throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
-    const scenes = config.intervals.map((item) => ({
-      start: cutPlan.appliedCuts
-        ? mapSourceTimeToEditedTime(Math.max(0, item.start), keptIntervals)
-        : Math.max(0, item.start),
-      end: cutPlan.appliedCuts
-        ? mapSourceTimeToEditedTime(Math.min(sourceDuration, item.end), keptIntervals)
-        : Math.min(sourceDuration, item.end),
-      mode: item.mode,
-      focus: item.focus,
-    })).filter((item) => item.end - item.start >= 0.08).sort((a, b) => a.start - b.start);
-    if (!scenes.length) throw new Error('A timeline do Smart Layout está vazia.');
-    const cam = config.camera;
-    const camX = Math.max(0, Math.min(srcWidth - 2, Math.round(cam.x * srcWidth / 2) * 2));
-    const camY = Math.max(0, Math.min(srcHeight - 2, Math.round(cam.y * srcHeight / 2) * 2));
-    const regionW = Math.max(2, Math.min(srcWidth - camX, Math.round(cam.width * srcWidth / 2) * 2));
-    const regionH = Math.max(2, Math.min(srcHeight - camY, Math.round(cam.height * srcHeight / 2) * 2));
-    const cameraCrop = (targetAspect: number) => {
-      let width = regionW; let height = regionH;
-      if (width / height > targetAspect) width = Math.max(2, Math.floor((height * targetAspect) / 2) * 2);
-      else height = Math.max(2, Math.floor((width / targetAspect) / 2) * 2);
-      return { width, height, x: camX + Math.floor((regionW - width) / 4) * 2, y: camY + Math.floor((regionH - height) / 4) * 2 };
-    };
-    const branches = scenes.reduce((sum, scene) => sum + (scene.mode === 'stacked' ? 2 : 1), 0);
-    const labels = Array.from({ length: branches }, (_, i) => `[sl${i}]`).join('');
-    const filters: string[] = [
-      ...cutPlan.filters,
-      branches === 1 ? `${vSourceLabel}null${labels}` : `${vSourceLabel}split=${branches}${labels}`,
-    ];
-    const sceneLabels: string[] = [];
-    let branch = 0;
-    scenes.forEach((scene, index) => {
-      const trim = `trim=start=${scene.start.toFixed(3)}:end=${scene.end.toFixed(3)},setpts=PTS-STARTPTS`;
-      if (scene.mode === 'camera_full') {
-        const camInput = `[sl${branch++}]`;
-        const camLabel = `[slcam${index}]`;
-        const crop = cameraCrop(1080 / 1920);
-        filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:1920:flags=lanczos,${trim},setsar=1${camLabel}`);
-        sceneLabels.push(camLabel);
-      } else if (scene.mode === 'gameplay_full') {
-        const gpInput = `[sl${branch++}]`;
-        const gpLabel = `[slgp${index}]`;
-        const targetAspect = 1080 / 1920;
-        let gpW = srcWidth - (srcWidth % 2);
-        let gpH = srcHeight - (srcHeight % 2);
-        if (gpW / gpH > targetAspect) {
-          gpW = Math.max(2, Math.floor((gpH * targetAspect) / 2) * 2);
-        } else {
-          gpH = Math.max(2, Math.floor((gpW / targetAspect) / 2) * 2);
-        }
-        const fx = Math.max(0, Math.min(1, scene.focus?.x ?? 0.5));
-        const fy = Math.max(0, Math.min(1, scene.focus?.y ?? 0.5));
-        const gpX = Math.max(0, Math.min(srcWidth - gpW, Math.round((fx * srcWidth - gpW / 2) / 2) * 2));
-        const gpY = Math.max(0, Math.min(srcHeight - gpH, Math.round((fy * srcHeight - gpH / 2) / 2) * 2));
-        filters.push(`${gpInput}crop=${gpW}:${gpH}:${gpX}:${gpY},scale=1080:1920:flags=lanczos,${trim},setsar=1${gpLabel}`);
-        sceneLabels.push(gpLabel);
-      } else {
-        const camInput = `[sl${branch++}]`;
-        const camLabel = `[slcam${index}]`;
-        const crop = cameraCrop(1080 / 720);
-        filters.push(`${camInput}crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},scale=1080:720:flags=lanczos,${trim},setsar=1${camLabel}`);
-        const contentLabel = `[slcontent${index}]`;
-        const contentW = Math.max(2, Math.min(srcWidth - (srcWidth % 2), Math.floor(Math.min(srcWidth, srcHeight * 0.9) / 2) * 2));
-        const contentH = Math.max(2, Math.min(srcHeight - (srcHeight % 2), Math.floor(contentW / 0.9 / 2) * 2));
-        const fx = Math.max(0, Math.min(1, scene.focus?.x ?? 0.5));
-        const fy = Math.max(0, Math.min(1, scene.focus?.y ?? 0.5));
-        const contentX = Math.max(0, Math.min(srcWidth - contentW, Math.round((fx * srcWidth - contentW / 2) / 2) * 2));
-        const contentY = Math.max(0, Math.min(srcHeight - contentH, Math.round((fy * srcHeight - contentH / 2) / 2) * 2));
-        filters.push(`[sl${branch++}]crop=${contentW}:${contentH}:${contentX}:${contentY},scale=1080:1200:flags=lanczos,${trim},setsar=1${contentLabel}`);
-        const stacked = `[slscene${index}]`;
-        filters.push(`${camLabel}${contentLabel}vstack=inputs=2${stacked}`);
-        sceneLabels.push(stacked);
-      }
+    if (!config?.intervals.length) {
+      throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
+    }
+    const graph = buildSmartLayoutFilterGraph({
+      config,
+      vSourceLabel,
+      srcWidth,
+      srcHeight,
+      sourceDuration,
+      effectiveDuration,
+      cutPlanFilters: cutPlan.filters,
+      cutPlanApplied: cutPlan.appliedCuts,
+      keptIntervals,
+      mapTime: mapSourceTimeToEditedTime,
     });
+    const filters: string[] = [...graph.filters];
     const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
     const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
-    filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[slconcat]`);
     filters.push(
       ...buildPostVideoEffectsChain(
-        '[slconcat]',
+        graph.outLabel,
         postOutLabel,
         1080,
         1920,

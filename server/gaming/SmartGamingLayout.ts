@@ -103,19 +103,54 @@ export function buildSmartGamingLayout(params: {
 
   const baseCamera = analysis.facecam.box;
 
+  const defaultWebcamRatio = 0.4;
+  const makeRegions = (
+    mode: SmartLayoutInterval['mode'],
+    focus?: SmartLayoutFocusRegion
+  ): SmartLayoutInterval['regions'] => {
+    const ratioTop = mode === 'camera_full' ? 1 : mode === 'gameplay_full' ? 0 : defaultWebcamRatio;
+    const fx = focus?.x ?? 0.5;
+    const fy = focus?.y ?? 0.5;
+    return {
+      topRegion: { y: 0, height: ratioTop },
+      bottomRegion: { y: ratioTop, height: Number((1 - ratioTop).toFixed(3)) },
+      person1: {
+        ...baseCamera,
+        faceCx: baseCamera.x + baseCamera.width * 0.5,
+        faceCy: baseCamera.y + baseCamera.height * 0.42,
+        faceHeight: baseCamera.height * 0.44,
+      },
+      contentRegion: {
+        x: Number(Math.max(0, Math.min(0.38, fx - 0.31)).toFixed(3)),
+        y: Number(Math.max(0, Math.min(0.12, fy - 0.44)).toFixed(3)),
+        width: 0.62,
+        height: 0.88,
+      },
+      splitRatioTop: ratioTop,
+    };
+  };
+
   // No facecam detected (e.g. pure gameplay without cam or facecam turned off) -> cleanly render gameplay fullscreen
   if (!hasFacecam) {
+    const rawIntervals = buildFocusTrackedIntervals(
+      analysis,
+      clipStart,
+      clipEnd,
+      'gameplay_full',
+      0.9
+    ).map((iv) => ({ ...iv, regions: makeRegions(iv.mode, iv.focus) }));
     return {
       effectiveLayoutMode: 'gameplay_full',
       smartLayout: {
+        enabled: true,
+        preset: 'smart_gaming_switch',
+        webcamRatio: defaultWebcamRatio,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'content',
         camera: baseCamera,
-        intervals: buildFocusTrackedIntervals(
-          analysis,
-          clipStart,
-          clipEnd,
-          'gameplay_full',
-          0.9
-        ),
+        intervals: rawIntervals,
         autoDetected: true,
         facecamDetected: false,
         facecamConfidence: analysis.facecam.confidence,
@@ -125,17 +160,25 @@ export function buildSmartGamingLayout(params: {
   }
 
   if (requestedMode === 'gameplay_full') {
+    const rawIntervals = buildFocusTrackedIntervals(
+      analysis,
+      clipStart,
+      clipEnd,
+      'gameplay_full',
+      0.92
+    ).map((iv) => ({ ...iv, regions: makeRegions(iv.mode, iv.focus) }));
     return {
       effectiveLayoutMode: 'gameplay_full',
       smartLayout: {
+        enabled: true,
+        preset: 'smart_gaming_switch',
+        webcamRatio: defaultWebcamRatio,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'content',
         camera: baseCamera,
-        intervals: buildFocusTrackedIntervals(
-          analysis,
-          clipStart,
-          clipEnd,
-          'gameplay_full',
-          0.92
-        ),
+        intervals: rawIntervals,
         autoDetected: true,
         facecamDetected: true,
         facecamConfidence: analysis.facecam.confidence,
@@ -148,6 +191,13 @@ export function buildSmartGamingLayout(params: {
     return {
       effectiveLayoutMode: 'facecam_full',
       smartLayout: {
+        enabled: true,
+        preset: 'smart_gaming_switch',
+        webcamRatio: defaultWebcamRatio,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'speaker',
         camera: baseCamera,
         intervals: [
           {
@@ -155,6 +205,7 @@ export function buildSmartGamingLayout(params: {
             end: Number(duration.toFixed(2)),
             mode: 'camera_full',
             confidence: Math.max(0.65, analysis.facecam.confidence),
+            regions: makeRegions('camera_full'),
           },
         ],
         autoDetected: true,
@@ -166,17 +217,29 @@ export function buildSmartGamingLayout(params: {
   }
 
   if (requestedMode === 'facecam_gameplay' && !gamingConfig.autoDynamicLayout) {
+    const rawIntervals = buildFocusTrackedIntervals(
+      analysis,
+      clipStart,
+      clipEnd,
+      'stacked',
+      Math.max(0.7, analysis.facecam.confidence)
+    ).map((iv) => ({
+      ...iv,
+      mode: 'webcam_gameplay' as const,
+      regions: makeRegions('webcam_gameplay', iv.focus),
+    }));
     return {
       effectiveLayoutMode: 'facecam_gameplay',
       smartLayout: {
+        enabled: true,
+        preset: 'webcam_gameplay',
+        webcamRatio: defaultWebcamRatio,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'balanced',
         camera: baseCamera,
-        intervals: buildFocusTrackedIntervals(
-          analysis,
-          clipStart,
-          clipEnd,
-          'stacked',
-          Math.max(0.7, analysis.facecam.confidence)
-        ),
+        intervals: rawIntervals,
         autoDetected: true,
         facecamDetected: true,
         facecamConfidence: analysis.facecam.confidence,
@@ -185,9 +248,10 @@ export function buildSmartGamingLayout(params: {
     };
   }
 
-  // Smart Dynamic Layout: switch smoothly among stacked, gameplay_full, and camera_full per second context
+  // Smart Dynamic Layout: switch smoothly among webcam_gameplay, gameplay_full, and camera_full with hysteresis
   const secCount = Math.max(1, Math.ceil(duration));
-  const perSecModes: Array<'stacked' | 'camera_full' | 'gameplay_full'> = [];
+  const perSecModes: Array<'webcam_gameplay' | 'camera_full' | 'gameplay_full'> = [];
+  let silentStreak = 0;
 
   for (let rel = 0; rel < secCount; rel++) {
     const absSec = Math.floor(clipStart + rel);
@@ -210,27 +274,26 @@ export function buildSmartGamingLayout(params: {
       (s) => s.end > absSec && s.start < absSec + 1
     );
 
-    // Pure streamer reaction / speech moment (low gameplay activity + strong reaction or speech) -> Facecam fullscreen
+    if (!hasSpeech && faceReact < 28) silentStreak++;
+    else silentStreak = 0;
+
     if (
       motion < 26 &&
       !flash &&
       (faceReact >= 34 || hasSpeech || audioEnergy >= 44)
     ) {
       perSecModes.push('camera_full');
-    } else if ((motion >= 58 || flash) && faceReact < 42) {
-      // Intense gameplay action without dominant facecam explosion -> Gameplay fullscreen
+    } else if (((motion >= 56 || flash) && faceReact < 42) || silentStreak >= 4) {
       perSecModes.push('gameplay_full');
     } else {
-      // Gameplay + streamer reaction simultaneously -> Stacked Facecam + Gameplay
-      perSecModes.push('stacked');
+      perSecModes.push('webcam_gameplay');
     }
   }
 
-  // Merge contiguous equal modes and enforce minimum dwell time (>= 2.5s) to prevent jarring rapid cuts
   const grouped: Array<{
     start: number;
     end: number;
-    mode: 'stacked' | 'camera_full' | 'gameplay_full';
+    mode: 'webcam_gameplay' | 'camera_full' | 'gameplay_full';
   }> = [];
 
   for (let i = 0; i < perSecModes.length; i++) {
@@ -248,39 +311,50 @@ export function buildSmartGamingLayout(params: {
   const smoothed: typeof grouped = [];
   for (const item of grouped) {
     const prev = smoothed[smoothed.length - 1];
-    if (prev && item.end - item.start < 2.5) {
+    if (prev && item.end - item.start < 3.0) {
       prev.end = item.end;
     } else {
       smoothed.push({ ...item });
     }
   }
 
-  if (smoothed.length > 1 && smoothed[0].end - smoothed[0].start < 2.5) {
+  if (smoothed.length > 1 && smoothed[0].end - smoothed[0].start < 3.0) {
     smoothed[1].start = smoothed[0].start;
     smoothed.shift();
   }
 
   if (!smoothed.length) {
-    smoothed.push({ start: 0, end: duration, mode: 'stacked' });
+    smoothed.push({ start: 0, end: duration, mode: 'webcam_gameplay' });
   } else {
     smoothed[0].start = 0;
     smoothed[smoothed.length - 1].end = Number(duration.toFixed(2));
   }
 
-  const intervals: SmartLayoutInterval[] = smoothed.map((seg) => ({
-    start: Number(seg.start.toFixed(2)),
-    end: Number(seg.end.toFixed(2)),
-    mode: seg.mode,
-    confidence: Number(Math.max(0.7, analysis.facecam.confidence).toFixed(2)),
-    focus:
+  const intervals: SmartLayoutInterval[] = smoothed.map((seg) => {
+    const focus =
       seg.mode === 'camera_full'
         ? undefined
-        : computeFocusWindow(analysis, clipStart + seg.start, clipStart + seg.end),
-  }));
+        : computeFocusWindow(analysis, clipStart + seg.start, clipStart + seg.end);
+    return {
+      start: Number(seg.start.toFixed(2)),
+      end: Number(seg.end.toFixed(2)),
+      mode: seg.mode,
+      confidence: Number(Math.max(0.72, analysis.facecam.confidence).toFixed(2)),
+      focus,
+      regions: makeRegions(seg.mode, focus),
+    };
+  });
 
   return {
     effectiveLayoutMode: 'smart_dynamic',
     smartLayout: {
+      enabled: true,
+      preset: 'smart_gaming_switch',
+      webcamRatio: defaultWebcamRatio,
+      transitionDurationSec: 0.35,
+      minDwellSec: 3.0,
+      hysteresisMargin: 0.15,
+      primaryFocus: 'auto',
       camera: baseCamera,
       intervals,
       autoDetected: true,

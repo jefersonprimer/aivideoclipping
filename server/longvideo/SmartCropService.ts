@@ -58,7 +58,7 @@ function buildVisualSalienceIntervals(
     const mode: SmartLayoutInterval['mode'] = preferStackedCam
       ? maxMotion < 12 && analysis.audio.events[sIdx]?.energyScore > 42
         ? 'camera_full'
-        : 'stacked'
+        : 'webcam_gameplay'
       : 'gameplay_full';
 
     const prev = intervals[intervals.length - 1];
@@ -75,6 +75,17 @@ function buildVisualSalienceIntervals(
         mode,
         confidence: 0.82,
         focus,
+        regions: {
+          topRegion: { y: 0, height: mode === 'camera_full' ? 1 : mode === 'gameplay_full' ? 0 : 0.4 },
+          bottomRegion: { y: mode === 'camera_full' ? 1 : mode === 'gameplay_full' ? 0 : 0.4, height: mode === 'camera_full' ? 0 : mode === 'gameplay_full' ? 1 : 0.6 },
+          contentRegion: {
+            x: clamp01(avgFocusX - 0.31),
+            y: clamp01(avgFocusY - 0.44),
+            width: 0.62,
+            height: 0.88,
+          },
+          splitRatioTop: mode === 'camera_full' ? 1 : mode === 'gameplay_full' ? 0 : 0.4,
+        },
       });
     }
   }
@@ -85,9 +96,9 @@ function buildVisualSalienceIntervals(
         {
           start: 0,
           end: Number(duration.toFixed(2)),
-          mode: preferStackedCam ? 'stacked' : 'gameplay_full',
+          mode: preferStackedCam ? 'webcam_gameplay' : 'gameplay_full',
           confidence: 0.75,
-          focus: { x: 0.5, y: 0.5, width: 0.56, height: 0.88 },
+          focus: { x: 0.5, y: 0.5, width: 0.62, height: 0.88 },
         },
       ];
 }
@@ -174,24 +185,47 @@ export function resolveSmartCropPlan(params: {
   // 1. Single Speaker: lock vertical 9:16 focus smoothly onto main speaker (never cut face)
   if (mode === 'single_speaker') {
     const focusX = primaryFace ? clamp01(primaryFace.cx) : 0.5;
+    const focusY = primaryFace ? clamp01(primaryFace.cy) : 0.44;
     return {
       smartCropMode: 'single_speaker',
       framingMode: 'smart_layout',
       aspectRatio: '9:16',
       cropOffsetX: focusX,
       smartLayout: {
+        enabled: true,
+        preset: 'single_speaker',
+        webcamRatio: 0.4,
+        speakerTopRatio: 0.55,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
+        primaryFocus: 'speaker',
         camera: defaultCamBox,
         intervals: [
           {
             start: 0,
             end: Number(duration.toFixed(2)),
-            mode: 'gameplay_full', // Full 1080x1920 vertical crop centered around speaker focus
+            mode: 'single_speaker',
             confidence: 0.9,
             focus: {
               x: focusX,
-              y: primaryFace ? clamp01(primaryFace.cy) : 0.48,
+              y: focusY,
               width: 0.56,
               height: 0.92,
+            },
+            regions: {
+              topRegion: { y: 0, height: 1 },
+              bottomRegion: { y: 1, height: 0 },
+              person1: {
+                x: clamp01(focusX - 0.22),
+                y: clamp01(focusY - 0.34),
+                width: 0.44,
+                height: 0.85,
+                faceCx: focusX,
+                faceCy: focusY,
+                faceHeight: primaryFace?.height ?? 0.24,
+              },
+              splitRatioTop: 1,
             },
           },
         ],
@@ -202,15 +236,65 @@ export function resolveSmartCropPlan(params: {
     };
   }
 
-  // 2. Multiple Speakers: 2-panel vertical split screen framing distinct people without cropping faces
+  // 2. Multiple Speakers: 2-panel horizontal side-by-side or vertical split framing distinct people
   if (mode === 'multiple_speakers') {
     const splitFromFaces = speakers ? buildSplitConfigFromFaces(speakers.faces) : undefined;
+    const nonCorner = (speakers?.faces ?? []).filter((f) => !f.isCornerOverlay).sort((a, b) => a.cx - b.cx);
+    const f1 = nonCorner[0];
+    const f2 = nonCorner[1];
     return {
       smartCropMode: 'multiple_speakers',
-      framingMode: 'split_screen',
+      framingMode: nonCorner.length >= 2 ? 'smart_layout' : 'split_screen',
       aspectRatio: '9:16',
       cropOffsetX: 0.5,
       splitScreen: splitFromFaces,
+      smartLayout: nonCorner.length >= 2
+        ? {
+            enabled: true,
+            preset: 'two_speakers',
+            webcamRatio: 0.4,
+            speakerTopRatio: 0.55,
+            transitionDurationSec: 0.35,
+            minDwellSec: 3.0,
+            hysteresisMargin: 0.15,
+            primaryFocus: 'balanced',
+            camera: defaultCamBox,
+            intervals: [
+              {
+                start: 0,
+                end: Number(duration.toFixed(2)),
+                mode: 'two_speakers',
+                confidence: 0.88,
+                regions: {
+                  topRegion: { y: 0, height: 0.55 },
+                  bottomRegion: { y: 0.55, height: 0.45 },
+                  person1: {
+                    x: clamp01(f1.cx - 0.2),
+                    y: clamp01(f1.cy - 0.32),
+                    width: 0.4,
+                    height: 0.85,
+                    faceCx: f1.cx,
+                    faceCy: f1.cy,
+                    faceHeight: f1.height,
+                  },
+                  person2: {
+                    x: clamp01(f2.cx - 0.2),
+                    y: clamp01(f2.cy - 0.32),
+                    width: 0.4,
+                    height: 0.85,
+                    faceCx: f2.cx,
+                    faceCy: f2.cy,
+                    faceHeight: f2.height,
+                  },
+                  splitRatioTop: 0.55,
+                },
+              },
+            ],
+            autoDetected: true,
+            facecamDetected: false,
+            contentType: analysis?.understanding.contentType,
+          }
+        : undefined,
     };
   }
 
@@ -229,16 +313,15 @@ export function resolveSmartCropPlan(params: {
       };
     }
 
-    // Fallback alternating or tracked speaker focus if turns weren't diarized
     const intervals = analysis
       ? buildVisualSalienceIntervals(analysis, clipStart, clipEnd, false)
       : [
           {
             start: 0,
             end: Number(duration.toFixed(2)),
-            mode: 'gameplay_full' as const,
+            mode: 'single_speaker' as const,
             confidence: 0.75,
-            focus: { x: primaryFace?.cx ?? 0.5, y: primaryFace?.cy ?? 0.48, width: 0.56, height: 0.92 },
+            focus: { x: primaryFace?.cx ?? 0.5, y: primaryFace?.cy ?? 0.44, width: 0.56, height: 0.92 },
           },
         ];
 
@@ -248,6 +331,12 @@ export function resolveSmartCropPlan(params: {
       aspectRatio: '9:16',
       cropOffsetX: primaryFace?.cx ?? 0.5,
       smartLayout: {
+        enabled: true,
+        preset: 'single_speaker',
+        webcamRatio: 0.4,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
         camera: defaultCamBox,
         intervals,
         autoDetected: true,
@@ -265,6 +354,12 @@ export function resolveSmartCropPlan(params: {
       aspectRatio: '9:16',
       cropOffsetX: 0.5,
       smartLayout: {
+        enabled: true,
+        preset: 'smart_gaming_switch',
+        webcamRatio: 0.4,
+        transitionDurationSec: 0.35,
+        minDwellSec: 3.0,
+        hysteresisMargin: 0.15,
         camera: defaultCamBox,
         intervals: buildVisualSalienceIntervals(analysis, clipStart, clipEnd, true),
         autoDetected: true,
@@ -286,16 +381,15 @@ export function resolveSmartCropPlan(params: {
     };
   }
 
-  // Single speaker or purely visual content: dynamic 1080x1920 vertical salience crop
   const intervals = analysis
     ? buildVisualSalienceIntervals(analysis, clipStart, clipEnd, false)
     : [
         {
           start: 0,
           end: Number(duration.toFixed(2)),
-          mode: 'gameplay_full' as const,
+          mode: 'single_speaker' as const,
           confidence: 0.8,
-          focus: { x: primaryFace?.cx ?? 0.5, y: primaryFace?.cy ?? 0.48, width: 0.56, height: 0.92 },
+          focus: { x: primaryFace?.cx ?? 0.5, y: primaryFace?.cy ?? 0.44, width: 0.56, height: 0.92 },
         },
       ];
 
@@ -305,6 +399,12 @@ export function resolveSmartCropPlan(params: {
     aspectRatio: '9:16',
     cropOffsetX: primaryFace?.cx ?? 0.5,
     smartLayout: {
+      enabled: true,
+      preset: 'auto',
+      webcamRatio: 0.4,
+      transitionDurationSec: 0.35,
+      minDwellSec: 3.0,
+      hysteresisMargin: 0.15,
       camera: defaultCamBox,
       intervals,
       autoDetected: true,
