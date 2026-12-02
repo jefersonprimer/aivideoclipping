@@ -2273,10 +2273,10 @@ export function ProjectWorkspace({
                     }}
                     className="min-w-0 bg-transparent text-right text-xs font-medium text-zinc-300 focus:outline-none cursor-pointer"
                   >
+                    <option value="smart_layout" className="bg-[#1C1C1F]">Smart Layout (IA)</option>
                     <option value="center" className="bg-[#1C1C1F]">Centralizado</option>
                     <option value="manual" className="bg-[#1C1C1F]">Posição Manual</option>
                     <option value="split_screen" className="bg-[#1C1C1F]">Foco por fala (9:16)</option>
-                    <option value="smart_layout" className="bg-[#1C1C1F]">Smart Layout (IA)</option>
                   </select>
                 </div>
               </div>
@@ -5610,7 +5610,7 @@ export function ProjectWorkspace({
         onSelectAspectRatio={(ratio) => {
           setAspectRatio(ratio);
           if (ratio !== '9:16' && framingMode === 'split_screen') {
-            setFramingMode('center');
+            setFramingMode('smart_layout');
           }
         }}
         onToggleAiLayout={(layoutId) => {

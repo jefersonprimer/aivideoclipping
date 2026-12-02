@@ -1177,7 +1177,7 @@ async function bootstrap() {
       requestedFraming
     )
       ? (requestedFraming as FramingMode)
-      : 'center';
+      : 'smart_layout';
 
     const requestedAspect = body.aspectRatio ?? settings.defaultAspectRatio;
     const aspectRatio: AspectRatio =
@@ -2980,7 +2980,7 @@ async function bootstrap() {
         endTime: Math.min(endTime, startTime + 45),
         segments: transcript?.segments ?? [],
         aspectRatio: body.aspectRatio ?? '9:16',
-        framingMode: body.framingMode ?? 'center',
+        framingMode: body.framingMode ?? 'smart_layout',
         subtitlePosition: body.subtitlePosition ?? 'bottom',
         subtitlesEnabled: body.subtitlesEnabled ?? true,
         moduleHint: body.moduleHint ?? 'standard',
@@ -5344,35 +5344,103 @@ async function bootstrap() {
         hysteresisMargin?: number;
         primaryFocus?: SmartLayoutConfig['primaryFocus'];
         manualOverrides?: SmartLayoutConfig['manualOverrides'];
+        segmentRange?: { start: number; end: number };
       };
       const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
       const camera = body.camera ?? base.camera;
       const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
       const targetAspect = body.targetAspectRatio ?? clip.aspectRatio;
-      clip.smartLayout = await suggestSmartLayout(
-        storage.getFilePath(media.relativePath),
-        clip.startTime,
-        clip.endTime,
-        transcript?.segments ?? [],
-        camera,
-        {
-          hasAudio: media.hasAudio,
-          srcWidth: media.width,
-          srcHeight: media.height,
-          respectUserCameraBox: Boolean(body.respectUserCameraBox),
-          preset: body.preset ?? base.preset ?? 'auto',
-          targetAspectRatio: targetAspect,
-          allowedAiLayouts: body.allowedAiLayouts ?? clip.aiLayouts,
-          fitCropRatio: body.fitCropRatio ?? clip.fitCropRatio,
-          webcamRatio: body.webcamRatio ?? base.webcamRatio ?? 0.4,
-          speakerTopRatio: body.speakerTopRatio ?? base.speakerTopRatio,
-          transitionDurationSec: body.transitionDurationSec ?? base.transitionDurationSec ?? 0.35,
-          minDwellSec: body.minDwellSec ?? base.minDwellSec ?? 3.0,
-          hysteresisMargin: body.hysteresisMargin ?? base.hysteresisMargin ?? 0.15,
-          primaryFocus: body.primaryFocus ?? base.primaryFocus ?? 'auto',
-          manualOverrides: body.manualOverrides ?? base.manualOverrides,
+      const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      const commonOptions = {
+        hasAudio: media.hasAudio,
+        srcWidth: media.width,
+        srcHeight: media.height,
+        respectUserCameraBox: Boolean(body.respectUserCameraBox),
+        preset: body.preset ?? base.preset ?? 'auto',
+        targetAspectRatio: targetAspect,
+        allowedAiLayouts: body.allowedAiLayouts ?? clip.aiLayouts,
+        fitCropRatio: body.fitCropRatio ?? clip.fitCropRatio,
+        webcamRatio: body.webcamRatio ?? base.webcamRatio ?? 0.4,
+        speakerTopRatio: body.speakerTopRatio ?? base.speakerTopRatio,
+        transitionDurationSec: body.transitionDurationSec ?? base.transitionDurationSec ?? 0.35,
+        minDwellSec: body.minDwellSec ?? base.minDwellSec ?? 2.0,
+        hysteresisMargin: body.hysteresisMargin ?? base.hysteresisMargin ?? 0.14,
+        primaryFocus: body.primaryFocus ?? base.primaryFocus ?? 'auto',
+        manualOverrides: body.manualOverrides ?? base.manualOverrides,
+      };
+
+      if (
+        body.segmentRange &&
+        Number.isFinite(body.segmentRange.start) &&
+        Number.isFinite(body.segmentRange.end) &&
+        body.segmentRange.end - body.segmentRange.start >= 0.4
+      ) {
+        const segStart = Math.max(0, Math.min(clipDur - 0.4, body.segmentRange.start));
+        const segEnd = Math.max(segStart + 0.4, Math.min(clipDur, body.segmentRange.end));
+        const segmentLayout = await suggestSmartLayout(
+          storage.getFilePath(media.relativePath),
+          clip.startTime + segStart,
+          clip.startTime + segEnd,
+          transcript?.segments ?? [],
+          camera,
+          commonOptions
+        );
+
+        const shifted = segmentLayout.intervals.map((iv) => ({
+          ...iv,
+          start: Number((segStart + iv.start).toFixed(2)),
+          end: Number(Math.min(segEnd, segStart + iv.end).toFixed(2)),
+          locked: false,
+        }));
+
+        const spliced: SmartLayoutConfig['intervals'] = [];
+        for (const prevIv of base.intervals) {
+          if (prevIv.end <= segStart + 0.02) {
+            spliced.push(prevIv);
+          } else if (prevIv.start < segStart) {
+            spliced.push({ ...prevIv, end: Number(segStart.toFixed(2)) });
+          }
         }
-      );
+        spliced.push(...shifted);
+        for (const prevIv of base.intervals) {
+          if (prevIv.start >= segEnd - 0.02) {
+            spliced.push(prevIv);
+          } else if (prevIv.end > segEnd) {
+            spliced.push({ ...prevIv, start: Number(segEnd.toFixed(2)) });
+          }
+        }
+
+        clip.smartLayout = {
+          ...base,
+          ...segmentLayout,
+          intervals: spliced.sort((a, b) => a.start - b.start),
+        };
+      } else {
+        const nextLayout = await suggestSmartLayout(
+          storage.getFilePath(media.relativePath),
+          clip.startTime,
+          clip.endTime,
+          transcript?.segments ?? [],
+          camera,
+          commonOptions
+        );
+        // Preserve manually locked intervals when full clip is re-analyzed unless replaced cleanly
+        const lockedIntervals = base.intervals.filter((iv) => iv.locked);
+        if (lockedIntervals.length > 0 && lockedIntervals.length < base.intervals.length) {
+          const mergedIntervals = [...nextLayout.intervals];
+          for (const locked of lockedIntervals) {
+            const idx = mergedIntervals.findIndex(
+              (m) => m.start < locked.end && m.end > locked.start
+            );
+            if (idx >= 0) {
+              mergedIntervals[idx] = { ...locked };
+            }
+          }
+          nextLayout.intervals = mergedIntervals;
+        }
+        clip.smartLayout = nextLayout;
+      }
+
       clip.framingMode = 'smart_layout';
       clip.aspectRatio = targetAspect;
       clip.updatedAt = new Date().toISOString();

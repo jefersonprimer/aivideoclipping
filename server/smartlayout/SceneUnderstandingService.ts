@@ -37,11 +37,14 @@ export interface ObjectDemoCheckParams {
   rightBandMotion: number;
   leftBandSkin: number;
   rightBandSkin: number;
+  sustainedSidePropRatio?: number;
 }
 
 /**
  * Analyzes an RGB24 frame buffer (e.g. 240x135) for horizontal text bands, article headlines,
  * code/slides, and wide UI panels that would be severed by a vertical 9:16 center crop.
+ * Uses crisp high-contrast glyph transitions paired with locally uniform row backdrop runs
+ * so natural photographic textures (dark studio walls, couches, clothing, foliage) never trigger false positives.
  */
 export function analyzeWideTextAndContentFromRgb(
   frame: Buffer,
@@ -66,13 +69,17 @@ export function analyzeWideTextAndContentFromRgb(
   let globalMinTextX = 1;
   let globalMaxTextX = 0;
 
-  // Scan horizontal scanlines looking for crisp letter/UI edge bursts separated by uniform text backgrounds.
+  // Scan horizontal scanlines looking for crisp high-contrast glyph strokes sitting on locally flat text rows.
   for (let y = 4; y < sampleH - 4; y += 2) {
     checkedRows++;
     let transitions = 0;
+    let sharpGlyphTransitions = 0;
+    let rowCleanPixels = 0;
+    let rowPixels = 0;
     let rowMinX = sampleW;
     let rowMaxX = -1;
     let prevLuma = -1;
+    let prevStepSign = 0;
 
     for (let x = 2; x < sampleW - 2; x += 2) {
       const idx = (y * sampleW + x) * 3;
@@ -92,20 +99,35 @@ export function analyzeWideTextAndContentFromRgb(
       const hDiff = Math.abs(luma - lumaNext);
       const vDiff = Math.abs(luma - lumaDown);
 
-      if (hDiff <= 2.2 && vDiff <= 2.2) {
+      if (hDiff <= 2.0 && vDiff <= 2.0) {
         cleanPixels++;
+        rowCleanPixels++;
       }
       sampledPixels++;
+      rowPixels++;
 
-      if (prevLuma >= 0 && Math.abs(luma - prevLuma) >= 24) {
-        transitions++;
-        if (x < rowMinX) rowMinX = x;
-        if (x > rowMaxX) rowMaxX = x;
+      if (prevLuma >= 0) {
+        const delta = luma - prevLuma;
+        const absDelta = Math.abs(delta);
+        if (absDelta >= 40) {
+          transitions++;
+          if (
+            absDelta >= 60 ||
+            (prevStepSign !== 0 && Math.sign(delta) !== prevStepSign && absDelta >= 44)
+          ) {
+            sharpGlyphTransitions++;
+          }
+          prevStepSign = Math.sign(delta);
+          if (x < rowMinX) rowMinX = x;
+          if (x > rowMaxX) rowMaxX = x;
+        }
       }
       prevLuma = luma;
     }
 
-    if (transitions >= 8 && rowMaxX > rowMinX) {
+    const rowCleanRatio = rowPixels > 0 ? rowCleanPixels / rowPixels : 0;
+    // Rendered articles / slides / code lines alternate crisp dark-vs-light strokes inside rows with flat page margins/backdrops
+    if (rowCleanRatio >= 0.24 && transitions >= 8 && sharpGlyphTransitions >= 6 && rowMaxX > rowMinX) {
       textLikeRows++;
       const span = (rowMaxX - rowMinX) / sampleW;
       if (span >= 0.44) {
@@ -122,20 +144,27 @@ export function analyzeWideTextAndContentFromRgb(
   const horizontalContentSpan =
     globalMaxTextX > globalMinTextX ? clamp(globalMaxTextX - globalMinTextX, 0, 1) : 0;
 
-  // Articles / slides / news headlines pair horizontal multi-column text lines (>=10% of rows)
-  // with clean dark or light backdrops (>=38%) and horizontal span exceeding a 9:16 portrait slice (~0.32).
+  // Articles / dark-mode webpages / slides pair crisp text lines with uniform clean backdrops
+  const backdropGate =
+    cleanBackdropRatio >= 0.42
+      ? 1
+      : cleanBackdropRatio >= 0.34 && wideRowRatio >= 0.12
+        ? 0.92
+        : 0.3;
   const documentScore = clamp(
-    wideTextDensity * 1.45 +
-      wideRowRatio * 1.35 +
-      (cleanBackdropRatio >= 0.35 ? 0.24 : 0) +
-      (horizontalContentSpan >= 0.48 ? 0.2 : 0),
+    (wideTextDensity * 1.55 +
+      wideRowRatio * 1.45 +
+      (cleanBackdropRatio >= 0.4 ? 0.22 : 0) +
+      (horizontalContentSpan >= 0.48 ? 0.2 : 0)) *
+      backdropGate,
     0,
     1
   );
 
   const wideContentExceedsVertical =
-    (wideRowRatio >= 0.08 && horizontalContentSpan >= 0.48) ||
-    (documentScore >= 0.56 && horizontalContentSpan >= 0.42);
+    backdropGate >= 0.85 &&
+    ((wideRowRatio >= 0.1 && horizontalContentSpan >= 0.48) ||
+      (documentScore >= 0.65 && horizontalContentSpan >= 0.44));
 
   return {
     wideTextDensity: Number(wideTextDensity.toFixed(3)),
@@ -189,10 +218,10 @@ export function consolidateShotFaceDetections(
 
   for (const det of sorted) {
     const detBox = {
-      x: clamp(det.cx - Math.max(0.14, det.width * 1.15), 0, 1),
-      y: clamp(det.cy - Math.max(0.18, det.height * 1.15), 0, 1),
-      width: Math.max(0.28, det.width * 2.3),
-      height: Math.max(0.36, det.height * 2.3),
+      x: clamp(det.cx - Math.max(0.1, det.width * 0.58), 0, 1),
+      y: clamp(det.cy - Math.max(0.12, det.height * 0.58), 0, 1),
+      width: Math.max(0.2, det.width * 1.16),
+      height: Math.max(0.24, det.height * 1.16),
     };
 
     const duplicate = kept.find((existing) => {
@@ -201,10 +230,10 @@ export function consolidateShotFaceDetections(
       if (dist < minDist) return true;
 
       const exBox = {
-        x: clamp(existing.cx - Math.max(0.14, existing.width * 1.15), 0, 1),
-        y: clamp(existing.cy - Math.max(0.18, existing.height * 1.15), 0, 1),
-        width: Math.max(0.28, existing.width * 2.3),
-        height: Math.max(0.36, existing.height * 2.3),
+        x: clamp(existing.cx - Math.max(0.1, existing.width * 0.58), 0, 1),
+        y: clamp(existing.cy - Math.max(0.12, existing.height * 0.58), 0, 1),
+        width: Math.max(0.2, existing.width * 1.16),
+        height: Math.max(0.24, existing.height * 1.16),
       };
       if (computeRectIoU(detBox, exBox) >= 0.42) return true;
 
@@ -228,8 +257,9 @@ export function consolidateShotFaceDetections(
 }
 
 /**
- * Checks whether a single centered speaker is holding/showing an object beside or in front of them
- * that extends outside a standard 9:16 portrait crop, warranting Fit framing instead of tight Fill.
+ * Checks whether a speaker is clearly holding/demonstrating a physical object well outside
+ * a standard 9:16 portrait crop (far left/right side), with sustained foreground motion and
+ * sharp object contours (never triggered by normal talking hand gestures near chest/face or warm studio furniture).
  */
 export function evaluateObjectDemoSignal(params: ObjectDemoCheckParams): {
   isObjectDemo: boolean;
@@ -239,41 +269,62 @@ export function evaluateObjectDemoSignal(params: ObjectDemoCheckParams): {
     return { isObjectDemo: false, objectScore: 0 };
   }
   const f = params.faces[0];
-  const nearCenter = f.cx >= 0.28 && f.cx <= 0.72;
-  if (!nearCenter) {
-    return { isObjectDemo: false, objectScore: 0 };
-  }
+  // Warm brown couches / wood cabinets saturate >26% of an entire edge band; genuine held props are localized (<26%)
+  const leftValidHandOrProp =
+    params.leftBandSkin >= 0.035 &&
+    params.leftBandSkin <= 0.26 &&
+    params.leftBandMotion >= 9.5 &&
+    params.leftBandEdge >= 24;
+  const rightValidHandOrProp =
+    params.rightBandSkin >= 0.035 &&
+    params.rightBandSkin <= 0.26 &&
+    params.rightBandMotion >= 9.5 &&
+    params.rightBandEdge >= 24;
 
-  // A person holding/presenting a physical object creates localized side/foreground motion + skin (hands)
-  // + non-text high-contrast contour outside the narrow 9:16 core, while not being a full screen-share UI.
-  const sideMotionMax = Math.max(params.leftBandMotion, params.rightBandMotion);
-  const sideEdgeMax = Math.max(params.leftBandEdge, params.rightBandEdge);
-  const sideSkinMax = Math.max(params.leftBandSkin, params.rightBandSkin);
+  const sideMotionMax = Math.max(
+    leftValidHandOrProp ? params.leftBandMotion : 0,
+    rightValidHandOrProp ? params.rightBandMotion : 0
+  );
+  const sideEdgeMax = Math.max(
+    leftValidHandOrProp ? params.leftBandEdge : 0,
+    rightValidHandOrProp ? params.rightBandEdge : 0
+  );
+
+  const sustainedOk =
+    params.sustainedSidePropRatio === undefined || params.sustainedSidePropRatio >= 0.55;
 
   const hasRaisedHandsOrProp =
-    sideSkinMax >= 0.025 && sideMotionMax >= 3.2 && sideEdgeMax >= 10 && !params.frameMetrics.wideContentExceedsVertical;
+    (leftValidHandOrProp || rightValidHandOrProp) &&
+    sustainedOk &&
+    !params.frameMetrics.wideContentExceedsVertical;
+
+  // Opposite-side bias when speaker sits off-center
+  const propOnOppositeSide =
+    (f.cx < 0.4 && rightValidHandOrProp) || (f.cx > 0.6 && leftValidHandOrProp);
 
   const objectScore = clamp(
     (hasRaisedHandsOrProp ? 0.52 : 0) +
-      Math.min(0.28, sideMotionMax / 25) +
-      Math.min(0.2, sideEdgeMax / 55),
+      (propOnOppositeSide || (f.cx >= 0.25 && f.cx <= 0.75) ? 0.08 : 0) +
+      Math.min(0.24, sideMotionMax / 26) +
+      Math.min(0.2, sideEdgeMax / 60),
     0,
     1
   );
 
   return {
-    isObjectDemo: objectScore >= 0.68,
+    isObjectDemo: hasRaisedHandsOrProp && objectScore >= 0.82,
     objectScore: Number(objectScore.toFixed(2)),
   };
 }
 
 /**
  * Classifies an analysis window into the explicit Scene Understanding taxonomy A..H
- * before any layout scoring or validation runs.
+ * before weighted layout scoring or validation runs.
  */
 export function classifyWindowScene(params: {
   hasWebcam: boolean;
   visibleFaceCount: number;
+  activeRelevantCount?: number;
   activeSpeakerIds: string[];
   speechActive: boolean;
   soloSpeakerStreakSec: number;
@@ -286,6 +337,7 @@ export function classifyWindowScene(params: {
   const {
     hasWebcam,
     visibleFaceCount,
+    activeRelevantCount,
     activeSpeakerIds,
     speechActive,
     soloSpeakerStreakSec,
@@ -301,7 +353,7 @@ export function classifyWindowScene(params: {
   }
 
   if (visibleFaceCount === 0) {
-    if (requiresWideFit || wideTextDensity >= 0.14 || hasDemonstration) {
+    if (requiresWideFit || wideTextDensity >= 0.45 || hasDemonstration) {
       return 'H_presentation_text';
     }
     if (gameplayMotion >= 30) {
@@ -310,36 +362,44 @@ export function classifyWindowScene(params: {
     return 'H_presentation_text';
   }
 
-  if (isObjectDemo || (visibleFaceCount === 1 && requiresWideFit && !hasDemonstration)) {
+  if (isObjectDemo) {
     return 'G_object_demo';
+  }
+
+  if (requiresWideFit && !hasDemonstration) {
+    return 'H_presentation_text';
   }
 
   if (hasDemonstration && visibleFaceCount <= 2) {
     return 'E_speaker_screenshare';
   }
 
-  if (visibleFaceCount >= 4) {
-    return 'D_four_grid';
-  }
+  const effectiveActiveCount = Math.min(
+    visibleFaceCount,
+    Math.max(1, activeRelevantCount ?? visibleFaceCount)
+  );
 
-  // Confirmed User Rule (Decision 2): When 2 or 3 people are visible, if only 1 speaker talks for > 4s
-  // while the others are passive listeners, focus Fill on the active speaker!
+  // If 2-3 people are visible and only 1 is speaking without screenshare/relevance from others -> Solo Fill
   const isExtendedSoloMonologue =
     (visibleFaceCount === 2 || visibleFaceCount === 3) &&
     speechActive &&
     activeSpeakerIds.length === 1 &&
-    soloSpeakerStreakSec > 4.0 &&
+    soloSpeakerStreakSec > 3.0 &&
     !hasDemonstration;
 
-  if (isExtendedSoloMonologue) {
+  if (effectiveActiveCount === 1 || isExtendedSoloMonologue) {
     return 'A_solo_speaker';
   }
 
-  if (visibleFaceCount === 3) {
+  if (effectiveActiveCount >= 4) {
+    return 'D_four_grid';
+  }
+
+  if (effectiveActiveCount === 3) {
     return 'C_three_dialogue';
   }
 
-  if (visibleFaceCount === 2) {
+  if (effectiveActiveCount === 2) {
     return 'B_two_dialogue';
   }
 

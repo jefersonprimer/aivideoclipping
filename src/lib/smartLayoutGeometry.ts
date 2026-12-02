@@ -95,15 +95,30 @@ export function computeCoverCropRect(params: {
   const offsetY = clamp(roi.offsetY ?? 0, -0.45, 0.45);
 
   const srcAspect = srcW / srcH;
-  const maxCoverH = srcAspect > targetAspect ? srcH : srcW / targetAspect;
-  const maxCoverW = srcAspect > targetAspect ? srcH * targetAspect : srcW;
+  const hasExplicitBounds =
+    typeof roi.boundLeft === 'number' ||
+    typeof roi.boundTop === 'number' ||
+    typeof roi.boundRight === 'number' ||
+    typeof roi.boundBottom === 'number';
+
+  let boundLeft = hasExplicitBounds ? clamp(roi.boundLeft ?? 0, 0, 0.9) * srcW : 0;
+  let boundTop = hasExplicitBounds ? clamp(roi.boundTop ?? 0, 0, 0.9) * srcH : 0;
+  let boundRight = hasExplicitBounds
+    ? Math.max(boundLeft + 16, clamp(roi.boundRight ?? 1, 0.1, 1) * srcW)
+    : srcW;
+  let boundBottom = hasExplicitBounds
+    ? Math.max(boundTop + 16, clamp(roi.boundBottom ?? 1, 0.1, 1) * srcH)
+    : srcH;
+
+  const availW = hasExplicitBounds && zoom >= 1 ? Math.max(16, boundRight - boundLeft) : srcW;
+  const availH = hasExplicitBounds && zoom >= 1 ? Math.max(16, boundBottom - boundTop) : srcH;
+  const availAspect = availW / availH;
+
+  const maxCoverH = availAspect > targetAspect ? availH : availW / targetAspect;
+  const maxCoverW = availAspect > targetAspect ? availH * targetAspect : availW;
 
   let cropW: number;
   let cropH: number;
-  let boundLeft = 0;
-  let boundTop = 0;
-  let boundRight = srcW;
-  let boundBottom = srcH;
 
   if (params.keepWithinRoi) {
     // Corner webcam overlay: fit strictly inside the webcam region to avoid gameplay HUD bleed.
@@ -121,14 +136,21 @@ export function computeCoverCropRect(params: {
       baseH = roiPxW / targetAspect;
     }
 
+    const fullMaxCoverH = srcAspect > targetAspect ? srcH : srcW / targetAspect;
+    const fullMaxCoverW = srcAspect > targetAspect ? srcH * targetAspect : srcW;
+
     // When zooming out slightly (< 1), permit controlled expansion into surrounding frame while holding targetAspect.
     if (zoom < 1) {
-      cropW = Math.min(maxCoverW, baseW / zoom);
+      cropW = Math.min(fullMaxCoverW, baseW / zoom);
       cropH = cropW / targetAspect;
-      if (cropH > maxCoverH) {
-        cropH = maxCoverH;
+      if (cropH > fullMaxCoverH) {
+        cropH = fullMaxCoverH;
         cropW = cropH * targetAspect;
       }
+      boundLeft = 0;
+      boundTop = 0;
+      boundRight = srcW;
+      boundBottom = srcH;
     } else {
       cropW = baseW / zoom;
       cropH = baseH / zoom;
@@ -139,7 +161,8 @@ export function computeCoverCropRect(params: {
     }
   } else {
     // Full-frame speaker, dual speaker panel, or demonstrated content / gameplay region.
-    const isFullCanvasRoi = roiW >= 0.85 && roiH >= 0.85;
+    const isFullCanvasRoi = roiW >= 0.85 && roiH >= 0.85 && !hasExplicitBounds;
+    const minCropH = Math.min(maxCoverH, srcH * 0.22);
     let baseH: number;
     if (isFullCanvasRoi) {
       baseH = maxCoverH;
@@ -147,18 +170,24 @@ export function computeCoverCropRect(params: {
       // Frame human speaker naturally so face height sits comfortably around ~26-34% of panel height.
       const facePxH = roi.faceHeight * srcH;
       const desiredRatio = targetAspect < 0.8 ? 0.25 : 0.34;
-      baseH = clamp(facePxH / desiredRatio, srcH * 0.42, maxCoverH);
+      baseH = clamp(facePxH / desiredRatio, Math.min(maxCoverH, srcH * 0.36), maxCoverH);
     } else {
       const fitW = roiW * srcW;
       const fitH = roiH * srcH;
-      baseH = clamp(Math.max(fitH, fitW / targetAspect), srcH * 0.38, maxCoverH);
+      baseH = clamp(Math.max(fitH, fitW / targetAspect), Math.min(maxCoverH, srcH * 0.36), maxCoverH);
     }
 
-    cropH = clamp(baseH / zoom, srcH * 0.24, maxCoverH);
+    cropH = clamp(baseH / zoom, minCropH, maxCoverH);
     cropW = cropH * targetAspect;
     if (cropW > maxCoverW) {
       cropW = maxCoverW;
       cropH = cropW / targetAspect;
+    }
+    if (hasExplicitBounds && zoom < 1) {
+      boundLeft = 0;
+      boundTop = 0;
+      boundRight = srcW;
+      boundBottom = srcH;
     }
   }
 
@@ -208,8 +237,12 @@ export function computeCoverCropRect(params: {
     if (eW / eH > targetAspect * 1.03 || eW / eH < targetAspect * 0.97) {
       eH = Math.min(srcEvenH, evenInt(eW / targetAspect));
     }
-    const eX = clamp(Math.round(cropX / 2) * 2, 0, Math.max(0, srcEvenW - eW));
-    const eY = clamp(Math.round(cropY / 2) * 2, 0, Math.max(0, srcEvenH - eH));
+    const eMinX = Math.max(0, Math.min(Math.round(boundLeft / 2) * 2, srcEvenW - eW));
+    const eMaxX = Math.max(eMinX, Math.min(Math.floor((boundRight - eW) / 2) * 2, srcEvenW - eW));
+    const eMinY = Math.max(0, Math.min(Math.round(boundTop / 2) * 2, srcEvenH - eH));
+    const eMaxY = Math.max(eMinY, Math.min(Math.floor((boundBottom - eH) / 2) * 2, srcEvenH - eH));
+    const eX = clamp(Math.round(cropX / 2) * 2, eMinX, eMaxX);
+    const eY = clamp(Math.round(cropY / 2) * 2, eMinY, eMaxY);
     return {
       cropX: eX,
       cropY: eY,
@@ -311,6 +344,56 @@ function mergeOverride(
   };
 }
 
+function computeNonOverlappingParticipantBounds(
+  rois: SmartLayoutRegionAdjustment[]
+): SmartLayoutRegionAdjustment[] {
+  if (rois.length <= 1) return rois;
+  return rois.map((roi, idx) => {
+    const cx = roi.faceCx ?? roi.x + roi.width * 0.5;
+    const cy = roi.faceCy ?? roi.y + roi.height * 0.42;
+    let boundLeft = roi.boundLeft ?? 0;
+    let boundTop = roi.boundTop ?? 0;
+    let boundRight = roi.boundRight ?? 1;
+    let boundBottom = roi.boundBottom ?? 1;
+
+    for (let j = 0; j < rois.length; j++) {
+      if (j === idx) continue;
+      const other = rois[j];
+      const ox = other.faceCx ?? other.x + other.width * 0.5;
+      const oy = other.faceCy ?? other.y + other.height * 0.42;
+      const dx = ox - cx;
+      const dy = oy - cy;
+
+      // Neighbor in roughly the same row -> partition horizontally at midpoint
+      if (Math.abs(dy) < 0.28 && Math.abs(dx) >= 0.16) {
+        const midX = (cx + ox) * 0.5;
+        if (dx > 0) boundRight = Math.min(boundRight, midX);
+        else boundLeft = Math.max(boundLeft, midX);
+      }
+
+      // Neighbor in roughly the same column -> partition vertically at midpoint
+      if (Math.abs(dx) < 0.3 && Math.abs(dy) >= 0.22) {
+        const midY = (cy + oy) * 0.5;
+        if (dy > 0) boundBottom = Math.min(boundBottom, midY);
+        else boundTop = Math.max(boundTop, midY);
+      }
+    }
+
+    // Ensure bounds stay generous enough to frame the face cleanly
+    if (boundRight - boundLeft < 0.18 || boundBottom - boundTop < 0.24) {
+      return roi;
+    }
+
+    return {
+      ...roi,
+      boundLeft: Number(boundLeft.toFixed(3)),
+      boundTop: Number(boundTop.toFixed(3)),
+      boundRight: Number(boundRight.toFixed(3)),
+      boundBottom: Number(boundBottom.toFixed(3)),
+    };
+  });
+}
+
 /**
  * Resolves a SmartLayout interval into pixel-accurate composition cells and cover crops
  * for any target aspect ratio (9:16, 4:5, 1:1, 16:9).
@@ -339,12 +422,12 @@ export function resolveIntervalCompositionGeometry(params: {
 
   const webcamRatio = clamp(
     interval.regions?.splitRatioTop ?? config.webcamRatio ?? 0.4,
-    0.25,
+    0.2,
     0.7
   );
   const speakerTopRatio = clamp(
     interval.regions?.splitRatioTop ?? config.speakerTopRatio ?? (mode === 'two_speakers' ? 0.5 : 0.42),
-    0.3,
+    0.2,
     mode === 'two_speakers' ? 1.0 : 0.72
   );
 
@@ -388,7 +471,7 @@ export function resolveIntervalCompositionGeometry(params: {
     faceHeight: 0.24,
     zoom: 1,
   };
-  const person1Roi = mergeOverride(p1Base, config.manualOverrides?.person1);
+  let person1Roi = mergeOverride(p1Base, config.manualOverrides?.person1);
 
   const p2Base: SmartLayoutRegionAdjustment = interval.regions?.person2 ?? {
     x: 0.53,
@@ -400,7 +483,7 @@ export function resolveIntervalCompositionGeometry(params: {
     faceHeight: 0.24,
     zoom: 1,
   };
-  const person2Roi = mergeOverride(p2Base, config.manualOverrides?.person2);
+  let person2Roi = mergeOverride(p2Base, config.manualOverrides?.person2);
 
   const p3Base: SmartLayoutRegionAdjustment = interval.regions?.person3 ?? {
     x: 0.05,
@@ -412,7 +495,7 @@ export function resolveIntervalCompositionGeometry(params: {
     faceHeight: 0.2,
     zoom: 1,
   };
-  const person3Roi = mergeOverride(p3Base, config.manualOverrides?.person3);
+  let person3Roi = mergeOverride(p3Base, config.manualOverrides?.person3);
 
   const p4Base: SmartLayoutRegionAdjustment = interval.regions?.person4 ?? {
     x: 0.53,
@@ -424,7 +507,27 @@ export function resolveIntervalCompositionGeometry(params: {
     faceHeight: 0.2,
     zoom: 1,
   };
-  const person4Roi = mergeOverride(p4Base, config.manualOverrides?.person4);
+  let person4Roi = mergeOverride(p4Base, config.manualOverrides?.person4);
+
+  if (mode === 'four_speakers') {
+    [person1Roi, person2Roi, person3Roi, person4Roi] = computeNonOverlappingParticipantBounds([
+      person1Roi,
+      person2Roi,
+      person3Roi,
+      person4Roi,
+    ]);
+  } else if (mode === 'three_speakers') {
+    [person1Roi, person2Roi, person3Roi] = computeNonOverlappingParticipantBounds([
+      person1Roi,
+      person2Roi,
+      person3Roi,
+    ]);
+  } else if (mode === 'two_speakers' || mode === 'two_speakers_content') {
+    [person1Roi, person2Roi] = computeNonOverlappingParticipantBounds([
+      person1Roi,
+      person2Roi,
+    ]);
+  }
 
   const contentFocusX = interval.focus?.x ?? 0.5;
   const contentFocusY = interval.focus?.y ?? 0.5;

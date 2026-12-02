@@ -6,13 +6,23 @@ import {
 } from '../core/SceneDetectionService.ts';
 import { localVisionProvider } from '../providers.ts';
 import type {
+  SmartLayoutDetectedParticipant,
   SmartLayoutPreset,
   SmartLayoutRegionAdjustment,
   SmartLayoutSceneClass,
+  SmartLayoutVisualElement,
   TranscriptSegment,
 } from '../types.ts';
 import { analyzeKeyframesWithGeminiVision, type GeminiShotVisionInsight } from './GeminiSceneVisionService.ts';
 import { detectNeuralFacesOnVideoFrames } from './LocalNeuralFaceDetector.ts';
+import {
+  deduplicateCrossRegionParticipants,
+  extractFaceAppearanceSignature,
+  measureMouthZoneMotion,
+  resolveActiveSpeakersForWindow,
+  selectRelevantParticipantsForWindow,
+  type FaceAppearanceSignature,
+} from './ParticipantTracker.ts';
 import {
   analyzeWideTextAndContentFromRgb,
   classifyWindowScene,
@@ -38,6 +48,8 @@ export interface AnalyzedFaceCluster {
   height: number;
   persistence: number;
   isCornerOverlay: boolean;
+  signature?: FaceAppearanceSignature;
+  activeRange?: { start: number; end: number };
 }
 
 export interface SmartLayoutAnalysisWindow {
@@ -46,6 +58,7 @@ export interface SmartLayoutAnalysisWindow {
   sceneClass?: SmartLayoutSceneClass;
   speechActive: boolean;
   activeSpeakerIds: string[];
+  activeRelevantCount?: number;
   visibleFaceCount?: number;
   audioEnergy: number;
   silenceStreakSec: number;
@@ -60,11 +73,14 @@ export interface SmartLayoutAnalysisWindow {
   isObjectDemo?: boolean;
   hasDemonstration: boolean;
   isSceneCut: boolean;
+  hasSplitSeam?: boolean;
   person1?: SmartLayoutRegionAdjustment;
   person2?: SmartLayoutRegionAdjustment;
   person3?: SmartLayoutRegionAdjustment;
   person4?: SmartLayoutRegionAdjustment;
   contentRegion?: SmartLayoutRegionAdjustment;
+  detectedParticipants?: SmartLayoutDetectedParticipant[];
+  visualElements?: SmartLayoutVisualElement[];
   geminiReason?: string;
 }
 
@@ -84,6 +100,7 @@ export interface SmartLayoutAnalysisTimeline {
   geminiVisionUsed?: boolean;
   textOrWideContentDetected?: boolean;
   objectDemoDetected?: boolean;
+  duplicateIdentitySuppressedCount?: number;
   dominantSceneClass?: SmartLayoutSceneClass;
   recommendedScenario: SmartLayoutPreset;
   windows: SmartLayoutAnalysisWindow[];
@@ -155,6 +172,7 @@ interface RawSkinBlob {
 
 interface RawFrameMetrics {
   t: number;
+  rgbFrame?: Buffer;
   cellMotion: number[]; // GRID_COLS * GRID_ROWS
   cellSkin: number[];
   cellEdge: number[];
@@ -626,6 +644,7 @@ async function scanFineVisualGrid(
 
       samples.push({
         t,
+        ...(samples.length < 180 ? { rgbFrame: Buffer.from(frame) } : {}),
         cellMotion,
         cellSkin,
         cellEdge,
@@ -1107,27 +1126,98 @@ function detectNonSpeakerContentRegion(
 
   const contentScore = clamp(topQuartileAvg / 24, 0, 1);
 
-  // Compute bounding region of top-scoring non-speaker content cells.
-  let minGx = GRID_COLS - 1;
-  let maxGx = 0;
-  let minGy = GRID_ROWS - 1;
-  let maxGy = 0;
-  let weightSum = 0;
-  const threshold = Math.max(8.5, topQuartileAvg * 0.58);
+  // Cluster active cells (>= threshold) into 8-connected regions so scattered corner overlays
+  // (e.g. QR code + studio shelf + chat) never merge into a fake {0,0,1,1} full-frame screenshare.
+  const threshold = Math.max(9.5, topQuartileAvg * 0.58);
+  const visited = new Uint8Array(GRID_COLS * GRID_ROWS);
+  interface GridCluster {
+    minGx: number;
+    maxGx: number;
+    minGy: number;
+    maxGy: number;
+    cellCount: number;
+    scoreSum: number;
+  }
+  const clusters: GridCluster[] = [];
 
   for (let gy = 0; gy < GRID_ROWS; gy++) {
     for (let gx = 0; gx < GRID_COLS; gx++) {
-      const sc = cellScore[gy * GRID_COLS + gx];
-      if (sc < threshold) continue;
-      if (gx < minGx) minGx = gx;
-      if (gx > maxGx) maxGx = gx;
-      if (gy < minGy) minGy = gy;
-      if (gy > maxGy) maxGy = gy;
-      weightSum += sc;
+      const start = gy * GRID_COLS + gx;
+      if (visited[start] || cellScore[start] < threshold) continue;
+      visited[start] = 1;
+      const queue = [start];
+      let head = 0;
+      const cl: GridCluster = {
+        minGx: gx,
+        maxGx: gx,
+        minGy: gy,
+        maxGy: gy,
+        cellCount: 0,
+        scoreSum: 0,
+      };
+      while (head < queue.length) {
+        const cur = queue[head++];
+        const cx = cur % GRID_COLS;
+        const cy = Math.floor(cur / GRID_COLS);
+        cl.cellCount++;
+        cl.scoreSum += cellScore[cur];
+        if (cx < cl.minGx) cl.minGx = cx;
+        if (cx > cl.maxGx) cl.maxGx = cx;
+        if (cy < cl.minGy) cl.minGy = cy;
+        if (cy > cl.maxGy) cl.maxGy = cy;
+
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < 0 || nx >= GRID_COLS || ny < 0 || ny >= GRID_ROWS) continue;
+            const nb = ny * GRID_COLS + nx;
+            if (!visited[nb] && cellScore[nb] >= threshold) {
+              visited[nb] = 1;
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      clusters.push(cl);
     }
   }
 
-  if (weightSum <= 0) {
+  let bestValidCluster: {
+    rx: number;
+    ry: number;
+    rw: number;
+    rh: number;
+    scoreSum: number;
+  } | null = null;
+
+  for (const cl of clusters) {
+    const rx = clamp(cl.minGx / GRID_COLS, 0, 0.7);
+    const ry = clamp(cl.minGy / GRID_ROWS, 0, 0.7);
+    const rw = clamp((cl.maxGx - cl.minGx + 1) / GRID_COLS, 0.06, 1 - rx);
+    const rh = clamp((cl.maxGy - cl.minGy + 1) / GRID_ROWS, 0.06, 1 - ry);
+    const bboxCells = (cl.maxGx - cl.minGx + 1) * (cl.maxGy - cl.minGy + 1);
+    const fillRatio = cl.cellCount / Math.max(1, bboxCells);
+
+    if (cl.cellCount < 12 || rw < 0.36 || rh < 0.36 || fillRatio < 0.38) continue;
+
+    // Reject full-frame / horizontal-strip bounding boxes that engulf seated speaker(s) in a non-webcam studio/react video
+    const engulfedSpeakers = speakerBoxes.filter((sb) => {
+      const scx = sb.x + sb.width * 0.5;
+      const scy = sb.y + sb.height * 0.45;
+      return scx >= rx + 0.04 && scx <= rx + rw - 0.04 && scy >= ry + 0.04 && scy <= ry + rh - 0.04;
+    }).length;
+    if (!webcamBox && engulfedSpeakers >= 1 && rw >= 0.75 && rh >= 0.52) {
+      continue;
+    }
+
+    if (!bestValidCluster || cl.scoreSum > bestValidCluster.scoreSum) {
+      bestValidCluster = { rx, ry, rw, rh, scoreSum: cl.scoreSum };
+    }
+  }
+
+  if (!bestValidCluster) {
     return {
       hasContentRegion: false,
       contentScore: 0,
@@ -1135,14 +1225,9 @@ function detectNonSpeakerContentRegion(
     };
   }
 
-  const rx = clamp(minGx / GRID_COLS, 0, 0.7);
-  const ry = clamp(minGy / GRID_ROWS, 0, 0.7);
-  const rw = clamp((maxGx - minGx + 1) / GRID_COLS, 0.32, 1 - rx);
-  const rh = clamp((maxGy - minGy + 1) / GRID_ROWS, 0.35, 1 - ry);
-
-  // True screen-share content must occupy a substantial coherent panel (width >= 38%) rather than scattered wall edges
+  const { rx, ry, rw, rh } = bestValidCluster;
   const hasContentRegion =
-    coverageRatio >= 0.2 && contentScore >= 0.42 && rw >= 0.38 && rh >= 0.38;
+    coverageRatio >= 0.18 && contentScore >= 0.42 && rw >= 0.36 && rh >= 0.36;
 
   return {
     hasContentRegion,
@@ -1349,6 +1434,7 @@ export async function analyzeForSmartLayout(
           neuralSampledRelTimes.push(relT);
           const consolidated = consolidateShotFaceDetections(frame.faces, hasSplitSeamClip);
           for (const face of consolidated) {
+            if (face.score < 0.55) continue;
             const existing = visionTracks.find(
               (tr) => Math.hypot(tr.cx - face.cx, tr.cy - face.cy) < 0.17
             );
@@ -1618,15 +1704,30 @@ export async function analyzeForSmartLayout(
     };
   }
 
-  let faces: AnalyzedFaceCluster[] = fullFrameVision.map((t, idx) => ({
-    id: `person-${idx + 1}`,
-    cx: Number(t.cx.toFixed(3)),
-    cy: Number(t.cy.toFixed(3)),
-    width: Number(t.w.toFixed(3)),
-    height: Number(t.h.toFixed(3)),
-    persistence: Number(clamp(t.hits / 3, 0.6, 0.98).toFixed(2)),
-    isCornerOverlay: false,
-  }));
+  const clipSegments = segments.filter((s) => s.end > startTime && s.start < endTime);
+  const diarizedSpeakers = new Set<string>();
+  for (const s of clipSegments) {
+    if (s.speaker) diarizedSpeakers.add(s.speaker);
+    for (const sp of s.speakers ?? []) diarizedSpeakers.add(sp);
+  }
+
+  let faces: AnalyzedFaceCluster[] = fullFrameVision.map((t, idx) => {
+    const times = t.samples.map((sp) => sp.t);
+    const activeRange =
+      times.length > 0
+        ? { start: Math.min(...times), end: Math.max(...times) }
+        : undefined;
+    return {
+      id: `person-${idx + 1}`,
+      cx: Number(t.cx.toFixed(3)),
+      cy: Number(t.cy.toFixed(3)),
+      width: Number(t.w.toFixed(3)),
+      height: Number(t.h.toFixed(3)),
+      persistence: Number(clamp(t.hits / 3, 0.6, 0.98).toFixed(2)),
+      isCornerOverlay: false,
+      ...(activeRange ? { activeRange } : {}),
+    };
+  });
 
   if (!hasNeuralData && !faces.length && !hasWebcam) {
     faces = heuristicFullFrameFaces.map(({ id, cx, cy, width, height, persistence, isCornerOverlay }) => ({
@@ -1651,21 +1752,35 @@ export async function analyzeForSmartLayout(
     });
   }
 
-  // 4. Diarized Speaker Count from Transcript + Visual Faces.
-  const diarizedSpeakers = new Set<string>();
-  const clipSegments = segments.filter((s) => s.end > startTime && s.start < endTime);
-  for (const s of clipSegments) {
-    if (s.speaker) diarizedSpeakers.add(s.speaker);
-    for (const sp of s.speakers ?? []) diarizedSpeakers.add(sp);
-  }
-
-  const nonCornerFaces = faces.filter((f) => !f.isCornerOverlay);
-  const speakerCount = hasWebcam
-    ? Math.max(1, diarizedSpeakers.size)
-    : Math.max(nonCornerFaces.length, diarizedSpeakers.size, clipSegments.length > 0 ? 1 : 0);
+  // Extract visual appearance signatures from a frame where EACH participant is actually visible
+  const midRawFrame = rawSamples[Math.floor(rawSamples.length / 2)]?.rgbFrame;
+  const pickRawFrameForCluster = (f: AnalyzedFaceCluster): Buffer | undefined => {
+    if (f.activeRange) {
+      const targetT = (f.activeRange.start + f.activeRange.end) * 0.5;
+      let bestFrame: Buffer | undefined;
+      let bestDt = Infinity;
+      for (const s of rawSamples) {
+        if (!s.rgbFrame) continue;
+        const dt = Math.abs(s.t - targetT);
+        if (dt < bestDt) {
+          bestDt = dt;
+          bestFrame = s.rgbFrame;
+        }
+      }
+      if (bestFrame) return bestFrame;
+    }
+    return midRawFrame;
+  };
+  faces = faces.map((f) => {
+    const raw = pickRawFrameForCluster(f);
+    return raw
+      ? { ...f, signature: extractFaceAppearanceSignature(raw, SAMPLE_W, SAMPLE_H, f) }
+      : f;
+  });
 
   // 5. Global & Per-Shot Segmentation (so cuts between 1-cam, 2-cam, and screenshare get analyzed accurately).
-  const speakerBoxesGlobal = nonCornerFaces.map((f) => ({
+  const initialNonCorner = faces.filter((f) => !f.isCornerOverlay);
+  const speakerBoxesGlobal = initialNonCorner.map((f) => ({
     x: clamp(f.cx - 0.16, 0, 0.8),
     y: clamp(f.cy - 0.24, 0, 0.7),
     width: 0.32,
@@ -1676,6 +1791,24 @@ export async function analyzeForSmartLayout(
     speakerBoxesGlobal,
     hasWebcam ? webcamBox : undefined
   );
+
+  // Cross-region identity anti-duplication (catches webcam/host mirrored inside a shared screen!)
+  const dedupResult = deduplicateCrossRegionParticipants({
+    candidates: faces,
+    webcamBox: hasWebcam ? webcamBox : undefined,
+    hasWebcam,
+    contentRegion: contentAnalysis.region,
+    hasContentRegion: contentAnalysis.hasContentRegion,
+    diarizedSpeakerCount: diarizedSpeakers.size,
+  });
+  faces = dedupResult.participants;
+  const suppressedIdentityCoords = dedupResult.suppressedDuplicates.map((d) => ({ cx: d.cx, cy: d.cy }));
+  const duplicateIdentitySuppressedCount = dedupResult.suppressedDuplicates.length;
+
+  const nonCornerFaces = faces.filter((f) => !f.isCornerOverlay);
+  const speakerCount = hasWebcam
+    ? Math.max(1, diarizedSpeakers.size)
+    : Math.max(nonCornerFaces.length, diarizedSpeakers.size, clipSegments.length > 0 ? 1 : 0);
 
   // Attach smooth per-frame tracking to each neural face by matching nearby heuristic tracks.
   const attachSmoothTracking = (
@@ -1816,7 +1949,12 @@ export async function analyzeForSmartLayout(
                   : nonCornerFaces
                 : [];
 
-      const shotSpeakerBoxes = effectiveShotFaces.map((f) => ({
+      // Suppress faces flagged as cross-region screen-share duplicates
+      const filteredShotFaces = effectiveShotFaces.filter(
+        (f) => !suppressedIdentityCoords.some((d) => Math.hypot(d.cx - f.cx, d.cy - f.cy) < 0.16)
+      );
+
+      const shotSpeakerBoxes = filteredShotFaces.map((f) => ({
         x: clamp(f.cx - 0.16, 0, 0.8),
         y: clamp(f.cy - 0.24, 0, 0.7),
         width: 0.32,
@@ -1834,6 +1972,9 @@ export async function analyzeForSmartLayout(
       const avgDocScore =
         shotSamples.reduce((acc, s) => acc + s.wideText.documentScore, 0) /
         Math.max(1, shotSamples.length);
+      const avgCleanRatio =
+        shotSamples.reduce((acc, s) => acc + s.wideText.cleanBackdropRatio, 0) /
+        Math.max(1, shotSamples.length);
       const maxSpan = shotSamples.reduce(
         (mx, s) => Math.max(mx, s.wideText.horizontalContentSpan),
         0
@@ -1842,24 +1983,28 @@ export async function analyzeForSmartLayout(
         shotSamples.filter((s) => s.wideText.wideContentExceedsVertical).length /
         Math.max(1, shotSamples.length);
 
-      const leftBand = measureBoxInSamples(shotSamples, {
-        x: 0.02,
-        y: 0.26,
-        width: 0.26,
-        height: 0.56,
-      });
-      const rightBand = measureBoxInSamples(shotSamples, {
-        x: 0.72,
-        y: 0.26,
-        width: 0.26,
-        height: 0.56,
-      });
+      // Inspect strictly outer regions well outside a centered 9:16 portrait slice (and above lower-third captions/banners y > 0.72)
+      const leftBandBox = { x: 0.02, y: 0.2, width: 0.2, height: 0.52 };
+      const rightBandBox = { x: 0.78, y: 0.2, width: 0.2, height: 0.52 };
+      const leftBand = measureBoxInSamples(shotSamples, leftBandBox);
+      const rightBand = measureBoxInSamples(shotSamples, rightBandBox);
       const outBand = measureBoxInSamples(shotSamples, {
         x: 0.1,
         y: 0.1,
         width: 0.8,
         height: 0.8,
       });
+      // Measure sustained side-band activity across individual shot frames so a 1-second hand wave or transition never flips to Fit
+      let propActiveFrames = 0;
+      for (const sf of shotSamples) {
+        const lF = measureBoxInSamples([sf], leftBandBox);
+        const rF = measureBoxInSamples([sf], rightBandBox);
+        const lActive = lF.avgSkin >= 0.035 && lF.avgSkin <= 0.26 && lF.avgMotion >= 7.5 && lF.avgEdge >= 20;
+        const rActive = rF.avgSkin >= 0.035 && rF.avgSkin <= 0.26 && rF.avgMotion >= 7.5 && rF.avgEdge >= 20;
+        if (lActive || rActive) propActiveFrames++;
+      }
+      const sustainedSidePropRatio = propActiveFrames / Math.max(1, shotSamples.length);
+
       const avgWideMetrics = shotSamples[Math.floor(shotSamples.length / 2)]?.wideText ?? {
         wideTextDensity: 0,
         wideContentExceedsVertical: false,
@@ -1869,7 +2014,7 @@ export async function analyzeForSmartLayout(
       };
       const objEval = evaluateObjectDemoSignal({
         frameMetrics: avgWideMetrics,
-        faces: effectiveShotFaces,
+        faces: filteredShotFaces,
         outsideMotion: outBand.avgMotion,
         outsideEdge: outBand.avgEdge,
         leftBandEdge: leftBand.avgEdge,
@@ -1878,17 +2023,30 @@ export async function analyzeForSmartLayout(
         rightBandMotion: rightBand.avgMotion,
         leftBandSkin: leftBand.avgSkin,
         rightBandSkin: rightBand.avgSkin,
+        sustainedSidePropRatio,
       });
+
+      // Wide presentation/text Fit gate:
+      // - If 0 faces: wide text/UI spanning >=45% of frames triggers Fit.
+      // - If faces >= 1: ONLY trigger 16:9 Fit when crisp clean-backdrop document metrics genuinely exceed vertical framing.
+      const wideFitNoFaces = filteredShotFaces.length === 0 && wideExceedsRatio >= 0.45;
+      const wideFitWithSpeakerSlide =
+        filteredShotFaces.length >= 1 &&
+        wideExceedsRatio >= 0.65 &&
+        avgDocScore >= 0.78 &&
+        avgCleanRatio >= 0.44 &&
+        shotContent.hasContentRegion &&
+        !objEval.isObjectDemo;
 
       shots.push({
         startSampleIdx: s0,
         endSampleIdx: s1,
         midRelTime,
-        faces: effectiveShotFaces,
+        faces: filteredShotFaces,
         content: shotContent,
         wideTextDocScore: Number(avgDocScore.toFixed(3)),
         wideTextSpan: Number(maxSpan.toFixed(3)),
-        wideTextExceedsVertical: wideExceedsRatio >= 0.45 && effectiveShotFaces.length === 0,
+        wideTextExceedsVertical: wideFitNoFaces || wideFitWithSpeakerSlide,
         isObjectDemo: objEval.isObjectDemo,
       });
     }
@@ -1979,6 +2137,7 @@ export async function analyzeForSmartLayout(
       Math.round((winStart / Math.max(0.5, durationSec)) * Math.max(0, rawSamples.length - 1))
     );
     const frame = rawSamples[sampleIdx];
+    const prevSampleFrame = sampleIdx > 0 ? rawSamples[sampleIdx - 1] : undefined;
     const shotInfo =
       shots.find((sh) => sampleIdx >= sh.startSampleIdx && sampleIdx < sh.endSampleIdx) ??
       shots[0];
@@ -2092,47 +2251,58 @@ export async function analyzeForSmartLayout(
       frame && (frame.sceneCutScore >= 36 || frame.avgLumaDelta >= 13)
     );
 
-    // Determine active speaker IDs via transcript diarization first, else visual motion correlation.
-    let activeSpeakerIds: string[] = [];
-    const segSpeakers = [
-      ...new Set(
-        matchingSegs.flatMap((s) => [
-          ...(s.speakers ?? []),
-          ...(s.speaker ? [s.speaker] : []),
-        ])
-      ),
-    ];
-
-    if (segSpeakers.length > 0 && resolvedShotFaces.length >= 2) {
-      const sortedSpeakers = [...diarizedSpeakers];
-      activeSpeakerIds = segSpeakers
-        .map((sp) => {
-          const sIdx = sortedSpeakers.indexOf(sp);
-          return resolvedShotFaces[Math.min(resolvedShotFaces.length - 1, Math.max(0, sIdx))]?.cluster.id;
-        })
-        .filter((id): id is string => Boolean(id));
-    } else if (resolvedShotFaces.length >= 2 && speechActive && frame) {
-      // Compare motion across up to 4 face ROIs to identify active speaker(s).
-      const motions = resolvedShotFaces.map((rf) => ({
+    // Measure mouth-zone motion & head motion per face to identify true active speaker(s) vs gesturing listeners
+    // Never diff across a hard scene cut, where prevSampleFrame belongs to the previous shot.
+    const sameShotPrevFrame =
+      !isSceneCut && prevSampleFrame && sampleIdx > (shotInfo?.startSampleIdx ?? 0)
+        ? prevSampleFrame
+        : undefined;
+    const faceSpeechInputs = resolvedShotFaces.map((rf) => {
+      const mouthMotion = measureMouthZoneMotion(
+        sameShotPrevFrame?.rgbFrame ?? null,
+        frame?.rgbFrame ?? null,
+        SAMPLE_W,
+        SAMPLE_H,
+        { cx: rf.cx, cy: rf.cy, width: rf.cluster.width, height: rf.cluster.height }
+      );
+      const headMotion =
+        !isSceneCut && frame
+          ? measureBoxInSamples([frame], {
+              x: clamp(rf.cx - 0.1, 0, 0.84),
+              y: clamp(rf.cy - 0.14, 0, 0.74),
+              width: 0.2,
+              height: 0.28,
+            }).avgMotion
+          : 0;
+      return {
         id: rf.cluster.id,
-        motion: measureBoxInSamples([frame], {
-          x: clamp(rf.cx - 0.12, 0, 0.8),
-          y: clamp(rf.cy - 0.18, 0, 0.7),
-          width: 0.24,
-          height: 0.36,
-        }).avgMotion,
-      }));
-      motions.sort((a, b) => b.motion - a.motion);
-      if (motions.length >= 2 && Math.abs(motions[0].motion - motions[1].motion) < 1.2) {
-        activeSpeakerIds = motions.map((m) => m.id);
-      } else if (motions.length >= 1) {
-        activeSpeakerIds = [motions[0].id];
-      }
-    } else if (resolvedShotFaces.length >= 1 && speechActive) {
-      activeSpeakerIds = [resolvedShotFaces[0].cluster.id];
-    } else if (hasWebcam && speechActive) {
-      activeSpeakerIds = ['webcam-1'];
-    }
+        cx: rf.cx,
+        cy: rf.cy,
+        width: rf.cluster.width,
+        height: rf.cluster.height,
+        persistence: rf.cluster.persistence,
+        mouthMotion,
+        headMotion,
+      };
+    });
+
+    const speakerToFaceAffinity = new Map<string, string>();
+    const allDiarizedList = [...diarizedSpeakers];
+    allDiarizedList.forEach((sp, i) => {
+      const f = resolvedShotFaces[Math.min(Math.max(0, resolvedShotFaces.length - 1), i)];
+      if (f) speakerToFaceAffinity.set(sp, f.cluster.id);
+    });
+
+    const speakerRes = resolveActiveSpeakersForWindow({
+      faces: faceSpeechInputs,
+      matchingSegments: matchingSegs,
+      allClipDiarizedSpeakers: allDiarizedList,
+      speakerToFaceAffinity,
+      speechActive,
+      hasWebcam,
+    });
+    const activeSpeakerIds = speakerRes.activeSpeakerIds;
+    const detectedParticipants = speakerRes.detectedParticipants;
 
     const focusX = weightTotal > 0 ? clamp(weightedFx / weightTotal, 0.22, 0.78) : 0.5;
     const focusY = weightTotal > 0 ? clamp(weightedFy / weightTotal, 0.22, 0.78) : 0.5;
@@ -2161,7 +2331,7 @@ export async function analyzeForSmartLayout(
 
     const visibleFaceCount = hasWebcam ? Math.max(1, resolvedShotFaces.length) : resolvedShotFaces.length;
 
-    // Track extended solo monologue duration across 2-3 person scenes (>4s rule)
+    // Track extended solo monologue duration across 2-3 person scenes
     if (
       (visibleFaceCount === 2 || visibleFaceCount === 3) &&
       speechActive &&
@@ -2193,27 +2363,25 @@ export async function analyzeForSmartLayout(
       gemini?.requires16x9Fit ||
         gemini?.hasReadableWideText ||
         shotInfo?.wideTextExceedsVertical ||
-        frame?.wideText.wideContentExceedsVertical ||
         isObjectDemo
     );
 
-    const sceneClass = classifyWindowScene({
-      hasWebcam,
-      visibleFaceCount,
-      activeSpeakerIds,
-      speechActive,
-      soloSpeakerStreakSec,
-      hasDemonstration,
-      requiresWideFit,
-      isObjectDemo,
-      gameplayMotion,
-      wideTextDensity: frame?.wideText.wideTextDensity ?? 0,
-    });
+    const visualElements: SmartLayoutVisualElement[] = [];
+    if (visibleFaceCount >= 1 || hasWebcam) visualElements.push('speaker');
+    if (hasDemonstration) visualElements.push('screenshare');
+    if (hasWebcam || (visibleFaceCount === 0 && gameplayMotion >= 30)) visualElements.push('gameplay');
+    if (isObjectDemo) visualElements.push('object_hand');
+    if (requiresWideFit && !isObjectDemo) visualElements.push('wide_text');
+    if (wideTextScore >= 0.55) visualElements.push('presentation');
+
+    const hasSplitSeam = Boolean(
+      frame && (frame.hasHorizontalSplitSeam || frame.hasVerticalSplitSeam)
+    );
 
     windows.push({
       start: winStart,
       end: winEnd,
-      sceneClass,
+      sceneClass: 'A_solo_speaker',
       speechActive,
       activeSpeakerIds,
       visibleFaceCount,
@@ -2230,12 +2398,73 @@ export async function analyzeForSmartLayout(
       isObjectDemo,
       hasDemonstration,
       isSceneCut,
+      hasSplitSeam,
       person1,
       person2,
       person3,
       person4,
       contentRegion: windowContentRegion,
+      detectedParticipants,
+      visualElements,
       ...(gemini?.reasonPtBr ? { geminiReason: gemini.reasonPtBr } : {}),
+    });
+  }
+
+  // 6b. Contextual Active Speaker & Scene Classification Pass across neighborhood (+/- 1.5s within same shot)
+  const activeSpeakerIdsPerWindow = windows.map((w) => w.activeSpeakerIds);
+  const windowFacesIdsPerWindow = windows.map((w) =>
+    (w.detectedParticipants ?? []).map((p) => p.id)
+  );
+  const shotIdPerWindow: number[] = [];
+  let runningShotId = 0;
+  for (let wIdx = 0; wIdx < windows.length; wIdx++) {
+    if (wIdx > 0 && windows[wIdx].isSceneCut) runningShotId++;
+    shotIdPerWindow.push(runningShotId);
+  }
+
+  for (let wIdx = 0; wIdx < windows.length; wIdx++) {
+    const win = windows[wIdx];
+    const allRois = [win.person1, win.person2, win.person3, win.person4].filter(
+      (r): r is SmartLayoutRegionAdjustment => Boolean(r)
+    );
+
+    let activeRelevantCount = win.visibleFaceCount ?? 0;
+    if (!hasWebcam && allRois.length >= 2 && !win.requiresWideFit) {
+      const rel = selectRelevantParticipantsForWindow({
+        windowIdx: wIdx,
+        visibleFaces: allRois,
+        activeSpeakerIdsPerWindow,
+        windowFacesIdsPerWindow,
+        shotIdPerWindow,
+        hasDiarizedDialogue: diarizedSpeakers.size >= 2,
+        sampleIntervalSec,
+        hasDemonstration: win.hasDemonstration,
+        hasSplitSeam: win.hasSplitSeam,
+      });
+      activeRelevantCount = rel.activeRelevantCount;
+      // Reorder person1..4 so active speaking participant(s) occupy person1..personN cleanly
+      if (rel.relevantFaceIndices.length > 0 && rel.relevantFaceIndices.length < allRois.length) {
+        const reordered = rel.relevantFaceIndices.map((i) => allRois[i]).filter(Boolean);
+        win.person1 = reordered[0];
+        win.person2 = reordered[1];
+        win.person3 = reordered[2];
+        win.person4 = reordered[3];
+      }
+    }
+
+    win.activeRelevantCount = activeRelevantCount;
+    win.sceneClass = classifyWindowScene({
+      hasWebcam,
+      visibleFaceCount: win.visibleFaceCount ?? 0,
+      activeRelevantCount,
+      activeSpeakerIds: win.activeSpeakerIds,
+      speechActive: win.speechActive,
+      soloSpeakerStreakSec: win.soloSpeakerStreakSec ?? 0,
+      hasDemonstration: win.hasDemonstration,
+      requiresWideFit: Boolean(win.requiresWideFit),
+      isObjectDemo: Boolean(win.isObjectDemo),
+      gameplayMotion: win.gameplayMotion,
+      wideTextDensity: win.wideTextScore ?? 0,
     });
   }
 
@@ -2249,7 +2478,9 @@ export async function analyzeForSmartLayout(
   const dominantSceneClass =
     [...sceneCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'A_solo_speaker';
 
-  const observedCounts = windows.map((w) => w.visibleFaceCount ?? 0);
+  const observedCounts = windows.map((w) =>
+    Math.min(w.visibleFaceCount ?? 0, Math.max(1, w.activeRelevantCount ?? w.visibleFaceCount ?? 1))
+  );
   const twoPlusRatio = observedCounts.filter((c) => c >= 2).length / Math.max(1, observedCounts.length);
   const threePlusRatio = observedCounts.filter((c) => c >= 3).length / Math.max(1, observedCounts.length);
   const fourPlusRatio = observedCounts.filter((c) => c >= 4).length / Math.max(1, observedCounts.length);
@@ -2262,7 +2493,7 @@ export async function analyzeForSmartLayout(
         ? 3
         : twoPlusRatio >= 0.25
           ? 2
-          : observedCounts.some((c) => c >= 1)
+          : observedCounts.some((c) => c >= 1) && windows.some((w) => (w.visibleFaceCount ?? 0) >= 1)
             ? 1
             : 0
     : nonCornerFaces.length >= 4
@@ -2293,15 +2524,15 @@ export async function analyzeForSmartLayout(
       windows.some((w) => w.silenceStreakSec >= 3.2 && w.gameplayMotion >= 42);
     recommendedScenario =
       hasVaryingIntensity || avgGpMotion >= 28 ? 'smart_gaming_switch' : 'webcam_gameplay';
-  } else if (dominantMaxFaces >= 4) {
+  } else if (dominantMaxFaces >= 4 && dominantSceneClass === 'D_four_grid') {
     recommendedScenario = 'four_speakers';
-  } else if (dominantMaxFaces === 3) {
+  } else if (dominantMaxFaces === 3 && dominantSceneClass === 'C_three_dialogue') {
     recommendedScenario = 'three_speakers';
   } else if (dominantMaxFaces === 2 && dominantSceneClass === 'B_two_dialogue') {
     recommendedScenario = hasMeaningfulDemo ? 'two_speakers_content' : 'two_speakers';
   } else if (dominantSceneClass === 'H_presentation_text' || dominantSceneClass === 'G_object_demo') {
     recommendedScenario = 'fit';
-  } else if (dominantMaxFaces === 1) {
+  } else if (dominantMaxFaces >= 1) {
     recommendedScenario = hasMeaningfulDemo ? 'speaker_content' : 'single_speaker';
   } else if (hasMeaningfulDemo) {
     recommendedScenario = 'fit';
@@ -2323,6 +2554,7 @@ export async function analyzeForSmartLayout(
     geminiVisionUsed,
     textOrWideContentDetected,
     objectDemoDetected,
+    duplicateIdentitySuppressedCount,
     dominantSceneClass,
     recommendedScenario,
     windows,

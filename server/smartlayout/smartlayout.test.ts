@@ -12,6 +12,15 @@ import {
 import { probeVideo, renderClipVideo } from '../ffmpeg.ts';
 import { suggestSmartLayout } from '../smartLayout.ts';
 import type { SmartLayoutConfig, TranscriptSegment } from '../types.ts';
+import { validateAndRepairSmartLayout } from './LayoutValidator.ts';
+import {
+  deduplicateCrossRegionParticipants,
+  extractFaceAppearanceSignature,
+} from './ParticipantTracker.ts';
+import {
+  analyzeWideTextAndContentFromRgb,
+  evaluateObjectDemoSignal,
+} from './SceneUnderstandingService.ts';
 import { analyzeForSmartLayout } from './SmartLayoutAnalysisEngine.ts';
 import { composeSmartLayout } from './SmartCompositionEngine.ts';
 
@@ -931,6 +940,674 @@ test('Local BlazeFace Neural Detection: ignores foreground hand + brown leather 
   }
 });
 
+test('15-Scenario AI Dynamic Layout Intelligence Suite: covers all 15 composition, anti-duplication, fit-protection, tracking, and stability behaviors', () => {
+  const mkRoi = (cx: number, cy = 0.36, w = 0.24, h = 0.44) => ({
+    x: Number(Math.max(0, cx - w * 0.5).toFixed(3)),
+    y: Number(Math.max(0, cy - h * 0.42).toFixed(3)),
+    width: w,
+    height: h,
+    faceCx: cx,
+    faceCy: cy,
+    faceHeight: 0.2,
+  });
 
+  const baseTimeline = (
+    windows: Parameters<typeof composeSmartLayout>[0]['windows'],
+    overrides: Partial<Parameters<typeof composeSmartLayout>[0]> = {}
+  ): Parameters<typeof composeSmartLayout>[0] => ({
+    durationSec: windows[windows.length - 1]?.end ?? 6,
+    sampleIntervalSec: 1,
+    srcWidth: 1920,
+    srcHeight: 1080,
+    hasWebcam: false,
+    webcamConfidence: 0.05,
+    webcamBox: { x: 0.72, y: 0.04, width: 0.25, height: 0.32 },
+    faces: [
+      { id: 'person-1', cx: 0.25, cy: 0.36, width: 0.24, height: 0.44, persistence: 0.95, isCornerOverlay: false },
+    ],
+    speakerCount: 1,
+    hasContentRegion: false,
+    contentRegion: { x: 0.12, y: 0.1, width: 0.76, height: 0.8 },
+    usedVisionWorker: false,
+    recommendedScenario: 'single_speaker',
+    windows,
+    ...overrides,
+  });
 
+  // 1. 1 pessoa falando -> single_speaker (Fill)
+  const s1 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'A_solo_speaker',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 1,
+        audioEnergy: 65,
+        silenceStreakSec: 0,
+        webcamMotion: 20,
+        streamerReactionScore: 30,
+        gameplayMotion: 5,
+        contentActivityScore: 8,
+        contentImportanceScore: 10,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.5),
+      }))
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s1.intervals[0].mode, 'single_speaker');
+  assert.ok(s1.intervals[0].scoreBreakdown && s1.intervals[0].scoreBreakdown.total > 0.8);
 
+  // 2. 2 pessoas na cena, apenas 1 falando -> single_speaker (Fill no falante ativo)
+  const s2 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'A_solo_speaker',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 2,
+        audioEnergy: 62,
+        silenceStreakSec: 0,
+        soloSpeakerStreakSec: i + 1,
+        webcamMotion: 18,
+        streamerReactionScore: 25,
+        gameplayMotion: 4,
+        contentActivityScore: 6,
+        contentImportanceScore: 8,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.75),
+        person2: mkRoi(0.25),
+      })),
+      {
+        faces: [
+          { id: 'person-1', cx: 0.75, cy: 0.36, width: 0.24, height: 0.44, persistence: 0.95, isCornerOverlay: false },
+          { id: 'person-2', cx: 0.25, cy: 0.36, width: 0.24, height: 0.44, persistence: 0.95, isCornerOverlay: false },
+        ],
+        speakerCount: 2,
+      }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s2.intervals[0].mode, 'single_speaker');
+  assert.ok((s2.intervals[0].regions?.person1?.faceCx ?? 0) > 0.65);
+
+  // 3. 2 pessoas conversando -> two_speakers (Split 2)
+  const s3 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'B_two_dialogue',
+        speechActive: true,
+        activeSpeakerIds: [i % 2 === 0 ? 'person-1' : 'person-2'],
+        activeRelevantCount: 2,
+        visibleFaceCount: 2,
+        audioEnergy: 66,
+        silenceStreakSec: 0,
+        webcamMotion: 22,
+        streamerReactionScore: 30,
+        gameplayMotion: 6,
+        contentActivityScore: 8,
+        contentImportanceScore: 10,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.25),
+        person2: mkRoi(0.75),
+      })),
+      {
+        faces: [
+          { id: 'person-1', cx: 0.25, cy: 0.36, width: 0.24, height: 0.44, persistence: 0.95, isCornerOverlay: false },
+          { id: 'person-2', cx: 0.75, cy: 0.36, width: 0.24, height: 0.44, persistence: 0.95, isCornerOverlay: false },
+        ],
+        speakerCount: 2,
+        recommendedScenario: 'two_speakers',
+      }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s3.intervals[0].mode, 'two_speakers');
+
+  // 4. 3 pessoas na cena, apenas 2 falando -> two_speakers (Split 2 nas 2 pessoas que conversam)
+  const s4 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'B_two_dialogue',
+        speechActive: true,
+        activeSpeakerIds: [i % 2 === 0 ? 'person-1' : 'person-2'],
+        activeRelevantCount: 2,
+        visibleFaceCount: 3,
+        audioEnergy: 64,
+        silenceStreakSec: 0,
+        webcamMotion: 20,
+        streamerReactionScore: 28,
+        gameplayMotion: 6,
+        contentActivityScore: 8,
+        contentImportanceScore: 10,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.18),
+        person2: mkRoi(0.5),
+        person3: mkRoi(0.82),
+      })),
+      {
+        faces: [
+          { id: 'person-1', cx: 0.18, cy: 0.36, width: 0.2, height: 0.44, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-2', cx: 0.5, cy: 0.36, width: 0.2, height: 0.44, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-3', cx: 0.82, cy: 0.36, width: 0.2, height: 0.44, persistence: 0.94, isCornerOverlay: false },
+        ],
+        speakerCount: 3,
+      }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s4.intervals[0].mode, 'two_speakers');
+
+  // 5. 4 pessoas ativas -> four_speakers (Grid 2x2 sem sobreposição vertical)
+  const s5 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'D_four_grid',
+        speechActive: true,
+        activeSpeakerIds: [`person-${(i % 4) + 1}`],
+        activeRelevantCount: 4,
+        visibleFaceCount: 4,
+        audioEnergy: 68,
+        silenceStreakSec: 0,
+        webcamMotion: 22,
+        streamerReactionScore: 30,
+        gameplayMotion: 6,
+        contentActivityScore: 8,
+        contentImportanceScore: 10,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.25, 0.22),
+        person2: mkRoi(0.75, 0.22),
+        person3: mkRoi(0.25, 0.7),
+        person4: mkRoi(0.75, 0.7),
+      })),
+      {
+        faces: [
+          { id: 'person-1', cx: 0.25, cy: 0.22, width: 0.2, height: 0.34, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-2', cx: 0.75, cy: 0.22, width: 0.2, height: 0.34, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-3', cx: 0.25, cy: 0.7, width: 0.2, height: 0.34, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-4', cx: 0.75, cy: 0.7, width: 0.2, height: 0.34, persistence: 0.94, isCornerOverlay: false },
+        ],
+        speakerCount: 4,
+        recommendedScenario: 'four_speakers',
+      }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s5.intervals[0].mode, 'four_speakers');
+  assert.equal(s5.intervals[0].validation?.passed, true);
+
+  // 6. 1 pessoa + compartilhamento de tela -> speaker_content
+  const s6 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'E_speaker_screenshare',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 1,
+        audioEnergy: 64,
+        silenceStreakSec: 0,
+        webcamMotion: 20,
+        streamerReactionScore: 26,
+        gameplayMotion: 28,
+        contentActivityScore: 55,
+        contentImportanceScore: 62,
+        hasDemonstration: true,
+        isSceneCut: false,
+        person1: mkRoi(0.18),
+        contentRegion: { x: 0.34, y: 0.08, width: 0.62, height: 0.84 },
+      })),
+      { hasContentRegion: true, recommendedScenario: 'speaker_content' }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s6.intervals[0].mode, 'speaker_content');
+  assert.equal(s6.intervals[0].validation?.screenshareLegibilityChecked, true);
+
+  // 7. 2 pessoas + compartilhamento de tela -> two_speakers_content
+  const s7 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'E_speaker_screenshare',
+        speechActive: true,
+        activeSpeakerIds: [i % 2 === 0 ? 'person-1' : 'person-2'],
+        activeRelevantCount: 2,
+        visibleFaceCount: 2,
+        audioEnergy: 66,
+        silenceStreakSec: 0,
+        webcamMotion: 20,
+        streamerReactionScore: 28,
+        gameplayMotion: 30,
+        contentActivityScore: 60,
+        contentImportanceScore: 65,
+        hasDemonstration: true,
+        isSceneCut: false,
+        person1: mkRoi(0.16),
+        person2: mkRoi(0.38),
+        contentRegion: { x: 0.5, y: 0.1, width: 0.48, height: 0.8 },
+      })),
+      {
+        faces: [
+          { id: 'person-1', cx: 0.16, cy: 0.36, width: 0.18, height: 0.4, persistence: 0.94, isCornerOverlay: false },
+          { id: 'person-2', cx: 0.38, cy: 0.36, width: 0.18, height: 0.4, persistence: 0.94, isCornerOverlay: false },
+        ],
+        speakerCount: 2,
+        hasContentRegion: true,
+        recommendedScenario: 'two_speakers_content',
+      }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s7.intervals[0].mode, 'two_speakers_content');
+
+  // 8. Pessoa segurando objeto -> fit (preserva objeto e mãos)
+  const s8 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'G_object_demo',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 1,
+        audioEnergy: 64,
+        silenceStreakSec: 0,
+        webcamMotion: 26,
+        streamerReactionScore: 34,
+        gameplayMotion: 18,
+        contentActivityScore: 36,
+        contentImportanceScore: 55,
+        requiresWideFit: true,
+        isObjectDemo: true,
+        hasDemonstration: false,
+        isSceneCut: false,
+        person1: mkRoi(0.5),
+      }))
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s8.intervals[0].mode, 'fit');
+
+  // 9. Gameplay + webcam (e pausa da gameplay -> camera_full)
+  const camBox = { x: 0.72, y: 0.04, width: 0.25, height: 0.32, faceCx: 0.84, faceCy: 0.18, faceHeight: 0.14 };
+  const s9 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 8 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'F_gameplay_facecam',
+        speechActive: true,
+        activeSpeakerIds: ['webcam-1'],
+        visibleFaceCount: 1,
+        audioEnergy: 68,
+        silenceStreakSec: 0,
+        webcamMotion: i >= 4 ? 42 : 20,
+        streamerReactionScore: i >= 4 ? 54 : 30,
+        gameplayMotion: i >= 4 ? 6 : 62,
+        contentActivityScore: i >= 4 ? 10 : 75,
+        contentImportanceScore: i >= 4 ? 20 : 72,
+        hasDemonstration: true,
+        isSceneCut: false,
+        person1: camBox,
+        contentRegion: { x: 0.12, y: 0.1, width: 0.6, height: 0.85 },
+      })),
+      {
+        hasWebcam: true,
+        webcamConfidence: 0.94,
+        webcamBox: camBox,
+        faces: [{ id: 'webcam-1', cx: 0.84, cy: 0.18, width: 0.25, height: 0.32, persistence: 0.94, isCornerOverlay: true }],
+        hasContentRegion: true,
+        recommendedScenario: 'smart_gaming_switch',
+      }
+    ),
+    { preset: 'auto', minDwellSec: 2.0 }
+  );
+  assert.equal(s9.intervals[0].mode, 'webcam_gameplay');
+  assert.equal(s9.intervals[s9.intervals.length - 1].mode, 'camera_full');
+
+  // 10. Gameplay sem webcam -> gameplay_full
+  const s10 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 5 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'F_gameplay_facecam',
+        speechActive: false,
+        activeSpeakerIds: [],
+        activeRelevantCount: 0,
+        visibleFaceCount: 0,
+        audioEnergy: 30,
+        silenceStreakSec: 2,
+        webcamMotion: 0,
+        streamerReactionScore: 0,
+        gameplayMotion: 68,
+        contentActivityScore: 80,
+        contentImportanceScore: 85,
+        hasDemonstration: false,
+        isSceneCut: false,
+      })),
+      { faces: [], speakerCount: 0, hasWebcam: false }
+    ),
+    { preset: 'auto' }
+  );
+  assert.equal(s10.intervals[0].mode, 'gameplay_full');
+
+  // 11. Pessoa duplicada (webcam + dentro do compartilhamento de tela) -> suprimida, nunca Split consigo mesmo
+  const w = 120;
+  const h = 68;
+  const rgbBuf = Buffer.alloc(w * h * 3, 25);
+  const paintFace = (cxNorm: number, cyNorm: number, fw: number, fh: number) => {
+    const x0 = Math.floor((cxNorm - fw * 0.5) * w);
+    const x1 = Math.ceil((cxNorm + fw * 0.5) * w);
+    const y0 = Math.floor((cyNorm - fh * 0.5) * h);
+    const y1 = Math.ceil((cyNorm + fh * 0.5) * h);
+    for (let y = Math.max(0, y0); y < Math.min(h, y1); y++) {
+      for (let x = Math.max(0, x0); x < Math.min(w, x1); x++) {
+        const idx = (y * w + x) * 3;
+        rgbBuf[idx] = 220;
+        rgbBuf[idx + 1] = 162;
+        rgbBuf[idx + 2] = 132;
+      }
+    }
+  };
+  paintFace(0.84, 0.18, 0.14, 0.22); // Corner webcam
+  paintFace(0.34, 0.42, 0.09, 0.15); // Same person nested inside screenshare
+  const dedup = deduplicateCrossRegionParticipants({
+    candidates: [
+      {
+        id: 'webcam-1',
+        cx: 0.84,
+        cy: 0.18,
+        width: 0.14,
+        height: 0.22,
+        persistence: 0.95,
+        isCornerOverlay: true,
+        signature: extractFaceAppearanceSignature(rgbBuf, w, h, { cx: 0.84, cy: 0.18, width: 0.14, height: 0.22 }),
+      },
+      {
+        id: 'nested-mirror',
+        cx: 0.34,
+        cy: 0.42,
+        width: 0.09,
+        height: 0.15,
+        persistence: 0.85,
+        isCornerOverlay: false,
+        signature: extractFaceAppearanceSignature(rgbBuf, w, h, { cx: 0.34, cy: 0.42, width: 0.09, height: 0.15 }),
+      },
+    ],
+    hasWebcam: true,
+    webcamBox: { x: 0.72, y: 0.04, width: 0.25, height: 0.3 },
+    hasContentRegion: true,
+    contentRegion: { x: 0.06, y: 0.08, width: 0.65, height: 0.84 },
+    diarizedSpeakerCount: 1,
+  });
+  assert.equal(dedup.participants.length, 1);
+  assert.equal(dedup.suppressedDuplicates.length, 1);
+
+  // 12. Vídeo com conteúdo horizontal largo -> fit (validação bloqueia corte 9:16)
+  const s12 = validateAndRepairSmartLayout({
+    config: {
+      enabled: true,
+      preset: 'auto',
+      camera: camBox,
+      autoDetected: true,
+      intervals: [
+        {
+          start: 0,
+          end: 5,
+          mode: 'single_speaker',
+          fitsVerticalSafe: false,
+          sceneClass: 'H_presentation_text',
+          regions: { person1: mkRoi(0.5) },
+        },
+      ],
+    },
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  assert.equal(s12.intervals[0].mode, 'fit');
+  assert.equal(s12.intervals[0].validation?.textClippingPrevented, true);
+
+  // 13. Pessoa andando / mudando de posição -> Fill acompanha variação espacial
+  const s13 = composeSmartLayout(
+    baseTimeline(
+      [0, 1, 2, 3, 4, 5].map((i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: 'A_solo_speaker',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 1,
+        audioEnergy: 65,
+        silenceStreakSec: 0,
+        webcamMotion: 25,
+        streamerReactionScore: 30,
+        gameplayMotion: 5,
+        contentActivityScore: 6,
+        contentImportanceScore: 8,
+        hasDemonstration: false,
+        isSceneCut: i === 3,
+        person1: mkRoi(i < 3 ? 0.22 : 0.78),
+      }))
+    ),
+    { preset: 'auto', minDwellSec: 2.0 }
+  );
+  assert.ok(s13.intervals.length >= 2);
+  assert.ok((s13.intervals[0].regions?.person1?.faceCx ?? 0.5) < 0.35);
+  assert.ok((s13.intervals[s13.intervals.length - 1].regions?.person1?.faceCx ?? 0.5) > 0.65);
+
+  // 14. Apresentação com texto pequeno -> detector de texto largo + Fit
+  const slideW = 240;
+  const slideH = 135;
+  const slideBuf = Buffer.alloc(slideW * slideH * 3, 245); // Clean light slide backdrop
+  for (let row = 20; row < 105; row += 10) {
+    for (let x = 24; x < 216; x += 6) {
+      for (let dy = 0; dy < 3; dy++) {
+        for (let dx = 0; dx < 3; dx++) {
+          const idx = ((row + dy) * slideW + (x + dx)) * 3;
+          slideBuf[idx] = 22;
+          slideBuf[idx + 1] = 26;
+          slideBuf[idx + 2] = 35;
+        }
+      }
+    }
+  }
+  const slideMetrics = analyzeWideTextAndContentFromRgb(slideBuf, slideW, slideH);
+  assert.equal(slideMetrics.wideContentExceedsVertical, true);
+  assert.ok(slideMetrics.horizontalContentSpan >= 0.6);
+
+  // 15. Transições rápidas sem piscar layout (pico isolado de 1s ignorado pela histerese de 2 confirmações)
+  const s15 = composeSmartLayout(
+    baseTimeline(
+      Array.from({ length: 8 }, (_, i) => ({
+        start: i,
+        end: i + 1,
+        sceneClass: i === 3 ? 'E_speaker_screenshare' : 'A_solo_speaker',
+        speechActive: true,
+        activeSpeakerIds: ['person-1'],
+        activeRelevantCount: 1,
+        visibleFaceCount: 1,
+        audioEnergy: 65,
+        silenceStreakSec: 0,
+        webcamMotion: 20,
+        streamerReactionScore: 28,
+        gameplayMotion: i === 3 ? 45 : 6,
+        contentActivityScore: i === 3 ? 65 : 8,
+        contentImportanceScore: i === 3 ? 65 : 8,
+        hasDemonstration: i === 3, // brief 1s flash
+        isSceneCut: false,
+        person1: mkRoi(0.5),
+      }))
+    ),
+    { preset: 'auto', minDwellSec: 2.0, transitionDurationSec: 0.35 }
+  );
+  assert.equal(s15.intervals.length, 1);
+  assert.equal(s15.intervals[0].mode, 'single_speaker');
+  assert.equal(s15.transitionDurationSec, 0.35);
+});
+
+test('Regression: 2-person react scene with scattered overlays & brief listener reaction stays Fill on active speaker (no fake {0,0,1,1} screenshare)', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'smartlayout-react-reg-'));
+  try {
+    // 2 faces (left listener silent/nodding briefly at t=4..5s, right speaker active continuously) + scattered QR/plaque/chat corners
+    const reactPath = path.join(tmpDir, 'react_one_speaker.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x161b26:s=1280x720:d=8:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=260:duration=8',
+      '-vf',
+      "drawbox=x=180:y=110:w=185:h=225:color=0xe0a888:t=fill," +
+        "drawbox=x=920:y=160:w=165:h=195:color=0xd89b7c:t=fill," +
+        "drawbox=x=12:y=530:w=150:h=160:color=0xf8fafc:t=fill," +
+        "drawbox=x=560:y=120:w=160:h=210:color=0xcbd5e1:t=fill," +
+        "drawbox=x=950:y=500:w=280:h=190:color=0xe2e8f0:t=fill," +
+        "drawbox=x=970:y=290:w=65:h=28:color=0x3a1818:t=fill:enable='lt(mod(t,0.4),0.2)'," +
+        "drawbox=x=240:y=265:w=65:h=25:color=0x3a1818:t=fill:enable='between(t,4.0,4.8)'",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', reactPath,
+    ]);
+
+    const analysis = await analyzeForSmartLayout({
+      mediaPath: reactPath,
+      startTime: 0,
+      endTime: 8,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+    });
+
+    assert.equal(
+      analysis.hasContentRegion,
+      false,
+      `Scattered overlays around 2 faces must not fabricate a full-frame screenshare: ${JSON.stringify(analysis.contentRegion)}`
+    );
+    const composed = composeSmartLayout(analysis, { preset: 'auto' });
+    assert.equal(composed.intervals[0].mode, 'single_speaker');
+    assert.ok(
+      (composed.intervals[0].regions?.person1?.faceCx ?? 0) > 0.65,
+      `Expected Fill centered on right-side speaker (>0.65), got ${composed.intervals[0].regions?.person1?.faceCx}`
+    );
+    assert.deepEqual(composed.intervals[0].includedParticipantIds, ['person-2']);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  // Validator safety guard: reject invalid full-frame {0,0,1,1} contentRegion enclosing speakers in two_speakers_content
+  const repaired = validateAndRepairSmartLayout({
+    config: {
+      enabled: true,
+      preset: 'auto',
+      camera: { x: 0.68, y: 0.58, width: 0.29, height: 0.39 },
+      autoDetected: true,
+      facecamDetected: false,
+      intervals: [
+        {
+          start: 0,
+          end: 10,
+          mode: 'two_speakers_content',
+          sceneClass: 'E_speaker_screenshare',
+          visibleFaceCount: 2,
+          activeSpeakerCount: 1,
+          regions: {
+            topRegion: { y: 0, height: 0.3 },
+            bottomRegion: { y: 0.3, height: 0.7 },
+            person1: { x: 0.08, y: 0.06, width: 0.36, height: 0.82, faceCx: 0.22, faceCy: 0.28, faceHeight: 0.25 },
+            person2: { x: 0.64, y: 0.06, width: 0.36, height: 0.82, faceCx: 0.82, faceCy: 0.33, faceHeight: 0.24 },
+            contentRegion: { x: 0, y: 0, width: 1, height: 1 },
+            splitRatioTop: 0.3,
+          },
+        },
+      ],
+    },
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  assert.equal(repaired.intervals[0].mode, 'single_speaker');
+  assert.equal(repaired.intervals[0].decisionStatus, 'repaired');
+});
+
+test('Regression: casual talking hand gestures & warm studio backdrop stay 9:16 Fill while dark-mode wide articles trigger 16:9 Fit', () => {
+  // 1. Dark-mode photographic studio room with warm sofa/lamps + normal talking hand gesture beside shoulders -> MUST NOT trigger object demo or wide-text Fit
+  const studioW = 240;
+  const studioH = 135;
+  const studioBuf = Buffer.alloc(studioW * studioH * 3, 24);
+  // Warm brown sofa & glowing vertical floor lamp on the right (x: 165..238) + gradient speaker shirt in center
+  for (let y = 30; y < studioH; y++) {
+    for (let x = 165; x < studioW; x++) {
+      const idx = (y * studioW + x) * 3;
+      studioBuf[idx] = Math.min(255, 135 + ((x + y) % 30));
+      studioBuf[idx + 1] = Math.min(255, 86 + ((x * 2) % 24));
+      studioBuf[idx + 2] = 52;
+    }
+  }
+  const studioMetrics = analyzeWideTextAndContentFromRgb(studioBuf, studioW, studioH);
+  assert.equal(
+    studioMetrics.wideContentExceedsVertical,
+    false,
+    `Natural studio backdrop must not false-trigger wideText Fit: ${JSON.stringify(studioMetrics)}`
+  );
+
+  // Casual talking hand gesture (moderate motion ~6.5, warm sofa saturating rightBandSkin=0.41, low sustained ratio=0.25) -> MUST stay Fill
+  const casualGestureEval = evaluateObjectDemoSignal({
+    frameMetrics: studioMetrics,
+    faces: [{ cx: 0.5, cy: 0.35, width: 0.28, height: 0.5 }],
+    outsideMotion: 8,
+    outsideEdge: 22,
+    leftBandEdge: 23,
+    leftBandMotion: 6.5,
+    rightBandEdge: 26,
+    rightBandMotion: 7.2,
+    leftBandSkin: 0.11,
+    rightBandSkin: 0.41, // warm leather sofa
+    sustainedSidePropRatio: 0.25,
+  });
+  assert.equal(
+    casualGestureEval.isObjectDemo,
+    false,
+    `Casual hand gestures / warm sofa must stay 9:16 Fill: ${JSON.stringify(casualGestureEval)}`
+  );
+
+  // 2. Dark-mode wide news article headline spanning >60% width on uniform dark card -> MUST trigger 16:9 Fit
+  const darkArticleBuf = Buffer.alloc(studioW * studioH * 3, 18);
+  for (let row = 22; row < 110; row += 10) {
+    for (let x = 14; x < 180; x += 6) {
+      for (let dy = 0; dy < 3; dy++) {
+        for (let dx = 0; dx < 3; dx++) {
+          const idx = ((row + dy) * studioW + (x + dx)) * 3;
+          darkArticleBuf[idx] = 242;
+          darkArticleBuf[idx + 1] = 245;
+          darkArticleBuf[idx + 2] = 250;
+        }
+      }
+    }
+  }
+  const darkArticleMetrics = analyzeWideTextAndContentFromRgb(darkArticleBuf, studioW, studioH);
+  assert.equal(
+    darkArticleMetrics.wideContentExceedsVertical,
+    true,
+    `Dark-mode wide news article must preserve 16:9 Fit legibility: ${JSON.stringify(darkArticleMetrics)}`
+  );
+});

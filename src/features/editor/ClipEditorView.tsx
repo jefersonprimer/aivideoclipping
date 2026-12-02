@@ -350,7 +350,7 @@ export function ClipEditorView({
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(10);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
-  const [framingMode, setFramingMode] = useState<FramingMode>('center');
+  const [framingMode, setFramingMode] = useState<FramingMode>('smart_layout');
   const [smartCropMode, setSmartCropMode] = useState<SmartCropMode>('smart_dynamic');
   const [cropOffsetX, setCropOffsetX] = useState(0.5);
   const [splitScreen, setSplitScreen] = useState<SplitScreenConfig>(
@@ -363,10 +363,10 @@ export function ClipEditorView({
     webcamRatio: 0.4,
     speakerTopRatio: 0.45,
     transitionDurationSec: 0.35,
-    minDwellSec: 3.0,
-    hysteresisMargin: 0.15,
+    minDwellSec: 2.0,
+    hysteresisMargin: 0.14,
     primaryFocus: 'auto',
-    intervals: [{ start: 0, end: 10, mode: 'webcam_gameplay' }],
+    intervals: [{ start: 0, end: 10, mode: 'single_speaker' }],
     autoDetected: false,
   });
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
@@ -1251,7 +1251,10 @@ export function ClipEditorView({
   };
 
   const handleSuggestSmartLayout = async (
-    overrides?: Partial<SmartLayoutConfig> & { respectUserCameraBox?: boolean }
+    overrides?: Partial<SmartLayoutConfig> & {
+      respectUserCameraBox?: boolean;
+      segmentRange?: { start: number; end: number };
+    }
   ) => {
     if (!clip) return;
     setDetectingSplit(true);
@@ -1268,10 +1271,11 @@ export function ClipEditorView({
         speakerTopRatio: overrides?.speakerTopRatio ?? smartLayout.speakerTopRatio,
         transitionDurationSec:
           overrides?.transitionDurationSec ?? smartLayout.transitionDurationSec ?? 0.35,
-        minDwellSec: overrides?.minDwellSec ?? smartLayout.minDwellSec ?? 3.0,
-        hysteresisMargin: overrides?.hysteresisMargin ?? smartLayout.hysteresisMargin ?? 0.15,
+        minDwellSec: overrides?.minDwellSec ?? smartLayout.minDwellSec ?? 2.0,
+        hysteresisMargin: overrides?.hysteresisMargin ?? smartLayout.hysteresisMargin ?? 0.14,
         primaryFocus: overrides?.primaryFocus ?? smartLayout.primaryFocus ?? 'auto',
         manualOverrides: overrides?.manualOverrides ?? smartLayout.manualOverrides,
+        ...(overrides?.segmentRange ? { segmentRange: overrides.segmentRange } : {}),
       });
       setClip(updated);
       setSmartLayout(updated.smartLayout ?? smartLayout);

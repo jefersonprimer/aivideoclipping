@@ -113,6 +113,10 @@ export interface SmartLayoutRegionAdjustment {
   zoom?: number;
   offsetX?: number;
   offsetY?: number;
+  boundLeft?: number;
+  boundTop?: number;
+  boundRight?: number;
+  boundBottom?: number;
 }
 
 export type SmartLayoutSceneClass =
@@ -125,12 +129,43 @@ export type SmartLayoutSceneClass =
   | 'G_object_demo'
   | 'H_presentation_text';
 
+export type SmartLayoutVisualElement =
+  | 'speaker'
+  | 'screenshare'
+  | 'gameplay'
+  | 'presentation'
+  | 'object_hand'
+  | 'wide_text';
+
+export interface SmartLayoutDetectedParticipant {
+  id: string;
+  label: string;
+  isSpeaking: boolean;
+  confidence: number;
+  isDuplicate?: boolean;
+  cx: number;
+  cy: number;
+}
+
+export interface SmartLayoutScoreBreakdown {
+  contentPreservation: number;
+  participantVisibility: number;
+  sceneContext: number;
+  framingQuality: number;
+  visualStability: number;
+  total: number;
+}
+
 export interface SmartLayoutValidationReport {
   passed: boolean;
   issues: string[];
   repairedFromMode?: SmartLayoutIntervalMode;
   duplicatePrevented?: boolean;
+  identityDuplicatePrevented?: boolean;
   textClippingPrevented?: boolean;
+  objectClippingPrevented?: boolean;
+  emptyPanelPrevented?: boolean;
+  screenshareLegibilityChecked?: boolean;
 }
 
 export interface SmartLayoutCompositionRegions {
@@ -150,13 +185,19 @@ export interface SmartLayoutInterval {
   mode: SmartLayoutIntervalMode;
   sceneClass?: SmartLayoutSceneClass;
   visibleFaceCount?: number;
+  activeSpeakerCount?: number;
   fitsVerticalSafe?: boolean;
   locked?: boolean;
+  decisionStatus?: 'suggested' | 'accepted' | 'modified' | 'repaired';
   validation?: SmartLayoutValidationReport;
   confidence?: number;
   focus?: SmartLayoutFocusRegion;
   regions?: SmartLayoutCompositionRegions;
   activeSpeakerIds?: string[];
+  detectedParticipants?: SmartLayoutDetectedParticipant[];
+  includedParticipantIds?: string[];
+  visualElements?: SmartLayoutVisualElement[];
+  scoreBreakdown?: SmartLayoutScoreBreakdown;
   reason?: string;
 }
 
@@ -171,6 +212,7 @@ export interface SmartLayoutAnalysisSummary {
   geminiVisionUsed?: boolean;
   textOrWideContentDetected?: boolean;
   objectDemoDetected?: boolean;
+  duplicateIdentitySuppressedCount?: number;
   validationRepairsCount?: number;
 }
 

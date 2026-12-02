@@ -111,10 +111,10 @@ export function SettingsView({ settings, onUpdated }: SettingsViewProps) {
               }
               className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
             >
+              <option value="smart_layout">Smart Layout (IA)</option>
               <option value="center">Centralizado</option>
               <option value="manual">Posição Manual</option>
               <option value="split_screen">Foco inteligente por fala (1+ pessoas)</option>
-              <option value="smart_layout">Smart Layout (webcam + conteúdo)</option>
             </select>
           </div>
 

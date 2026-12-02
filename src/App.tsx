@@ -74,7 +74,7 @@ function routeToPath(route: RouteState): string {
 const FALLBACK_SETTINGS: AppSettings = {
   defaultLanguage: 'pt-BR',
   defaultAspectRatio: '9:16',
-  defaultFramingMode: 'center',
+  defaultFramingMode: 'smart_layout',
   defaultSubtitleStyle: {
     enabled: true,
     presetId: 'viral-bold',

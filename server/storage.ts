@@ -21,7 +21,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
 export const DEFAULT_SETTINGS: AppSettings = {
   defaultLanguage: 'pt-BR',
   defaultAspectRatio: '9:16',
-  defaultFramingMode: 'center',
+  defaultFramingMode: 'smart_layout',
   defaultSubtitleStyle: DEFAULT_SUBTITLE_STYLE,
   favoriteHookHeadlines: [],
   storageDriver: 'local',

@@ -1,9 +1,13 @@
 import React, { useState } from 'react';
 import {
+  Check,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   Loader2,
   Lock,
   Maximize2,
+  RefreshCw,
   RotateCcw,
   Sliders,
   Sparkles,
@@ -19,6 +23,7 @@ import type {
   SmartLayoutPrimaryFocus,
   SmartLayoutRegionAdjustment,
   SmartLayoutSceneClass,
+  SmartLayoutVisualElement,
 } from '../../types/studio';
 
 interface SmartLayoutPanelProps {
@@ -30,7 +35,10 @@ interface SmartLayoutPanelProps {
   onToggleSelectCamera: () => void;
   detecting: boolean;
   onAnalyzeAndGenerate: (
-    overrides?: Partial<SmartLayoutConfig> & { respectUserCameraBox?: boolean }
+    overrides?: Partial<SmartLayoutConfig> & {
+      respectUserCameraBox?: boolean;
+      segmentRange?: { start: number; end: number };
+    }
   ) => void;
 }
 
@@ -115,6 +123,15 @@ function getShortModeLabel(mode: SmartLayoutIntervalMode): string {
   }
 }
 
+const VISUAL_ELEMENT_LABELS: Record<SmartLayoutVisualElement, string> = {
+  speaker: 'Falante',
+  screenshare: 'Tela compartilhada',
+  gameplay: 'Gameplay',
+  presentation: 'Apresentação',
+  object_hand: 'Objeto/Mãos',
+  wide_text: 'Texto largo',
+};
+
 export function SmartLayoutPanel({
   smartLayout,
   setSmartLayout,
@@ -128,6 +145,7 @@ export function SmartLayoutPanel({
   const [regionTab, setRegionTab] = useState<
     'webcam' | 'person1' | 'person2' | 'person3' | 'person4' | 'content'
   >('webcam');
+  const [expandedIntervalIdx, setExpandedIntervalIdx] = useState<number | null>(null);
 
   const enabled = smartLayout.enabled !== false;
   const preset = smartLayout.preset ?? 'auto';
@@ -137,7 +155,7 @@ export function SmartLayoutPanel({
     : smartLayout.speakerTopRatio ?? 0.45;
   const transitionDur = smartLayout.transitionDurationSec ?? 0.35;
   const minDwell = smartLayout.minDwellSec ?? 2.0;
-  const hysteresis = smartLayout.hysteresisMargin ?? 0.15;
+  const hysteresis = smartLayout.hysteresisMargin ?? 0.14;
   const primaryFocus = smartLayout.primaryFocus ?? 'auto';
 
   const activeOverride: Partial<SmartLayoutRegionAdjustment> =
@@ -258,6 +276,92 @@ export function SmartLayoutPanel({
     }));
   };
 
+  const handleToggleParticipant = (index: number, participantId: string) => {
+    updateIntervalAt(index, (item) => {
+      const participants = item.detectedParticipants ?? [];
+      if (participants.length === 0) return item;
+      const baseIncluded =
+        item.includedParticipantIds && item.includedParticipantIds.length > 0
+          ? item.includedParticipantIds
+          : participants.map((p) => p.id);
+      const exists = baseIncluded.includes(participantId);
+      let nextIds = exists
+        ? baseIncluded.filter((id) => id !== participantId)
+        : [...baseIncluded, participantId];
+      if (nextIds.length === 0) {
+        nextIds = [participantId];
+      }
+
+      const roisPool = [
+        item.regions?.person1,
+        item.regions?.person2,
+        item.regions?.person3,
+        item.regions?.person4,
+      ];
+      const selectedRois = participants
+        .map((p, idx) => ({ p, roi: roisPool[idx] }))
+        .filter((entry) => nextIds.includes(entry.p.id) && entry.roi)
+        .map((entry) => entry.roi!);
+
+      const count = selectedRois.length || nextIds.length;
+      const hasScreen =
+        item.mode === 'speaker_content' ||
+        item.mode === 'two_speakers_content' ||
+        Boolean(item.visualElements?.includes('screenshare'));
+
+      const adaptedMode: SmartLayoutIntervalMode =
+        item.mode === 'fit'
+          ? 'fit'
+          : count >= 4
+            ? 'four_speakers'
+            : count === 3
+              ? 'three_speakers'
+              : count === 2
+                ? hasScreen
+                  ? 'two_speakers_content'
+                  : 'two_speakers'
+                : hasScreen
+                  ? 'speaker_content'
+                  : 'single_speaker';
+
+      const topRatio =
+        adaptedMode === 'single_speaker' || adaptedMode === 'fit'
+          ? 1
+          : adaptedMode === 'speaker_content' || adaptedMode === 'two_speakers_content'
+            ? 0.35
+            : adaptedMode === 'three_speakers'
+              ? 0.44
+              : 0.5;
+
+      return {
+        ...item,
+        mode: adaptedMode,
+        decisionStatus: 'modified',
+        locked: true,
+        includedParticipantIds: nextIds,
+        regions: {
+          ...item.regions,
+          topRegion: { y: 0, height: topRatio },
+          bottomRegion: { y: topRatio, height: Number((1 - topRatio).toFixed(3)) },
+          splitRatioTop: topRatio,
+          person1: selectedRois[0] ?? item.regions?.person1,
+          person2: selectedRois[1],
+          person3: selectedRois[2],
+          person4: selectedRois[3],
+        },
+        reason: `Participantes selecionados manualmente (${nextIds.length})`,
+      };
+    });
+  };
+
+  const handleAcceptSuggestion = (index: number) => {
+    updateIntervalAt(index, (item) => ({
+      ...item,
+      decisionStatus: 'accepted',
+      locked: true,
+    }));
+  };
+
   const toggleIntervalLock = (index: number) => {
     updateIntervalAt(index, (item) => ({
       ...item,
@@ -323,6 +427,14 @@ export function SmartLayoutPanel({
             <>
               <span aria-hidden="true">·</span>
               <span className="text-indigo-300">Visão IA multimodal</span>
+            </>
+          )}
+          {(smartLayout.analysisSummary.duplicateIdentitySuppressedCount ?? 0) > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-amber-300 tabular-nums">
+                {smartLayout.analysisSummary.duplicateIdentitySuppressedCount} duplicação(ões) evitada(s)
+              </span>
             </>
           )}
           {(smartLayout.analysisSummary.validationRepairsCount ?? 0) > 0 && (
@@ -441,7 +553,7 @@ export function SmartLayoutPanel({
           </span>
           <input
             type="range"
-            min={0.25}
+            min={0.2}
             max={preset === 'two_speakers' ? 1.0 : 0.7}
             step={0.01}
             value={ratioValue}
@@ -636,11 +748,24 @@ export function SmartLayoutPanel({
 
                   {/* Quick 1-Click Actions Row */}
                   <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleAcceptSuggestion(index)}
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        interval.decisionStatus === 'accepted'
+                          ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                          : 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-200'
+                      }`}
+                    >
+                      <Check className="h-2.5 w-2.5" />
+                      {interval.decisionStatus === 'accepted' ? 'Aceito' : 'Aceitar'}
+                    </button>
+
                     {normalizedMode !== 'fit' && (
                       <button
                         type="button"
                         onClick={() => handleConvertToFit(index)}
-                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-sky-500/60 hover:text-sky-200 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-sky-500/60 hover:text-sky-200 whitespace-nowrap shrink-0"
                       >
                         <Maximize2 className="h-2.5 w-2.5" />
                         Fit 16:9
@@ -651,11 +776,26 @@ export function SmartLayoutPanel({
                       <button
                         type="button"
                         onClick={() => handleFixDuplicateSplit(index)}
-                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-200 whitespace-nowrap shrink-0"
                       >
                         Corrigir duplicação
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      disabled={detecting}
+                      onClick={() =>
+                        onAnalyzeAndGenerate({
+                          segmentRange: { start: interval.start, end: interval.end },
+                        })
+                      }
+                      title="Reanalisar apenas este trecho com IA"
+                      className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-indigo-500/60 hover:text-indigo-200 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className="h-2.5 w-2.5" />
+                      Reanalisar
+                    </button>
 
                     {supportsRatioPreset &&
                       QUICK_RATIO_PRESETS.map((presetBtn) => {
@@ -678,6 +818,95 @@ export function SmartLayoutPanel({
                         );
                       })}
                   </div>
+
+                  {/* Participant Visibility Selector + Expandable Score Details */}
+                  {(interval.detectedParticipants?.length ?? 0) >= 2 && (
+                    <div className="flex flex-wrap items-center gap-1 border-t border-zinc-800/70 pt-1">
+                      <span className="text-[9px] text-zinc-500">Participantes:</span>
+                      {interval.detectedParticipants!.map((pt) => {
+                        const activeIds =
+                          interval.includedParticipantIds &&
+                          interval.includedParticipantIds.length > 0
+                            ? interval.includedParticipantIds
+                            : interval.detectedParticipants!.map((x) => x.id);
+                        const checked = activeIds.includes(pt.id);
+                        return (
+                          <button
+                            key={pt.id}
+                            type="button"
+                            onClick={() => handleToggleParticipant(index, pt.id)}
+                            className={`rounded border px-1.5 py-0.5 text-[9px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              checked
+                                ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-500 hover:text-zinc-300'
+                            }`}
+                          >
+                            {pt.label}
+                            {pt.isSpeaking ? ' · falando' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(interval.scoreBreakdown || (interval.visualElements?.length ?? 0) > 0) && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedIntervalIdx((prev) => (prev === index ? null : index))
+                        }
+                        className="inline-flex items-center gap-1 text-[9px] text-zinc-500 hover:text-zinc-300"
+                      >
+                        {expandedIntervalIdx === index ? (
+                          <ChevronUp className="h-2.5 w-2.5" />
+                        ) : (
+                          <ChevronDown className="h-2.5 w-2.5" />
+                        )}
+                        Detalhes da pontuação e cena
+                      </button>
+
+                      {expandedIntervalIdx === index && (
+                        <div className="mt-1 space-y-1 rounded border border-zinc-800/80 bg-zinc-900/60 p-1.5 text-[9px] text-zinc-400">
+                          {interval.visualElements && interval.visualElements.length > 0 && (
+                            <p className="text-zinc-300">
+                              Elementos:{' '}
+                              {interval.visualElements
+                                .map((el) => VISUAL_ELEMENT_LABELS[el] ?? el)
+                                .join(', ')}
+                            </p>
+                          )}
+                          {interval.scoreBreakdown && (
+                            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono tabular-nums">
+                              <span>
+                                Conteúdo (30%): {Math.round(interval.scoreBreakdown.contentPreservation * 100)}
+                              </span>
+                              <span>
+                                Participantes (25%): {Math.round(interval.scoreBreakdown.participantVisibility * 100)}
+                              </span>
+                              <span>
+                                Contexto (20%): {Math.round(interval.scoreBreakdown.sceneContext * 100)}
+                              </span>
+                              <span>
+                                Enquadr. (15%): {Math.round(interval.scoreBreakdown.framingQuality * 100)}
+                              </span>
+                              <span>
+                                Estabil. (10%): {Math.round(interval.scoreBreakdown.visualStability * 100)}
+                              </span>
+                              <span className="text-indigo-300">
+                                Total: {Math.round(interval.scoreBreakdown.total * 100)}%
+                              </span>
+                            </div>
+                          )}
+                          {interval.validation?.issues && interval.validation.issues.length > 0 && (
+                            <p className="text-amber-300">
+                              Validação: {interval.validation.issues.join(' · ')}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

@@ -636,6 +636,7 @@ export const api = {
             hysteresisMargin?: number;
             primaryFocus?: SmartLayoutConfig['primaryFocus'];
             manualOverrides?: SmartLayoutConfig['manualOverrides'];
+            segmentRange?: { start: number; end: number };
           }
     ) => {
       const body =
