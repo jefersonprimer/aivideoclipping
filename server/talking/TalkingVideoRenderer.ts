@@ -52,6 +52,7 @@ import {
 } from '../autozoom/AutoZoomRenderer.ts';
 import { buildAutoTransitionsVideoFilters } from '../autotransitions/AutoTransitionsRenderer.ts';
 import { buildAutoColorVideoFilters } from '../autocolor/AutoColorRenderer.ts';
+import { buildSmartLayoutFilterGraph } from '../smartlayout/SmartLayoutRenderer.ts';
 import { buildVideoEnhancementFilters } from './VideoEnhancementService.ts';
 
 const execFileAsync = promisify(execFile);
@@ -382,21 +383,42 @@ export async function renderTalkingEditVideo(
   }
 
   // 2. Smart Layout / Aspect Ratio framing -> [vframed]
-  filters.push(
-    ...buildFramingBaseFilter({
-      inLabel: '[vcut]',
-      outLabel: '[vframed]',
-      outW,
-      outH,
+  if (framingMode === 'smart_layout' && smartLayout?.enabled !== false && smartLayout?.intervals?.length) {
+    const graph = buildSmartLayoutFilterGraph({
+      config: { ...smartLayout, targetAspectRatio: aspectRatio },
+      vSourceLabel: '[vcut]',
       srcWidth,
       srcHeight,
-      aspectRatio,
-      framingMode,
-      cropOffsetX,
-      splitScreen,
-      smartLayout,
-    })
-  );
+      sourceDuration: clipDuration,
+      effectiveDuration: editedDuration,
+      cutPlanFilters: [],
+      cutPlanApplied: true,
+      keptIntervals,
+      mapTime: mapSourceTimeToEditedTime,
+    });
+    filters.push(...graph.filters);
+    if (graph.outWidth !== outW || graph.outHeight !== outH) {
+      filters.push(`${graph.outLabel}scale=${outW}:${outH}:flags=lanczos,setsar=1[vframed]`);
+    } else {
+      filters.push(`${graph.outLabel}null[vframed]`);
+    }
+  } else {
+    filters.push(
+      ...buildFramingBaseFilter({
+        inLabel: '[vcut]',
+        outLabel: '[vframed]',
+        outW,
+        outH,
+        srcWidth,
+        srcHeight,
+        aspectRatio,
+        framingMode,
+        cropOffsetX,
+        splitScreen,
+        smartLayout,
+      })
+    );
+  }
 
   // 3. Auto Zoom (or legacy Talking Smart Zoom) centered around detected face/speaker -> [vzoom]
   let currentVLabel = '[vframed]';

@@ -1,6 +1,8 @@
 import type {
+  AiAvailableLayoutId,
   AspectRatio,
   ClipTitleGeneratorState,
+  FitLayoutCropRatio,
   FramingMode,
   LongVideoClipMetadata,
   LongVideoConfig,
@@ -13,7 +15,7 @@ import { generateLongVideoClipBoundaries } from './ClipBoundaryDetector.ts';
 import { analyzeLongVideoContent, type MultimodalLongVideoAnalysis } from './LongVideoAnalyzer.ts';
 import { generateLongVideoMetadata } from './MetadataGenerationService.ts';
 import { rankLongVideoMoments } from './MomentRankingService.ts';
-import { resolveSmartCropPlan } from './SmartCropService.ts';
+import { resolveSmartCropPlanWithAnalysis } from './SmartCropService.ts';
 
 export interface GeneratedLongVideoCandidate {
   start: number;
@@ -35,6 +37,8 @@ export async function generateLongVideoCandidates(params: {
   projectId: string;
   mediaId: string;
   mediaPath: string;
+  mediaWidth?: number;
+  mediaHeight?: number;
   hasAudio: boolean;
   sourceStartTime: number;
   sourceEndTime: number;
@@ -44,6 +48,8 @@ export async function generateLongVideoCandidates(params: {
   minDurationSec: number;
   maxDurationSec: number;
   fallbackAspectRatio: AspectRatio;
+  aiLayouts?: AiAvailableLayoutId[];
+  fitCropRatio?: FitLayoutCropRatio;
   momentsPrompt?: string;
   config: LongVideoConfig;
 }): Promise<{
@@ -93,13 +99,19 @@ export async function generateLongVideoCandidates(params: {
       allTranscriptSegments: params.allTranscriptSegments,
     });
 
-    const cropPlan = resolveSmartCropPlan({
+    const cropPlan = await resolveSmartCropPlanWithAnalysis({
       mode: params.config.smartCropMode,
       analysis,
+      mediaPath: params.mediaPath,
+      hasAudio: params.hasAudio,
+      srcWidth: params.mediaWidth,
+      srcHeight: params.mediaHeight,
       clipStart: absStart,
       clipEnd: absEnd,
       segments: params.allTranscriptSegments,
       fallbackAspectRatio: params.fallbackAspectRatio,
+      aiLayouts: params.aiLayouts,
+      fitCropRatio: params.fitCropRatio,
     });
 
     candidates.push({

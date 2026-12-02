@@ -1,4 +1,6 @@
 import type {
+  AspectRatio,
+  FitLayoutCropRatio,
   SmartLayoutConfig,
   SmartLayoutInterval,
   SmartLayoutIntervalMode,
@@ -18,12 +20,13 @@ export interface CoverCropRect {
 }
 
 export interface CompositionCell {
-  id: 'webcam' | 'person1' | 'person2' | 'content' | 'wide';
+  id: 'webcam' | 'person1' | 'person2' | 'person3' | 'person4' | 'content' | 'wide';
   label: string;
   outX: number;
   outY: number;
   outW: number;
   outH: number;
+  fitContain?: boolean;
   crop: CoverCropRect;
 }
 
@@ -34,6 +37,23 @@ export interface CompositionLayoutFrame {
   topHeight: number;
   bottomHeight: number;
   cells: CompositionCell[];
+}
+
+export function getCanvasDimensionsForAspect(aspectRatio?: AspectRatio): {
+  width: number;
+  height: number;
+} {
+  switch (aspectRatio) {
+    case '4:5':
+      return { width: 1080, height: 1350 };
+    case '1:1':
+      return { width: 1080, height: 1080 };
+    case '16:9':
+      return { width: 1920, height: 1080 };
+    case '9:16':
+    default:
+      return { width: 1080, height: 1920 };
+  }
 }
 
 export function clamp(val: number, min: number, max: number): number {
@@ -216,6 +236,64 @@ export function computeCoverCropRect(params: {
   };
 }
 
+function computeFitInnerCropRect(params: {
+  srcWidth: number;
+  srcHeight: number;
+  fitCropRatio?: FitLayoutCropRatio;
+  anchorX?: number;
+  roundToEven?: boolean;
+}): CoverCropRect {
+  const srcW = Math.max(2, params.srcWidth || 1920);
+  const srcH = Math.max(2, params.srcHeight || 1080);
+  const srcAspect = srcW / srcH;
+  const ratioMap: Record<Exclude<FitLayoutCropRatio, 'original'>, number> = {
+    '16:9': 16 / 9,
+    '4:3': 4 / 3,
+    '1:1': 1,
+  };
+  const targetAspect =
+    params.fitCropRatio && params.fitCropRatio !== 'original'
+      ? ratioMap[params.fitCropRatio]
+      : srcAspect;
+
+  let cropW = srcW;
+  let cropH = srcH;
+  if (Math.abs(srcAspect - targetAspect) > 0.01) {
+    if (srcAspect > targetAspect) {
+      cropH = srcH;
+      cropW = cropH * targetAspect;
+    } else {
+      cropW = srcW;
+      cropH = cropW / targetAspect;
+    }
+  }
+
+  const anchor = clamp(params.anchorX ?? 0.5, 0, 1);
+  let cropX = Math.max(0, Math.min(srcW - cropW, (srcW - cropW) * anchor));
+  let cropY = Math.max(0, (srcH - cropH) / 2);
+
+  if (params.roundToEven) {
+    const srcEvenW = Math.max(2, srcW - (srcW % 2));
+    const srcEvenH = Math.max(2, srcH - (srcH % 2));
+    cropW = Math.min(srcEvenW, evenInt(cropW));
+    cropH = Math.min(srcEvenH, evenInt(cropH));
+    cropX = clamp(Math.round(cropX / 2) * 2, 0, Math.max(0, srcEvenW - cropW));
+    cropY = clamp(Math.round(cropY / 2) * 2, 0, Math.max(0, srcEvenH - cropH));
+  }
+
+  return {
+    cropX,
+    cropY,
+    cropW,
+    cropH,
+    normX: cropX / srcW,
+    normY: cropY / srcH,
+    normW: cropW / srcW,
+    normH: cropH / srcH,
+    targetAspect: cropW / cropH,
+  };
+}
+
 function mergeOverride(
   base: SmartLayoutRegionAdjustment,
   override?: Partial<SmartLayoutRegionAdjustment>
@@ -234,7 +312,8 @@ function mergeOverride(
 }
 
 /**
- * Resolves a SmartLayout interval into pixel-accurate 9:16 composition cells and cover crops.
+ * Resolves a SmartLayout interval into pixel-accurate composition cells and cover crops
+ * for any target aspect ratio (9:16, 4:5, 1:1, 16:9).
  * Shared by both FFmpeg export and React live video preview so preview == export 1:1.
  */
 export function resolveIntervalCompositionGeometry(params: {
@@ -245,8 +324,10 @@ export function resolveIntervalCompositionGeometry(params: {
   roundToEven?: boolean;
 }): CompositionLayoutFrame {
   const { config, interval, srcWidth, srcHeight, roundToEven = false } = params;
-  const canvasW = 1080;
-  const canvasH = 1920;
+  const dims = getCanvasDimensionsForAspect(config.targetAspectRatio);
+  const canvasW = dims.width;
+  const canvasH = dims.height;
+  const isLandscape = canvasW > canvasH;
 
   // Map legacy 'stacked' gracefully to webcam_gameplay or speaker_content.
   let mode: SmartLayoutIntervalMode = interval.mode;
@@ -262,22 +343,37 @@ export function resolveIntervalCompositionGeometry(params: {
     0.7
   );
   const speakerTopRatio = clamp(
-    interval.regions?.splitRatioTop ?? config.speakerTopRatio ?? (mode === 'two_speakers' ? 0.55 : 0.42),
+    interval.regions?.splitRatioTop ?? config.speakerTopRatio ?? (mode === 'two_speakers' ? 0.5 : 0.42),
     0.3,
     mode === 'two_speakers' ? 1.0 : 0.72
   );
+
+  const p1Cam = interval.regions?.person1;
+  const p1FaceInsideCam =
+    Boolean(p1Cam) &&
+    typeof p1Cam?.faceCx === 'number' &&
+    typeof p1Cam?.faceCy === 'number' &&
+    p1Cam.faceCx >= config.camera.x &&
+    p1Cam.faceCx <= config.camera.x + config.camera.width &&
+    p1Cam.faceCy >= config.camera.y &&
+    p1Cam.faceCy <= config.camera.y + config.camera.height;
+  const useIntervalFaceForCam = config.autoDetected !== false && p1FaceInsideCam;
 
   const defaultCam: SmartLayoutRegionAdjustment = {
     x: config.camera.x,
     y: config.camera.y,
     width: config.camera.width,
     height: config.camera.height,
-    faceCx: interval.regions?.person1?.faceCx ?? config.camera.x + config.camera.width * 0.5,
-    faceCy: interval.regions?.person1?.faceCy ?? config.camera.y + config.camera.height * 0.42,
-    faceHeight: interval.regions?.person1?.faceHeight ?? config.camera.height * 0.44,
-    zoom: interval.regions?.person1?.zoom ?? 1,
-    offsetX: interval.regions?.person1?.offsetX ?? 0,
-    offsetY: interval.regions?.person1?.offsetY ?? 0,
+    ...(useIntervalFaceForCam && p1Cam
+      ? {
+          faceCx: p1Cam.faceCx,
+          faceCy: p1Cam.faceCy,
+          faceHeight: p1Cam.faceHeight ?? config.camera.height * 0.44,
+        }
+      : {}),
+    zoom: p1Cam?.zoom ?? 1,
+    offsetX: p1Cam?.offsetX ?? 0,
+    offsetY: p1Cam?.offsetY ?? 0,
   };
 
   const webcamRoi = mergeOverride(defaultCam, config.manualOverrides?.webcam);
@@ -285,9 +381,9 @@ export function resolveIntervalCompositionGeometry(params: {
   const p1Base: SmartLayoutRegionAdjustment = interval.regions?.person1 ?? {
     x: 0.05,
     y: 0.05,
-    width: 0.45,
+    width: 0.42,
     height: 0.9,
-    faceCx: interval.focus?.x ?? 0.3,
+    faceCx: interval.focus?.x ?? 0.28,
     faceCy: interval.focus?.y ?? 0.42,
     faceHeight: 0.24,
     zoom: 1,
@@ -295,16 +391,40 @@ export function resolveIntervalCompositionGeometry(params: {
   const person1Roi = mergeOverride(p1Base, config.manualOverrides?.person1);
 
   const p2Base: SmartLayoutRegionAdjustment = interval.regions?.person2 ?? {
-    x: 0.5,
+    x: 0.53,
     y: 0.05,
-    width: 0.45,
+    width: 0.42,
     height: 0.9,
-    faceCx: 0.7,
+    faceCx: 0.72,
     faceCy: 0.42,
     faceHeight: 0.24,
     zoom: 1,
   };
   const person2Roi = mergeOverride(p2Base, config.manualOverrides?.person2);
+
+  const p3Base: SmartLayoutRegionAdjustment = interval.regions?.person3 ?? {
+    x: 0.05,
+    y: 0.5,
+    width: 0.42,
+    height: 0.45,
+    faceCx: 0.28,
+    faceCy: 0.7,
+    faceHeight: 0.2,
+    zoom: 1,
+  };
+  const person3Roi = mergeOverride(p3Base, config.manualOverrides?.person3);
+
+  const p4Base: SmartLayoutRegionAdjustment = interval.regions?.person4 ?? {
+    x: 0.53,
+    y: 0.5,
+    width: 0.42,
+    height: 0.45,
+    faceCx: 0.72,
+    faceCy: 0.7,
+    faceHeight: 0.2,
+    zoom: 1,
+  };
+  const person4Roi = mergeOverride(p4Base, config.manualOverrides?.person4);
 
   const contentFocusX = interval.focus?.x ?? 0.5;
   const contentFocusY = interval.focus?.y ?? 0.5;
@@ -316,6 +436,34 @@ export function resolveIntervalCompositionGeometry(params: {
     zoom: 1,
   };
   const contentRoi = mergeOverride(contentBase, config.manualOverrides?.content);
+
+  if (mode === 'fit') {
+    return {
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      layoutMode: 'fit',
+      topHeight: canvasH,
+      bottomHeight: 0,
+      cells: [
+        {
+          id: 'content',
+          label: 'Enquadramento Fit',
+          outX: 0,
+          outY: 0,
+          outW: canvasW,
+          outH: canvasH,
+          fitContain: true,
+          crop: computeFitInnerCropRect({
+            srcWidth,
+            srcHeight,
+            fitCropRatio: config.fitCropRatio,
+            anchorX: person1Roi.faceCx ?? interval.focus?.x ?? 0.5,
+            roundToEven,
+          }),
+        },
+      ],
+    };
+  }
 
   if (mode === 'single_speaker') {
     const speakerRoi = interval.regions?.person1
@@ -421,7 +569,8 @@ export function resolveIntervalCompositionGeometry(params: {
   }
 
   if (mode === 'webcam_gameplay') {
-    const topH = evenInt(canvasH * webcamRatio, 240);
+    const minRowH = Math.min(240, evenInt(canvasH * 0.25));
+    const topH = evenInt(canvasH * webcamRatio, minRowH);
     const botH = canvasH - topH;
     return {
       canvasWidth: canvasW,
@@ -469,7 +618,56 @@ export function resolveIntervalCompositionGeometry(params: {
   }
 
   if (mode === 'speaker_content') {
-    const topH = evenInt(canvasH * speakerTopRatio, 360);
+    if (isLandscape) {
+      const leftW = evenInt(canvasW * 0.36, 320);
+      const rightW = canvasW - leftW;
+      return {
+        canvasWidth: canvasW,
+        canvasHeight: canvasH,
+        layoutMode: 'speaker_content',
+        topHeight: canvasH,
+        bottomHeight: 0,
+        cells: [
+          {
+            id: 'person1',
+            label: 'Falante',
+            outX: 0,
+            outY: 0,
+            outW: leftW,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: leftW,
+              targetHeight: canvasH,
+              roi: person1Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+          {
+            id: 'content',
+            label: 'Conteúdo Apresentado',
+            outX: leftW,
+            outY: 0,
+            outW: rightW,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: rightW,
+              targetHeight: canvasH,
+              roi: contentRoi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+        ],
+      };
+    }
+
+    const minTopH = Math.min(360, evenInt(canvasH * 0.25));
+    const topH = evenInt(canvasH * speakerTopRatio, minTopH);
     const botH = canvasH - topH;
     return {
       canvasWidth: canvasW,
@@ -517,10 +715,107 @@ export function resolveIntervalCompositionGeometry(params: {
   }
 
   if (mode === 'two_speakers') {
+    const halfW = evenInt(canvasW / 2);
+    const rightW = canvasW - halfW;
+    if (isLandscape) {
+      return {
+        canvasWidth: canvasW,
+        canvasHeight: canvasH,
+        layoutMode: 'two_speakers',
+        topHeight: canvasH,
+        bottomHeight: 0,
+        cells: [
+          {
+            id: 'person1',
+            label: 'Pessoa 1',
+            outX: 0,
+            outY: 0,
+            outW: halfW,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: halfW,
+              targetHeight: canvasH,
+              roi: person1Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+          {
+            id: 'person2',
+            label: 'Pessoa 2',
+            outX: halfW,
+            outY: 0,
+            outW: rightW,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: rightW,
+              targetHeight: canvasH,
+              roi: person2Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+        ],
+      };
+    }
+
+    // Clean 50/50 vertical stack (Person 1 full width top, Person 2 full width bottom) when splitRatio ~ 0.50.
+    if (Math.abs(speakerTopRatio - 0.5) <= 0.04) {
+      const topH = evenInt(canvasH * 0.5);
+      const botH = canvasH - topH;
+      return {
+        canvasWidth: canvasW,
+        canvasHeight: canvasH,
+        layoutMode: 'two_speakers',
+        topHeight: topH,
+        bottomHeight: botH,
+        cells: [
+          {
+            id: 'person1',
+            label: 'Pessoa 1',
+            outX: 0,
+            outY: 0,
+            outW: canvasW,
+            outH: topH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: canvasW,
+              targetHeight: topH,
+              roi: person1Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+          {
+            id: 'person2',
+            label: 'Pessoa 2',
+            outX: 0,
+            outY: topH,
+            outW: canvasW,
+            outH: botH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: canvasW,
+              targetHeight: botH,
+              roi: person2Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+        ],
+      };
+    }
+
     const fullSideBySide = speakerTopRatio >= 0.96;
-    const topH = fullSideBySide ? canvasH : evenInt(canvasH * speakerTopRatio, 480);
+    const minTopH = Math.min(480, evenInt(canvasH * 0.3));
+    const topH = fullSideBySide ? canvasH : evenInt(canvasH * speakerTopRatio, minTopH);
     const botH = canvasH - topH;
-    const halfW = canvasW / 2; // 540
     const wideMidX = clamp(
       ((person1Roi.faceCx ?? 0.3) + (person2Roi.faceCx ?? 0.7)) / 2,
       0.25,
@@ -549,12 +844,12 @@ export function resolveIntervalCompositionGeometry(params: {
         label: 'Pessoa 2',
         outX: halfW,
         outY: 0,
-        outW: halfW,
+        outW: rightW,
         outH: topH,
         crop: computeCoverCropRect({
           srcWidth,
           srcHeight,
-          targetWidth: halfW,
+          targetWidth: rightW,
           targetHeight: topH,
           roi: person2Roi,
           keepWithinRoi: false,
@@ -596,10 +891,298 @@ export function resolveIntervalCompositionGeometry(params: {
     };
   }
 
+  if (mode === 'three_speakers') {
+    if (isLandscape) {
+      const colW1 = evenInt(canvasW / 3);
+      const colW2 = evenInt(canvasW / 3);
+      const colW3 = canvasW - colW1 - colW2;
+      return {
+        canvasWidth: canvasW,
+        canvasHeight: canvasH,
+        layoutMode: 'three_speakers',
+        topHeight: canvasH,
+        bottomHeight: 0,
+        cells: [
+          {
+            id: 'person1',
+            label: 'Pessoa 1',
+            outX: 0,
+            outY: 0,
+            outW: colW1,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: colW1,
+              targetHeight: canvasH,
+              roi: person1Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+          {
+            id: 'person2',
+            label: 'Pessoa 2',
+            outX: colW1,
+            outY: 0,
+            outW: colW2,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: colW2,
+              targetHeight: canvasH,
+              roi: person2Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+          {
+            id: 'person3',
+            label: 'Pessoa 3',
+            outX: colW1 + colW2,
+            outY: 0,
+            outW: colW3,
+            outH: canvasH,
+            crop: computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: colW3,
+              targetHeight: canvasH,
+              roi: person3Roi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
+          },
+        ],
+      };
+    }
+
+    // 1 + 2 layout: dominant/active speaker full-width on top (44%), 2 speakers side-by-side on bottom (56%)
+    const rawThreeTop = interval.regions?.splitRatioTop ?? config.speakerTopRatio ?? 0.44;
+    const topH = evenInt(canvasH * clamp(rawThreeTop, 0.36, 0.56));
+    const botH = canvasH - topH;
+    const halfW = evenInt(canvasW / 2);
+    const rightW = canvasW - halfW;
+    return {
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      layoutMode: 'three_speakers',
+      topHeight: topH,
+      bottomHeight: botH,
+      cells: [
+        {
+          id: 'person1',
+          label: 'Pessoa 1 (Topo)',
+          outX: 0,
+          outY: 0,
+          outW: canvasW,
+          outH: topH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: canvasW,
+            targetHeight: topH,
+            roi: person1Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person2',
+          label: 'Pessoa 2 (Base Esq.)',
+          outX: 0,
+          outY: topH,
+          outW: halfW,
+          outH: botH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: halfW,
+            targetHeight: botH,
+            roi: person2Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person3',
+          label: 'Pessoa 3 (Base Dir.)',
+          outX: halfW,
+          outY: topH,
+          outW: rightW,
+          outH: botH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: rightW,
+            targetHeight: botH,
+            roi: person3Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+      ],
+    };
+  }
+
+  if (mode === 'four_speakers') {
+    const topH = evenInt(canvasH * 0.5);
+    const botH = canvasH - topH;
+    const halfW = evenInt(canvasW / 2);
+    const rightW = canvasW - halfW;
+    return {
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      layoutMode: 'four_speakers',
+      topHeight: topH,
+      bottomHeight: botH,
+      cells: [
+        {
+          id: 'person1',
+          label: 'Pessoa 1',
+          outX: 0,
+          outY: 0,
+          outW: halfW,
+          outH: topH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: halfW,
+            targetHeight: topH,
+            roi: person1Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person2',
+          label: 'Pessoa 2',
+          outX: halfW,
+          outY: 0,
+          outW: rightW,
+          outH: topH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: rightW,
+            targetHeight: topH,
+            roi: person2Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person3',
+          label: 'Pessoa 3',
+          outX: 0,
+          outY: topH,
+          outW: halfW,
+          outH: botH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: halfW,
+            targetHeight: botH,
+            roi: person3Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person4',
+          label: 'Pessoa 4',
+          outX: halfW,
+          outY: topH,
+          outW: rightW,
+          outH: botH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: rightW,
+            targetHeight: botH,
+            roi: person4Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+      ],
+    };
+  }
+
   // two_speakers_content
-  const topH = evenInt(canvasH * clamp(speakerTopRatio, 0.3, 0.65), 360);
+  if (isLandscape) {
+    const topH = evenInt(canvasH * 0.5);
+    const botH = canvasH - topH;
+    const spkW = evenInt(canvasW * 0.34, 300);
+    const contentW = canvasW - spkW;
+    return {
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      layoutMode: 'two_speakers_content',
+      topHeight: canvasH,
+      bottomHeight: 0,
+      cells: [
+        {
+          id: 'person1',
+          label: 'Pessoa 1',
+          outX: 0,
+          outY: 0,
+          outW: spkW,
+          outH: topH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: spkW,
+            targetHeight: topH,
+            roi: person1Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'person2',
+          label: 'Pessoa 2',
+          outX: 0,
+          outY: topH,
+          outW: spkW,
+          outH: botH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: spkW,
+            targetHeight: botH,
+            roi: person2Roi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+        {
+          id: 'content',
+          label: 'Conteúdo Apresentado',
+          outX: spkW,
+          outY: 0,
+          outW: contentW,
+          outH: canvasH,
+          crop: computeCoverCropRect({
+            srcWidth,
+            srcHeight,
+            targetWidth: contentW,
+            targetHeight: canvasH,
+            roi: contentRoi,
+            keepWithinRoi: false,
+            roundToEven,
+          }),
+        },
+      ],
+    };
+  }
+
+  const minTopH = Math.min(360, evenInt(canvasH * 0.25));
+  const topH = evenInt(canvasH * clamp(speakerTopRatio, 0.3, 0.65), minTopH);
   const botH = canvasH - topH;
-  const halfW = canvasW / 2;
+  const halfW = evenInt(canvasW / 2);
+  const rightW = canvasW - halfW;
   return {
     canvasWidth: canvasW,
     canvasHeight: canvasH,
@@ -629,12 +1212,12 @@ export function resolveIntervalCompositionGeometry(params: {
         label: 'Pessoa 2',
         outX: halfW,
         outY: 0,
-        outW: halfW,
+        outW: rightW,
         outH: topH,
         crop: computeCoverCropRect({
           srcWidth,
           srcHeight,
-          targetWidth: halfW,
+          targetWidth: rightW,
           targetHeight: topH,
           roi: person2Roi,
           keepWithinRoi: false,

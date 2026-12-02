@@ -39,7 +39,7 @@ export interface VideoVisualDiagnostics {
 }
 
 export interface TalkingVideoAnalysis {
-  version: 1;
+  version: 2;
   mediaId: string;
   startTime: number;
   endTime: number;
@@ -210,7 +210,7 @@ export async function analyzeTalkingVideo(params: {
     try {
       const raw = await fs.promises.readFile(cacheAbsPath, 'utf-8');
       const cached = JSON.parse(raw) as TalkingVideoAnalysis;
-      if (cached?.version === 1 && cached.audio?.events?.length && cached.scene?.events?.length) {
+      if (cached?.version === 2 && cached.audio?.events?.length && cached.scene?.events?.length) {
         return cached;
       }
     } catch {
@@ -270,7 +270,7 @@ export async function analyzeTalkingVideo(params: {
   );
 
   const analysis: TalkingVideoAnalysis = {
-    version: 1,
+    version: 2,
     mediaId: params.mediaId,
     startTime: params.startTime,
     endTime: params.endTime,

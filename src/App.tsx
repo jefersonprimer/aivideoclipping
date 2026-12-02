@@ -147,10 +147,14 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const loadProjects = useCallback(async () => {
+  const [sseConnected, setSseConnected] = useState(false);
+
+  const loadProjects = useCallback(async (force = false) => {
     try {
-      const data = await api.projects.list();
+      const data = await api.projects.list(force);
       setProjects(data.projects);
+    } catch {
+      // Preserve current project list cleanly on transient 429 / network drops
     } finally {
       setLoadingProjects(false);
     }
@@ -163,6 +167,99 @@ export default function App() {
       .then((res) => setSettings(res.settings))
       .catch(() => undefined);
   }, [loadProjects]);
+
+  const hasRunningJobs = projects.some(
+    (p) =>
+      p.latestJob &&
+      !['completed', 'failed', 'cancelled'].includes(p.latestJob.status)
+  );
+
+  // Keep /projects and /dashboard live across background jobs via SSE ONLY while jobs are running
+  useEffect(() => {
+    if (!hasRunningJobs) {
+      setSseConnected(false);
+      return;
+    }
+
+    let disposed = false;
+    let retryTimer: number | null = null;
+    let unsubscribe: (() => void) | null = null;
+    let errorStreak = 0;
+
+    const connect = () => {
+      if (disposed) return;
+      unsubscribe?.();
+      unsubscribe = api.jobs.subscribeAll(
+        (activeJobs) => {
+          if (disposed) return;
+          errorStreak = 0;
+          setSseConnected(true);
+          if (activeJobs.length === 0) return;
+          const byProject = new Map(activeJobs.map((j) => [j.projectId, j]));
+          setProjects((prev) =>
+            prev.map((p) => {
+              const liveJob = byProject.get(p.id);
+              return liveJob ? { ...p, latestJob: liveJob } : p;
+            })
+          );
+        },
+        (updatedJob) => {
+          if (disposed) return;
+          errorStreak = 0;
+          setSseConnected(true);
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === updatedJob.projectId ? { ...p, latestJob: updatedJob } : p
+            )
+          );
+          if (['completed', 'failed', 'cancelled'].includes(updatedJob.status)) {
+            void loadProjects(true);
+          }
+        },
+        () => {
+          if (disposed) return;
+          setSseConnected(false);
+          errorStreak = Math.min(4, errorStreak + 1);
+          const delayMs = Math.min(30000, 5000 * Math.pow(2, errorStreak - 1));
+          retryTimer = window.setTimeout(() => {
+            if (!disposed) {
+              void loadProjects(true);
+              connect();
+            }
+          }, delayMs);
+        }
+      );
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      setSseConnected(false);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      unsubscribe?.();
+    };
+  }, [hasRunningJobs, loadProjects]);
+
+  // Safety-net periodic sync ONLY when a job is actively running AND SSE is disconnected
+  useEffect(() => {
+    if (!hasRunningJobs || sseConnected) return;
+    const timer = window.setInterval(() => {
+      void loadProjects(true);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningJobs, sseConnected, loadProjects]);
+
+  const handleCancelProjectJob = useCallback(
+    async (jobId: string) => {
+      const { job } = await api.jobs.cancel(jobId);
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === job.projectId ? { ...p, latestJob: job } : p
+        )
+      );
+    },
+    []
+  );
 
   const handleDeleteProject = async (projectId: string) => {
     await api.projects.delete(projectId);
@@ -563,6 +660,7 @@ export default function App() {
               }
               onNewProject={() => setNewProjectOpen(true)}
               onDeleteProject={handleDeleteProject}
+              onCancelJob={handleCancelProjectJob}
             />
           )}
 
@@ -571,6 +669,10 @@ export default function App() {
               projectId={route.projectId}
               settings={settings}
               onBack={() => navigate({ view: 'projects' })}
+              onProcessingStarted={() => {
+                void loadProjects();
+                navigate({ view: 'projects' });
+              }}
               onOpenEditor={(clipId) =>
                 navigate({
                   view: 'editor',

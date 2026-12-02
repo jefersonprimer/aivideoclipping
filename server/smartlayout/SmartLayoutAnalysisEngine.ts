@@ -8,14 +8,27 @@ import { localVisionProvider } from '../providers.ts';
 import type {
   SmartLayoutPreset,
   SmartLayoutRegionAdjustment,
+  SmartLayoutSceneClass,
   TranscriptSegment,
 } from '../types.ts';
+import { analyzeKeyframesWithGeminiVision, type GeminiShotVisionInsight } from './GeminiSceneVisionService.ts';
+import { detectNeuralFacesOnVideoFrames } from './LocalNeuralFaceDetector.ts';
+import {
+  analyzeWideTextAndContentFromRgb,
+  classifyWindowScene,
+  consolidateShotFaceDetections,
+  evaluateObjectDemoSignal,
+  mapSceneClassToPreset,
+  type FrameTextAndWideContentMetrics,
+} from './SceneUnderstandingService.ts';
 
 const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
 const GRID_COLS = 16;
 const GRID_ROWS = 9;
-const SAMPLE_W = 160;
-const SAMPLE_H = 90;
+const BLOB_COLS = 30;
+const BLOB_ROWS = 17;
+const SAMPLE_W = 240;
+const SAMPLE_H = 135;
 
 export interface AnalyzedFaceCluster {
   id: string;
@@ -30,20 +43,29 @@ export interface AnalyzedFaceCluster {
 export interface SmartLayoutAnalysisWindow {
   start: number;
   end: number;
+  sceneClass?: SmartLayoutSceneClass;
   speechActive: boolean;
   activeSpeakerIds: string[];
+  visibleFaceCount?: number;
   audioEnergy: number;
   silenceStreakSec: number;
+  soloSpeakerStreakSec?: number;
   webcamMotion: number;
   streamerReactionScore: number;
   gameplayMotion: number;
   contentActivityScore: number;
   contentImportanceScore: number;
+  wideTextScore?: number;
+  requiresWideFit?: boolean;
+  isObjectDemo?: boolean;
   hasDemonstration: boolean;
   isSceneCut: boolean;
   person1?: SmartLayoutRegionAdjustment;
   person2?: SmartLayoutRegionAdjustment;
+  person3?: SmartLayoutRegionAdjustment;
+  person4?: SmartLayoutRegionAdjustment;
   contentRegion?: SmartLayoutRegionAdjustment;
+  geminiReason?: string;
 }
 
 export interface SmartLayoutAnalysisTimeline {
@@ -59,6 +81,10 @@ export interface SmartLayoutAnalysisTimeline {
   hasContentRegion: boolean;
   contentRegion: SmartLayoutRegionAdjustment;
   usedVisionWorker: boolean;
+  geminiVisionUsed?: boolean;
+  textOrWideContentDetected?: boolean;
+  objectDemoDetected?: boolean;
+  dominantSceneClass?: SmartLayoutSceneClass;
   recommendedScenario: SmartLayoutPreset;
   windows: SmartLayoutAnalysisWindow[];
 }
@@ -81,13 +107,50 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function median(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function stdDev(values: number[], meanVal: number): number {
+  if (values.length <= 1) return 0;
+  const variance = values.reduce((acc, v) => acc + (v - meanVal) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
+}
+
+/**
+ * Dual RGB + YCbCr human skin chromaticity test across diverse skin tones.
+ * Rejects grey/cool screens, white text, dark backgrounds, and most non-skin studio props.
+ */
 function isLikelySkinRgb(r: number, g: number, b: number): boolean {
-  if (r <= 68 || g <= 36 || b <= 20) return false;
+  if (r <= 62 || g <= 34 || b <= 20) return false;
   if (r <= g || r <= b) return false;
-  if (Math.abs(r - g) < 12) return false;
+  if (r - g < 10) return false;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
-  return max - min > 15;
+  if (max - min <= 15) return false;
+
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  return y >= 42 && cb >= 76 && cb <= 130 && cr >= 132 && cr <= 175;
+}
+
+interface RawSkinBlob {
+  cx: number;
+  cy: number;
+  headCx: number;
+  headCy: number;
+  width: number;
+  height: number;
+  headHeight: number;
+  area: number;
+  skinPixels: number;
+  meanMotion: number;
+  internalEdge: number;
+  crownContrast: number;
 }
 
 interface RawFrameMetrics {
@@ -95,17 +158,256 @@ interface RawFrameMetrics {
   cellMotion: number[]; // GRID_COLS * GRID_ROWS
   cellSkin: number[];
   cellEdge: number[];
+  cellLuma: number[];
   zoneStats: Array<{
     motion: number;
     skinRatio: number;
     borderStrength: number;
+    lBorderRatio: number;
     skinCx: number;
     skinCy: number;
     skinSpanW: number;
     skinSpanH: number;
   }>;
+  skinBlobs: RawSkinBlob[];
+  wideText: FrameTextAndWideContentMetrics;
+  hasHorizontalSplitSeam: boolean;
+  hasVerticalSplitSeam: boolean;
   avgLumaDelta: number;
   sceneCutScore: number;
+  zeroEdgeRatio: number;
+}
+
+function extractFrameSkinBlobs(
+  frame: Buffer,
+  prevFrame: Buffer | null
+): {
+  blobs: RawSkinBlob[];
+  hasHorizontalSplitSeam: boolean;
+  hasVerticalSplitSeam: boolean;
+} {
+  const cells = BLOB_COLS * BLOB_ROWS;
+  const cellSkinCnt = new Array<number>(cells).fill(0);
+  const cellSampCnt = new Array<number>(cells).fill(0);
+  const cellEdgeSum = new Array<number>(cells).fill(0);
+  const cellMotSum = new Array<number>(cells).fill(0);
+  const cellLumaSum = new Array<number>(cells).fill(0);
+
+  const skinPts: Array<{ nx: number; ny: number; edge: number; mot: number; bx: number; by: number }> = [];
+
+  for (let y = 0; y < SAMPLE_H; y += 2) {
+    const by = Math.min(BLOB_ROWS - 1, Math.floor((y / SAMPLE_H) * BLOB_ROWS));
+    const ny = (y + 0.5) / SAMPLE_H;
+    for (let x = 0; x < SAMPLE_W; x += 2) {
+      const bx = Math.min(BLOB_COLS - 1, Math.floor((x / SAMPLE_W) * BLOB_COLS));
+      const c = by * BLOB_COLS + bx;
+      const idx = (y * SAMPLE_W + x) * 3;
+      const r = frame[idx];
+      const g = frame[idx + 1];
+      const b = frame[idx + 2];
+
+      const rx = Math.min(SAMPLE_W - 1, x + 2);
+      const bty = Math.min(SAMPLE_H - 1, y + 2);
+      const rIdx = (y * SAMPLE_W + rx) * 3;
+      const bIdx = (bty * SAMPLE_W + x) * 3;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const lumaR = 0.299 * frame[rIdx] + 0.587 * frame[rIdx + 1] + 0.114 * frame[rIdx + 2];
+      const lumaB = 0.299 * frame[bIdx] + 0.587 * frame[bIdx + 1] + 0.114 * frame[bIdx + 2];
+      const edge = Math.abs(luma - lumaR) + Math.abs(luma - lumaB);
+
+      let mot = 0;
+      if (prevFrame) {
+        mot =
+          (Math.abs(r - prevFrame[idx]) +
+            Math.abs(g - prevFrame[idx + 1]) +
+            Math.abs(b - prevFrame[idx + 2])) /
+          3;
+      }
+
+      cellSampCnt[c]++;
+      cellEdgeSum[c] += edge;
+      cellMotSum[c] += mot;
+      cellLumaSum[c] += luma;
+
+      if (isLikelySkinRgb(r, g, b)) {
+        cellSkinCnt[c]++;
+        skinPts.push({ nx: (x + 0.5) / SAMPLE_W, ny, edge, mot, bx, by });
+      }
+    }
+  }
+
+  // Detect rectilinear mid-frame horizontal/vertical divider seams (2x2 / 3-tile Zoom/Discord calls).
+  let horizSeamHits = 0;
+  let horizSeamChecks = 0;
+  const midY0 = Math.floor(SAMPLE_H * 0.46);
+  const midY1 = Math.ceil(SAMPLE_H * 0.54);
+  for (let x = Math.floor(SAMPLE_W * 0.08); x < Math.floor(SAMPLE_W * 0.92); x += 4) {
+    let bestStep = 0;
+    for (let y = midY0; y <= midY1; y += 2) {
+      const topIdx = (Math.max(0, y - 2) * SAMPLE_W + x) * 3;
+      const botIdx = (Math.min(SAMPLE_H - 1, y + 2) * SAMPLE_W + x) * 3;
+      const topL = 0.299 * frame[topIdx] + 0.587 * frame[topIdx + 1] + 0.114 * frame[topIdx + 2];
+      const botL = 0.299 * frame[botIdx] + 0.587 * frame[botIdx + 1] + 0.114 * frame[botIdx + 2];
+      bestStep = Math.max(bestStep, Math.abs(topL - botL));
+    }
+    if (bestStep >= 22) horizSeamHits++;
+    horizSeamChecks++;
+  }
+
+  let vertSeamHits = 0;
+  let vertSeamChecks = 0;
+  const midX0 = Math.floor(SAMPLE_W * 0.46);
+  const midX1 = Math.ceil(SAMPLE_W * 0.54);
+  for (let y = Math.floor(SAMPLE_H * 0.08); y < Math.floor(SAMPLE_H * 0.92); y += 3) {
+    let bestStep = 0;
+    for (let x = midX0; x <= midX1; x += 2) {
+      const lIdx = (y * SAMPLE_W + Math.max(0, x - 2)) * 3;
+      const rIdx = (y * SAMPLE_W + Math.min(SAMPLE_W - 1, x + 2)) * 3;
+      const lL = 0.299 * frame[lIdx] + 0.587 * frame[lIdx + 1] + 0.114 * frame[lIdx + 2];
+      const rL = 0.299 * frame[rIdx] + 0.587 * frame[rIdx + 1] + 0.114 * frame[rIdx + 2];
+      bestStep = Math.max(bestStep, Math.abs(lL - rL));
+    }
+    if (bestStep >= 22) vertSeamHits++;
+    vertSeamChecks++;
+  }
+
+  const hasHorizontalSplitSeam = horizSeamChecks > 0 && horizSeamHits / horizSeamChecks >= 0.55;
+  const hasVerticalSplitSeam = vertSeamChecks > 0 && vertSeamHits / vertSeamChecks >= 0.55;
+
+  const active = new Uint8Array(cells);
+  for (let c = 0; c < cells; c++) {
+    const ratio = cellSkinCnt[c] / Math.max(1, cellSampCnt[c]);
+    if (ratio >= 0.2) active[c] = 1;
+  }
+
+  // 8-connected components across active skin cells
+  const compId = new Int16Array(cells).fill(-1);
+  const blobs: RawSkinBlob[] = [];
+  let nextComp = 0;
+
+  for (let by = 0; by < BLOB_ROWS; by++) {
+    for (let bx = 0; bx < BLOB_COLS; bx++) {
+      const start = by * BLOB_COLS + bx;
+      if (!active[start] || compId[start] !== -1) continue;
+
+      const queue: number[] = [start];
+      compId[start] = nextComp;
+      const memberCells = new Set<number>([start]);
+      let qHead = 0;
+      let minBx = bx;
+      let maxBx = bx;
+      let minBy = by;
+      let maxBy = by;
+
+      while (qHead < queue.length) {
+        const cur = queue[qHead++];
+        const cxCell = cur % BLOB_COLS;
+        const cyCell = Math.floor(cur / BLOB_COLS);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cxCell + dx;
+            const ny = cyCell + dy;
+            if (nx < 0 || nx >= BLOB_COLS || ny < 0 || ny >= BLOB_ROWS) continue;
+            const nb = ny * BLOB_COLS + nx;
+            if (active[nb] && compId[nb] === -1) {
+              compId[nb] = nextComp;
+              queue.push(nb);
+              memberCells.add(nb);
+              if (nx < minBx) minBx = nx;
+              if (nx > maxBx) maxBx = nx;
+              if (ny < minBy) minBy = ny;
+              if (ny > maxBy) maxBy = ny;
+            }
+          }
+        }
+      }
+
+      nextComp++;
+
+      // Gather exact skin pixel samples inside this connected component
+      const compPts = skinPts.filter((p) => memberCells.has(p.by * BLOB_COLS + p.bx));
+      if (compPts.length < 5) continue;
+
+      let minX = 1;
+      let maxX = 0;
+      let minY = 1;
+      let maxY = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let sumEdge = 0;
+      let sumMot = 0;
+
+      for (const p of compPts) {
+        if (p.nx < minX) minX = p.nx;
+        if (p.nx > maxX) maxX = p.nx;
+        if (p.ny < minY) minY = p.ny;
+        if (p.ny > maxY) maxY = p.ny;
+        sumX += p.nx;
+        sumY += p.ny;
+        sumEdge += p.edge;
+        sumMot += p.mot;
+      }
+
+      const bw = Math.max(0.035, maxX - minX);
+      const bh = Math.max(0.045, maxY - minY);
+      const area = bw * bh;
+
+      // Skip huge background wall blobs spanning more than half the width
+      if (bw > 0.52 && bh > 0.55) continue;
+
+      // Focus head centroid on the upper head sub-band so connected neck/chest never drags faceCy down
+      const headSpanByWidth = bw * (SAMPLE_W / SAMPLE_H) * 1.28;
+      const headCutoffY = minY + Math.min(bh * 0.78, Math.max(bh * 0.54, headSpanByWidth));
+      const headPts = compPts.filter((p) => p.ny <= headCutoffY);
+      const refPts = headPts.length >= 4 ? headPts : compPts;
+
+      let headSumX = 0;
+      let headSumY = 0;
+      let headMaxY = minY;
+      for (const p of refPts) {
+        headSumX += p.nx;
+        headSumY += p.ny;
+        if (p.ny > headMaxY) headMaxY = p.ny;
+      }
+      const headCx = headSumX / refPts.length;
+      const headCy = headSumY / refPts.length;
+      const headHeight = clamp(Math.max(0.06, headMaxY - minY), 0.06, 0.36);
+
+      // Crown contrast immediately above minBy vs inside top of blob
+      let crownContrast = 0;
+      if (minBy > 0) {
+        let topLuma = 0;
+        let aboveLuma = 0;
+        let cnt = 0;
+        for (let gx = minBx; gx <= maxBx; gx++) {
+          const inCell = minBy * BLOB_COLS + gx;
+          const upCell = (minBy - 1) * BLOB_COLS + gx;
+          topLuma += cellLumaSum[inCell] / Math.max(1, cellSampCnt[inCell]);
+          aboveLuma += cellLumaSum[upCell] / Math.max(1, cellSampCnt[upCell]);
+          cnt++;
+        }
+        if (cnt > 0) crownContrast = Math.abs(topLuma - aboveLuma) / cnt;
+      }
+
+      blobs.push({
+        cx: sumX / compPts.length,
+        cy: sumY / compPts.length,
+        headCx,
+        headCy,
+        width: bw,
+        height: bh,
+        headHeight,
+        area,
+        skinPixels: compPts.length,
+        meanMotion: sumMot / compPts.length,
+        internalEdge: sumEdge / compPts.length,
+        crownContrast,
+      });
+    }
+  }
+
+  return { blobs, hasHorizontalSplitSeam, hasVerticalSplitSeam };
 }
 
 async function scanFineVisualGrid(
@@ -147,11 +449,13 @@ async function scanFineVisualGrid(
       const cellMotion = new Array<number>(cells).fill(0);
       const cellSkin = new Array<number>(cells).fill(0);
       const cellEdge = new Array<number>(cells).fill(0);
+      const cellLuma = new Array<number>(cells).fill(0);
       const cellCount = new Array<number>(cells).fill(0);
 
       let totalLumaDelta = 0;
       let totalPixels = 0;
       let highChangePixels = 0;
+      let flatEdgePixels = 0;
 
       for (let y = 0; y < SAMPLE_H; y += 2) {
         const gy = Math.min(GRID_ROWS - 1, Math.floor((y / SAMPLE_H) * GRID_ROWS));
@@ -165,7 +469,6 @@ async function scanFineVisualGrid(
 
           if (isLikelySkinRgb(r, g, b)) cellSkin[c]++;
 
-          // Horizontal + vertical local edge strength for UI / slides / screen / object detection.
           const rx = Math.min(SAMPLE_W - 1, x + 2);
           const by = Math.min(SAMPLE_H - 1, y + 2);
           const rIdx = (y * SAMPLE_W + rx) * 3;
@@ -173,7 +476,10 @@ async function scanFineVisualGrid(
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
           const lumaR = 0.299 * frame[rIdx] + 0.587 * frame[rIdx + 1] + 0.114 * frame[rIdx + 2];
           const lumaB = 0.299 * frame[bIdx] + 0.587 * frame[bIdx + 1] + 0.114 * frame[bIdx + 2];
-          cellEdge[c] += Math.abs(luma - lumaR) + Math.abs(luma - lumaB);
+          const edgeVal = Math.abs(luma - lumaR) + Math.abs(luma - lumaB);
+          cellEdge[c] += edgeVal;
+          if (edgeVal <= 0.6) flatEdgePixels++;
+          cellLuma[c] += luma;
 
           let diff = 0;
           if (prevFrame) {
@@ -196,13 +502,15 @@ async function scanFineVisualGrid(
         cellMotion[c] = Number((cellMotion[c] / n).toFixed(2));
         cellSkin[c] = Number((cellSkin[c] / n).toFixed(4));
         cellEdge[c] = Number((cellEdge[c] / n).toFixed(2));
+        cellLuma[c] = Number((cellLuma[c] / n).toFixed(2));
       }
 
+      // Compute L-shaped corner PIP border contrast along inner horizontal & vertical edges
       const zoneStats = CANDIDATE_CAM_ZONES.map((zone) => {
-        const x0 = Math.max(1, Math.floor(zone.x * SAMPLE_W));
-        const y0 = Math.max(1, Math.floor(zone.y * SAMPLE_H));
-        const x1 = Math.min(SAMPLE_W - 2, Math.ceil((zone.x + zone.width) * SAMPLE_W));
-        const y1 = Math.min(SAMPLE_H - 2, Math.ceil((zone.y + zone.height) * SAMPLE_H));
+        const x0 = Math.max(2, Math.floor(zone.x * SAMPLE_W));
+        const y0 = Math.max(2, Math.floor(zone.y * SAMPLE_H));
+        const x1 = Math.min(SAMPLE_W - 3, Math.ceil((zone.x + zone.width) * SAMPLE_W));
+        const y1 = Math.min(SAMPLE_H - 3, Math.ceil((zone.y + zone.height) * SAMPLE_H));
 
         let motionSum = 0;
         let skinHits = 0;
@@ -213,8 +521,10 @@ async function scanFineVisualGrid(
         let minSkinY = y1;
         let maxSkinY = y0;
         let zoneCount = 0;
-        let borderGrad = 0;
-        let borderCount = 0;
+        let horizGrad = 0;
+        let horizCnt = 0;
+        let vertGrad = 0;
+        let vertCnt = 0;
 
         for (let y = y0; y < y1; y += 2) {
           for (let x = x0; x < x1; x += 2) {
@@ -244,44 +554,49 @@ async function scanFineVisualGrid(
           }
         }
 
-        // Measure both horizontal & vertical inner boundary gradient to identify rectangular webcam borders.
-        for (let x = x0; x <= x1; x += 3) {
-          const topIn = (y0 * SAMPLE_W + x) * 3;
-          const topOut = (Math.max(0, y0 - 2) * SAMPLE_W + x) * 3;
-          borderGrad +=
-            Math.abs(frame[topIn] - frame[topOut]) +
-            Math.abs(frame[topIn + 1] - frame[topOut + 1]) +
-            Math.abs(frame[topIn + 2] - frame[topOut + 2]);
-          const botIn = (y1 * SAMPLE_W + x) * 3;
-          const botOut = (Math.min(SAMPLE_H - 1, y1 + 2) * SAMPLE_W + x) * 3;
-          borderGrad +=
-            Math.abs(frame[botIn] - frame[botOut]) +
-            Math.abs(frame[botIn + 1] - frame[botOut + 1]) +
-            Math.abs(frame[botIn + 2] - frame[botOut + 2]);
-          borderCount += 6;
+        // Measure inner horizontal border (inset slightly inside zone vs outside) & inner vertical border
+        const innerY =
+          zone.y < 0.4 ? Math.max(0, y1 - 3) : Math.min(SAMPLE_H - 1, y0 + 3);
+        const outerY =
+          zone.y < 0.4 ? Math.min(SAMPLE_H - 1, y1 + 3) : Math.max(0, y0 - 3);
+        for (let x = x0 + 2; x <= x1 - 2; x += 3) {
+          const inIdx = (innerY * SAMPLE_W + x) * 3;
+          const outIdx = (outerY * SAMPLE_W + x) * 3;
+          horizGrad +=
+            (Math.abs(frame[inIdx] - frame[outIdx]) +
+              Math.abs(frame[inIdx + 1] - frame[outIdx + 1]) +
+              Math.abs(frame[inIdx + 2] - frame[outIdx + 2])) /
+            3;
+          horizCnt++;
         }
-        for (let y = y0; y <= y1; y += 3) {
-          const leftIn = (y * SAMPLE_W + x0) * 3;
-          const leftOut = (y * SAMPLE_W + Math.max(0, x0 - 2)) * 3;
-          borderGrad +=
-            Math.abs(frame[leftIn] - frame[leftOut]) +
-            Math.abs(frame[leftIn + 1] - frame[leftOut + 1]) +
-            Math.abs(frame[leftIn + 2] - frame[leftOut + 2]);
-          const rightIn = (y * SAMPLE_W + x1) * 3;
-          const rightOut = (y * SAMPLE_W + Math.min(SAMPLE_W - 1, x1 + 2)) * 3;
-          borderGrad +=
-            Math.abs(frame[rightIn] - frame[rightOut]) +
-            Math.abs(frame[rightIn + 1] - frame[rightOut + 1]) +
-            Math.abs(frame[rightIn + 2] - frame[rightOut + 2]);
-          borderCount += 6;
+
+        const innerX =
+          zone.x < 0.5 ? Math.max(0, x1 - 3) : Math.min(SAMPLE_W - 1, x0 + 3);
+        const outerX =
+          zone.x < 0.5 ? Math.min(SAMPLE_W - 1, x1 + 3) : Math.max(0, x0 - 3);
+        for (let y = y0 + 2; y <= y1 - 2; y += 3) {
+          const inIdx = (y * SAMPLE_W + innerX) * 3;
+          const outIdx = (y * SAMPLE_W + outerX) * 3;
+          vertGrad +=
+            (Math.abs(frame[inIdx] - frame[outIdx]) +
+              Math.abs(frame[inIdx + 1] - frame[outIdx + 1]) +
+              Math.abs(frame[inIdx + 2] - frame[outIdx + 2])) /
+            3;
+          vertCnt++;
         }
+
+        const avgH = horizCnt > 0 ? horizGrad / horizCnt : 0;
+        const avgV = vertCnt > 0 ? vertGrad / vertCnt : 0;
+        const borderStrength = avgH + avgV;
+        const lBorderRatio = Math.min(avgH, avgV) / Math.max(1, Math.max(avgH, avgV));
 
         const fallbackCx = zone.x + zone.width * 0.5;
         const fallbackCy = zone.y + zone.height * 0.44;
         return {
           motion: zoneCount > 0 ? Number((motionSum / zoneCount).toFixed(2)) : 0,
           skinRatio: zoneCount > 0 ? Number((skinHits / zoneCount).toFixed(4)) : 0,
-          borderStrength: borderCount > 0 ? Number((borderGrad / borderCount).toFixed(2)) : 0,
+          borderStrength: Number(borderStrength.toFixed(2)),
+          lBorderRatio: Number(lBorderRatio.toFixed(2)),
           skinCx: skinHits > 0 ? skinSumX / skinHits : fallbackCx,
           skinCy: skinHits > 0 ? skinSumY / skinHits : fallbackCy,
           skinSpanW: skinHits > 2 ? Math.max(0.06, (maxSkinX - minSkinX) / SAMPLE_W) : zone.width * 0.4,
@@ -289,18 +604,40 @@ async function scanFineVisualGrid(
         };
       });
 
+      const blobResult = extractFrameSkinBlobs(frame, prevFrame);
+      const wideText = analyzeWideTextAndContentFromRgb(frame, SAMPLE_W, SAMPLE_H);
+
+      // Spatial luma shift across 16x9 cells catches hard camera switches even under matching studio exposure.
+      let changedCells = 0;
+      if (samples.length > 0) {
+        const prevCellLuma = samples[samples.length - 1].cellLuma;
+        for (let c = 0; c < cells; c++) {
+          if (Math.abs(cellLuma[c] - (prevCellLuma[c] ?? 0)) >= 18) changedCells++;
+        }
+      }
+      const changedCellScore = Math.round((changedCells / cells) * 100);
       const avgLumaDelta = totalPixels > 0 ? Number((totalLumaDelta / totalPixels).toFixed(2)) : 0;
-      const sceneCutScore =
+      const rawCutScore =
         totalPixels > 0 ? Math.min(100, Math.round((highChangePixels / totalPixels) * 140)) : 0;
+      const sceneCutScore = Math.max(rawCutScore, changedCellScore);
+
+      const zeroEdgeRatio =
+        totalPixels > 0 ? Number((flatEdgePixels / totalPixels).toFixed(3)) : 0;
 
       samples.push({
         t,
         cellMotion,
         cellSkin,
         cellEdge,
+        cellLuma,
         zoneStats,
+        skinBlobs: blobResult.blobs,
+        wideText,
+        hasHorizontalSplitSeam: blobResult.hasHorizontalSplitSeam,
+        hasVerticalSplitSeam: blobResult.hasVerticalSplitSeam,
         avgLumaDelta,
         sceneCutScore,
+        zeroEdgeRatio,
       });
 
       prevFrame = Buffer.from(frame);
@@ -411,101 +748,283 @@ function measureBoxInSamples(
   };
 }
 
-function detectFullFrameFaceClustersHeuristic(
+interface TrackedHeadCluster extends AnalyzedFaceCluster {
+  perFrame: Map<number, { cx: number; cy: number; height: number }>;
+  jitter: number;
+  area: number;
+  meanMotion: number;
+}
+
+/**
+ * Cross-frame head blob tracker with strict torso/gesture-cone hand suppression:
+ * - Prevents gesturing hands above, beside, or below a speaker from creating Split (2) or Four (4).
+ * - Preserves true 2, 3, and 4-person layouts (side-by-side podcasts and 2x2 / 3-tile video calls).
+ * - Produces sub-pixel continuous headCx/headCy for accurate speaker centering.
+ */
+function detectFullFrameFaceTracksHeuristic(
   samples: RawFrameMetrics[],
   excludeZone?: { x: number; y: number; width: number; height: number }
-): AnalyzedFaceCluster[] {
+): TrackedHeadCluster[] {
   if (!samples.length) return [];
-  // Accumulate per-column skin & upper-body motion persistence across left/center/right thirds.
-  const colSkin = new Array<number>(GRID_COLS).fill(0);
-  const colMotion = new Array<number>(GRID_COLS).fill(0);
-  const colRowWeightedY = new Array<number>(GRID_COLS).fill(0);
 
-  for (const s of samples) {
-    for (let gx = 0; gx < GRID_COLS; gx++) {
-      const cx = (gx + 0.5) / GRID_COLS;
-      for (let gy = 0; gy < Math.min(GRID_ROWS, 7); gy++) {
-        const cy = (gy + 0.5) / GRID_ROWS;
-        if (
-          excludeZone &&
-          cx >= excludeZone.x &&
-          cx <= excludeZone.x + excludeZone.width &&
-          cy >= excludeZone.y &&
-          cy <= excludeZone.y + excludeZone.height
-        ) {
-          continue;
+  const nSamp = samples.length;
+  const splitSeamRatio =
+    samples.filter((s) => s.hasHorizontalSplitSeam).length / nSamp;
+  const hasHorizontalSplitSeam = splitSeamRatio >= 0.42;
+
+  interface AccTrack {
+    observations: Array<{ frameIdx: number; blob: RawSkinBlob }>;
+    meanCx: number;
+    meanCy: number;
+  }
+
+  const rawTracks: AccTrack[] = [];
+
+  for (let fIdx = 0; fIdx < nSamp; fIdx++) {
+    const frameBlobs = samples[fIdx].skinBlobs.filter((b) => {
+      if (!excludeZone) return true;
+      return !(
+        b.headCx >= excludeZone.x &&
+        b.headCx <= excludeZone.x + excludeZone.width &&
+        b.headCy >= excludeZone.y &&
+        b.headCy <= excludeZone.y + excludeZone.height
+      );
+    });
+
+    // Greedy nearest-neighbor association per frame so two blobs in the same frame never merge into one track
+    const usedTracks = new Set<number>();
+    const sortedBlobs = [...frameBlobs].sort((a, b) => b.area - a.area);
+    for (const blob of sortedBlobs) {
+      let bestIdx = -1;
+      let bestDist = 0.16;
+      for (let ti = 0; ti < rawTracks.length; ti++) {
+        if (usedTracks.has(ti)) continue;
+        const tr = rawTracks[ti];
+        const d = Math.hypot(tr.meanCx - blob.headCx, tr.meanCy - blob.headCy);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = ti;
         }
-        const idx = gy * GRID_COLS + gx;
-        const sk = s.cellSkin[idx] ?? 0;
-        const mo = s.cellMotion[idx] ?? 0;
-        colSkin[gx] += sk;
-        colMotion[gx] += mo;
-        colRowWeightedY[gx] += cy * (sk + 0.001);
+      }
+      if (bestIdx >= 0) {
+        const tr = rawTracks[bestIdx];
+        tr.observations.push({ frameIdx: fIdx, blob });
+        const len = tr.observations.length;
+        tr.meanCx = (tr.meanCx * (len - 1) + blob.headCx) / len;
+        tr.meanCy = (tr.meanCy * (len - 1) + blob.headCy) / len;
+        usedTracks.add(bestIdx);
+      } else {
+        rawTracks.push({
+          observations: [{ frameIdx: fIdx, blob }],
+          meanCx: blob.headCx,
+          meanCy: blob.headCy,
+        });
       }
     }
   }
 
-  const norm = Math.max(1, samples.length * 7);
-  const colScore = colSkin.map((sk, gx) => (sk / norm) * 1.4 + Math.min(0.25, colMotion[gx] / norm / 140));
+  const minHits = nSamp >= 4 ? Math.max(2, Math.ceil(nSamp * 0.34)) : 1;
 
-  // Find up to 2 distinct spatial peaks separated by at least 4 columns (~0.25 normalized X).
-  const peaks: Array<{ gx: number; score: number; skin: number; cy: number }> = [];
-  for (let gx = 1; gx < GRID_COLS - 1; gx++) {
-    const skinDensity = colSkin[gx] / norm;
-    if (skinDensity < 0.035) continue;
-    if (colScore[gx] >= colScore[gx - 1] && colScore[gx] >= colScore[gx + 1]) {
-      const totalSk = colSkin[gx] + 0.007;
-      peaks.push({
-        gx,
-        score: colScore[gx],
-        skin: skinDensity,
-        cy: clamp(colRowWeightedY[gx] / totalSk, 0.22, 0.65),
-      });
-    }
+  interface ScoredCandidate {
+    headCx: number;
+    headCy: number;
+    width: number;
+    height: number;
+    area: number;
+    persistence: number;
+    jitter: number;
+    meanMotion: number;
+    internalEdge: number;
+    crownContrast: number;
+    headScore: number;
+    perFrame: Map<number, { cx: number; cy: number; height: number }>;
   }
 
-  // Fallback check on boundary columns 0 & 15.
-  if (peaks.length === 0) {
-    let bestGx = -1;
-    let bestSk = 0;
-    for (let gx = 0; gx < GRID_COLS; gx++) {
-      const sk = colSkin[gx] / norm;
-      if (sk > bestSk) {
-        bestSk = sk;
-        bestGx = gx;
+  const candidates: ScoredCandidate[] = [];
+  for (const tr of rawTracks) {
+    const persistence = tr.observations.length / nSamp;
+    if (tr.observations.length < minHits) continue;
+
+    const cxs = tr.observations.map((o) => o.blob.headCx);
+    const cys = tr.observations.map((o) => o.blob.headCy);
+    const ws = tr.observations.map((o) => o.blob.width);
+    const hs = tr.observations.map((o) => o.blob.headHeight);
+    const areas = tr.observations.map((o) => o.blob.area);
+
+    const medCx = median(cxs);
+    const medCy = median(cys);
+    const medW = median(ws);
+    const medH = median(hs);
+    const medArea = median(areas);
+    const jitter = Math.hypot(stdDev(cxs, medCx), stdDev(cys, medCy));
+
+    const meanMotion =
+      tr.observations.reduce((s, o) => s + o.blob.meanMotion, 0) / tr.observations.length;
+    const internalEdge =
+      tr.observations.reduce((s, o) => s + o.blob.internalEdge, 0) / tr.observations.length;
+    const crownContrast =
+      tr.observations.reduce((s, o) => s + o.blob.crownContrast, 0) / tr.observations.length;
+
+    // Reject tiny noise specks, ultra-flat edge smudges, or wildly sweeping hands
+    if (medArea < 0.0028 || medW < 0.036 || medH < 0.055) continue;
+    if (jitter > 0.085 && persistence < 0.7) continue;
+
+    // Head plausibility favors: high persistence, low jitter, upper/mid frame position (0.14..0.58), and head-sized area
+    const upperBandBonus = medCy >= 0.12 && medCy <= 0.58 ? 1.35 : medCy <= 0.68 ? 1.0 : 0.58;
+    const stabilityWeight = 1 / (1 + jitter * 22);
+    const edgeBonus = 1 + Math.min(0.25, internalEdge / 40) + Math.min(0.2, crownContrast / 60);
+    const headScore =
+      Math.pow(persistence, 1.35) *
+      Math.sqrt(Math.max(0.003, medArea)) *
+      upperBandBonus *
+      stabilityWeight *
+      edgeBonus;
+
+    const perFrame = new Map<number, { cx: number; cy: number; height: number }>();
+    for (const o of tr.observations) {
+      perFrame.set(o.frameIdx, {
+        cx: o.blob.headCx,
+        cy: o.blob.headCy,
+        height: o.blob.headHeight,
+      });
+    }
+
+    candidates.push({
+      headCx: medCx,
+      headCy: medCy,
+      width: medW,
+      height: medH,
+      area: medArea,
+      persistence,
+      jitter,
+      meanMotion,
+      internalEdge,
+      crownContrast,
+      headScore,
+      perFrame,
+    });
+  }
+
+  if (!candidates.length) return [];
+
+  candidates.sort((a, b) => b.headScore - a.headScore);
+  const accepted: ScoredCandidate[] = [];
+
+  for (const cand of candidates) {
+    if (accepted.length >= 4) break;
+    let isDuplicateOrHand = false;
+
+    for (const existing of accepted) {
+      const dx = Math.abs(cand.headCx - existing.headCx);
+      const dy = Math.abs(cand.headCy - existing.headCy);
+      const dist = Math.hypot(dx, dy);
+
+      // 1. Same person jitter duplicate
+      if (dist < 0.17) {
+        isDuplicateOrHand = true;
+        break;
+      }
+
+      // 2. Lower torso / gesturing hand / forearm on table below a speaker (unless a horizontal split seam or ultra-stable grid tile separates panels!)
+      const areaRatioToExisting =
+        Math.min(cand.area, existing.area) / Math.max(cand.area, existing.area);
+      const isUltraStableGridTile =
+        areaRatioToExisting >= 0.55 &&
+        cand.persistence >= 0.72 &&
+        cand.jitter <= 0.026 &&
+        cand.meanMotion <= 7.5 &&
+        cand.headCy >= 0.62;
+      const torsoConeX = Math.max(0.26, existing.width * 2.2);
+      if (
+        !hasHorizontalSplitSeam &&
+        !isUltraStableGridTile &&
+        dx < torsoConeX &&
+        cand.headCy > existing.headCy + 0.1
+      ) {
+        isDuplicateOrHand = true;
+        break;
+      }
+
+      // 3. Gesturing hand passing ABOVE or BESIDE a seated speaker
+      const nearSpeakerX = dx < Math.max(0.32, existing.width * 2.5);
+      const muchSmaller = cand.area < existing.area * 0.44;
+      const fleetingOrSweeping =
+        cand.persistence < Math.min(0.7, existing.persistence * 0.78) ||
+        (cand.jitter > 0.036 && cand.jitter > existing.jitter * 1.9);
+      const hyperactiveHand =
+        cand.meanMotion > Math.max(9, existing.meanMotion * 2.2) &&
+        (cand.persistence < 0.85 || cand.area < existing.area * 0.65);
+
+      if (
+        !hasHorizontalSplitSeam &&
+        nearSpeakerX &&
+        (muchSmaller || fleetingOrSweeping || hyperactiveHand)
+      ) {
+        isDuplicateOrHand = true;
+        break;
+      }
+
+      // 4. Same-row secondary check: require solid gap & comparable head proportions for a real second speaker
+      if (dy < 0.22 && dx < 0.22) {
+        isDuplicateOrHand = true;
+        break;
       }
     }
-    if (bestGx >= 0 && bestSk >= 0.03) {
-      peaks.push({
-        gx: bestGx,
-        score: colScore[bestGx],
-        skin: bestSk,
-        cy: clamp(colRowWeightedY[bestGx] / (colSkin[bestGx] + 0.007), 0.22, 0.65),
-      });
+
+    if (isDuplicateOrHand) continue;
+
+    // Require genuine persistence/stability for 2nd, 3rd, and 4th heads so transient artifacts never inflate 1->2 or 2->4
+    if (accepted.length >= 1) {
+      const primary = accepted[0];
+      const areaRatio = Math.min(cand.area, primary.area) / Math.max(cand.area, primary.area);
+      if (cand.persistence < 0.48 || cand.jitter > 0.048 || areaRatio < 0.34) {
+        continue;
+      }
+      // Without a horizontal split seam, a lower-edge blob (cy > 0.62) must look like a true static video tile, not hands on a table
+      const isStaticLowerTile =
+        areaRatio >= 0.55 &&
+        cand.persistence >= 0.72 &&
+        cand.jitter <= 0.026 &&
+        cand.meanMotion <= 7.5;
+      if (!hasHorizontalSplitSeam && cand.headCy > 0.62 && !isStaticLowerTile) {
+        continue;
+      }
     }
+
+    if (accepted.length >= 2) {
+      // Extra strictness for 3rd and 4th participants to prevent 2 speakers -> 4 layout
+      if (cand.persistence < 0.56 || cand.jitter > 0.038) {
+        continue;
+      }
+    }
+
+    accepted.push(cand);
   }
 
-  peaks.sort((a, b) => b.score - a.score);
-  const chosen: typeof peaks = [];
-  for (const p of peaks) {
-    if (chosen.every((c) => Math.abs(c.gx - p.gx) >= 4)) {
-      chosen.push(p);
-      if (chosen.length >= 2) break;
-    }
-  }
-  chosen.sort((a, b) => a.gx - b.gx);
+  // Deterministic reading order: top-to-bottom row (when 3-4 grid), left-to-right within row
+  accepted.sort((a, b) =>
+    Math.abs(a.headCy - b.headCy) < 0.22 ? a.headCx - b.headCx : a.headCy - b.headCy
+  );
 
-  return chosen.map((p, idx) => ({
+  return accepted.map((p, idx) => ({
     id: `person-${idx + 1}`,
-    cx: Number(((p.gx + 0.5) / GRID_COLS).toFixed(3)),
-    cy: Number(p.cy.toFixed(3)),
-    width: 0.22,
-    height: 0.28,
-    persistence: Number(clamp(p.skin * 6.5, 0.35, 0.96).toFixed(2)),
+    cx: Number(p.headCx.toFixed(3)),
+    cy: Number(p.headCy.toFixed(3)),
+    width: Number(clamp(p.width, 0.1, 0.42).toFixed(3)),
+    height: Number(clamp(p.height, 0.08, 0.36).toFixed(3)),
+    persistence: Number(clamp(p.persistence, 0.35, 0.98).toFixed(2)),
     isCornerOverlay: false,
+    perFrame: p.perFrame,
+    jitter: p.jitter,
+    area: p.area,
+    meanMotion: p.meanMotion,
   }));
 }
 
+/**
+ * Detects genuine screenshare / presentation / slide regions while rejecting
+ * symmetrical studio backgrounds flanking a centered talking head.
+ */
 function detectNonSpeakerContentRegion(
   samples: RawFrameMetrics[],
   speakerBoxes: Array<{ x: number; y: number; width: number; height: number }>,
@@ -521,6 +1040,25 @@ function detectNonSpeakerContentRegion(
       contentScore: 0,
       region: { x: 0.18, y: 0.06, width: 0.64, height: 0.88 },
     };
+  }
+
+  // If 1 speaker is centered without a corner PIP webcam, left/right studio backdrop is NOT a screenshare
+  if (!webcamBox && speakerBoxes.length === 1) {
+    const spCx = speakerBoxes[0].x + speakerBoxes[0].width * 0.5;
+    if (spCx >= 0.36 && spCx <= 0.64) {
+      const leftStats = measureBoxInSamples(samples, { x: 0, y: 0.08, width: 0.28, height: 0.84 });
+      const rightStats = measureBoxInSamples(samples, { x: 0.72, y: 0.08, width: 0.28, height: 0.84 });
+      const asymmetricScreen =
+        Math.abs(leftStats.avgEdge - rightStats.avgEdge) > 10 ||
+        Math.abs(leftStats.avgMotion - rightStats.avgMotion) > 4.5;
+      if (!asymmetricScreen) {
+        return {
+          hasContentRegion: false,
+          contentScore: 0,
+          region: { x: 0.18, y: 0.06, width: 0.64, height: 0.88 },
+        };
+      }
+    }
   }
 
   const excludeAll = [...speakerBoxes, ...(webcamBox ? [webcamBox] : [])];
@@ -550,35 +1088,32 @@ function detectNonSpeakerContentRegion(
       const avgMotion = motionSum / samples.length;
       const avgSkin = skinSum / samples.length;
 
-      // Structured non-skin graphics/screens/UI have strong edge gradients or dynamic motion.
-      const nonSkinBonus = avgSkin < 0.08 ? 1.0 : 0.45;
-      const score = (Math.min(40, avgEdge) * 0.7 + Math.min(35, avgMotion) * 1.1) * nonSkinBonus;
+      // Structured UI / slides / charts / screens have crisp edges or dynamic non-skin screen motion.
+      const nonSkinBonus = avgSkin < 0.07 ? 1.0 : 0.35;
+      const score = (Math.min(42, avgEdge) * 0.72 + Math.min(35, avgMotion) * 1.15) * nonSkinBonus;
       cellScore[idx] = score;
-      if (score >= 9.5) activeContentCells++;
+      if (score >= 11.0) activeContentCells++;
       totalCheckedCells++;
     }
   }
 
   const coverageRatio = activeContentCells / Math.max(1, totalCheckedCells);
   const sortedScores = [...cellScore].filter((v) => v > 0).sort((a, b) => b - a);
+  const topQuartileCount = Math.max(4, Math.floor(sortedScores.length * 0.25));
   const topQuartileAvg =
     sortedScores.length > 0
-      ? sortedScores.slice(0, Math.max(4, Math.floor(sortedScores.length * 0.25))).reduce((a, b) => a + b, 0) /
-        Math.max(4, Math.floor(sortedScores.length * 0.25))
+      ? sortedScores.slice(0, topQuartileCount).reduce((a, b) => a + b, 0) / topQuartileCount
       : 0;
 
   const contentScore = clamp(topQuartileAvg / 24, 0, 1);
-  const hasContentRegion = coverageRatio >= 0.14 && contentScore >= 0.36;
 
   // Compute bounding region of top-scoring non-speaker content cells.
   let minGx = GRID_COLS - 1;
   let maxGx = 0;
   let minGy = GRID_ROWS - 1;
   let maxGy = 0;
-  let weightedX = 0;
-  let weightedY = 0;
   let weightSum = 0;
-  const threshold = Math.max(7.5, topQuartileAvg * 0.55);
+  const threshold = Math.max(8.5, topQuartileAvg * 0.58);
 
   for (let gy = 0; gy < GRID_ROWS; gy++) {
     for (let gx = 0; gx < GRID_COLS; gx++) {
@@ -588,8 +1123,6 @@ function detectNonSpeakerContentRegion(
       if (gx > maxGx) maxGx = gx;
       if (gy < minGy) minGy = gy;
       if (gy > maxGy) maxGy = gy;
-      weightedX += ((gx + 0.5) / GRID_COLS) * sc;
-      weightedY += ((gy + 0.5) / GRID_ROWS) * sc;
       weightSum += sc;
     }
   }
@@ -607,6 +1140,10 @@ function detectNonSpeakerContentRegion(
   const rw = clamp((maxGx - minGx + 1) / GRID_COLS, 0.32, 1 - rx);
   const rh = clamp((maxGy - minGy + 1) / GRID_ROWS, 0.35, 1 - ry);
 
+  // True screen-share content must occupy a substantial coherent panel (width >= 38%) rather than scattered wall edges
+  const hasContentRegion =
+    coverageRatio >= 0.2 && contentScore >= 0.42 && rw >= 0.38 && rh >= 0.38;
+
   return {
     hasContentRegion,
     contentScore: Number(contentScore.toFixed(2)),
@@ -616,6 +1153,24 @@ function detectNonSpeakerContentRegion(
       width: Number(rw.toFixed(3)),
       height: Number(rh.toFixed(3)),
     },
+  };
+}
+
+function buildPersonRoiFromCluster(
+  c: Pick<AnalyzedFaceCluster, 'cx' | 'cy' | 'width' | 'height'>,
+  override?: { cx: number; cy: number; height: number }
+): SmartLayoutRegionAdjustment {
+  const cx = override ? override.cx : c.cx;
+  const cy = override ? override.cy : c.cy;
+  const fh = clamp(override ? override.height : c.height, 0.12, 0.34);
+  return {
+    x: Number(clamp(cx - 0.18, 0, 0.64).toFixed(3)),
+    y: Number(clamp(cy - 0.28, 0, 0.55).toFixed(3)),
+    width: 0.36,
+    height: 0.82,
+    faceCx: Number(cx.toFixed(3)),
+    faceCy: Number(cy.toFixed(3)),
+    faceHeight: Number(fh.toFixed(3)),
   };
 }
 
@@ -651,8 +1206,33 @@ export async function analyzeForSmartLayout(
     })),
   ]);
 
-  // 1. Optional Vision Worker (OpenCV/MediaPipe) face + activity tracking.
+  // Compute shot cut boundaries early so neural face verification samples every distinct camera cut.
+  const cutIndices: number[] = [0];
+  for (let i = 2; i < rawSamples.length; i++) {
+    const f = rawSamples[i];
+    const prevCut = cutIndices[cutIndices.length - 1];
+    if ((f.sceneCutScore >= 36 || f.avgLumaDelta >= 13) && i - prevCut >= 2) {
+      cutIndices.push(i);
+    }
+  }
+  const shotBoundaries =
+    rawSamples.length > 0
+      ? cutIndices.map((s0, k) => ({
+          s0,
+          s1: k + 1 < cutIndices.length ? cutIndices[k + 1] : rawSamples.length,
+        }))
+      : [{ s0: 0, s1: 0 }];
+
+  const avgZeroEdgeRatio =
+    rawSamples.length > 0
+      ? rawSamples.reduce((acc, s) => acc + s.zeroEdgeRatio, 0) / rawSamples.length
+      : 0;
+  const isSyntheticFlatVideo = rawSamples.length > 0 && avgZeroEdgeRatio >= 0.72;
+
+  // 1. Face Detection: external Vision Worker if configured, else local BlazeFace neural detector on real video.
   let usedVisionWorker = false;
+  let usedNeuralFaceDetector = false;
+  const neuralSampledRelTimes: number[] = [];
   const visionTracks: Array<{
     id: string;
     cx: number;
@@ -660,9 +1240,10 @@ export async function analyzeForSmartLayout(
     w: number;
     h: number;
     hits: number;
+    maxScore: number;
     avgActivity: number;
     isCorner: boolean;
-    samples: Array<{ t: number; cx: number; cy: number; w: number; h: number; activity: number }>;
+    samples: Array<{ t: number; cx: number; cy: number; w: number; h: number; activity: number; score: number }>;
   }> = [];
 
   if (process.env.AI_WORKER_URL) {
@@ -679,6 +1260,7 @@ export async function analyzeForSmartLayout(
         usedVisionWorker = true;
         detected.forEach((frame, idx) => {
           const relT = timestamps[idx] - startTime;
+          neuralSampledRelTimes.push(relT);
           for (const face of frame.faces) {
             const cx = (face.xmin + face.xmax) / 2;
             const cy = (face.ymin + face.ymax) / 2;
@@ -694,7 +1276,7 @@ export async function analyzeForSmartLayout(
               existing.avgActivity =
                 (existing.avgActivity * existing.hits + act) / (existing.hits + 1);
               existing.hits++;
-              existing.samples.push({ t: relT, cx, cy, w: fw, h: fh, activity: act });
+              existing.samples.push({ t: relT, cx, cy, w: fw, h: fh, activity: act, score: 0.9 });
             } else {
               visionTracks.push({
                 id: `person-${visionTracks.length + 1}`,
@@ -703,10 +1285,10 @@ export async function analyzeForSmartLayout(
                 w: fw,
                 h: fh,
                 hits: 1,
+                maxScore: 0.9,
                 avgActivity: act,
-                isCorner:
-                  (cx < 0.34 || cx > 0.66) && (cy < 0.38 || cy > 0.62) && fw < 0.34,
-                samples: [{ t: relT, cx, cy, w: fw, h: fh, activity: act }],
+                isCorner: false,
+                samples: [{ t: relT, cx, cy, w: fw, h: fh, activity: act, score: 0.9 }],
               });
             }
           }
@@ -715,30 +1297,116 @@ export async function analyzeForSmartLayout(
     } catch {
       usedVisionWorker = false;
     }
+  } else if (!isSyntheticFlatVideo) {
+    // Sample EVERY camera shot boundary (up to 24 frames) so late shots like 0:50 never fall back to color-skin heuristics.
+    const relTimestamps: number[] = [];
+    if (shotBoundaries.length <= 1) {
+      for (const frac of [0.18, 0.42, 0.66, 0.86]) {
+        relTimestamps.push(Number((frac * durationSec).toFixed(2)));
+      }
+    } else if (shotBoundaries.length <= 6) {
+      for (const sh of shotBoundaries) {
+        const t0 = rawSamples[sh.s0]?.t ?? 0;
+        const lastIdx = Math.max(sh.s0, sh.s1 - 1);
+        const t1 = (rawSamples[lastIdx]?.t ?? t0) + sampleIntervalSec;
+        const span = Math.max(0.4, t1 - t0);
+        relTimestamps.push(Number((t0 + span * 0.3).toFixed(2)));
+        relTimestamps.push(Number((t0 + span * 0.7).toFixed(2)));
+      }
+    } else {
+      for (const sh of shotBoundaries.slice(0, 24)) {
+        const t0 = rawSamples[sh.s0]?.t ?? 0;
+        const lastIdx = Math.max(sh.s0, sh.s1 - 1);
+        const t1 = (rawSamples[lastIdx]?.t ?? t0) + sampleIntervalSec;
+        const span = Math.max(0.4, t1 - t0);
+        relTimestamps.push(Number((t0 + span * 0.5).toFixed(2)));
+      }
+    }
+    const uniqueAbsTimestamps = [
+      ...new Set(
+        relTimestamps
+          .slice(0, 24)
+          .map((rt) => Number((startTime + clamp(rt, 0.1, Math.max(0.2, durationSec - 0.1))).toFixed(2)))
+      ),
+    ];
+
+    try {
+      const neuralFrames = await detectNeuralFacesOnVideoFrames({
+        mediaPath,
+        timestamps: uniqueAbsTimestamps,
+        srcWidth,
+        srcHeight,
+      });
+      if (neuralFrames.length > 0) {
+        usedNeuralFaceDetector = true;
+        const hasSplitSeamClip =
+          rawSamples.filter((s) => s.hasHorizontalSplitSeam || s.hasVerticalSplitSeam).length /
+            Math.max(1, rawSamples.length) >=
+          0.35;
+
+        for (const frame of neuralFrames) {
+          const relT = frame.t - startTime;
+          neuralSampledRelTimes.push(relT);
+          const consolidated = consolidateShotFaceDetections(frame.faces, hasSplitSeamClip);
+          for (const face of consolidated) {
+            const existing = visionTracks.find(
+              (tr) => Math.hypot(tr.cx - face.cx, tr.cy - face.cy) < 0.17
+            );
+            if (existing) {
+              existing.cx = (existing.cx * existing.hits + face.cx) / (existing.hits + 1);
+              existing.cy = (existing.cy * existing.hits + face.cy) / (existing.hits + 1);
+              existing.w = Math.max(existing.w, face.width);
+              existing.h = Math.max(existing.h, face.height);
+              existing.maxScore = Math.max(existing.maxScore, face.score);
+              existing.hits++;
+              existing.samples.push({
+                t: relT,
+                cx: face.cx,
+                cy: face.cy,
+                w: face.width,
+                h: face.height,
+                activity: 0.5,
+                score: face.score,
+              });
+            } else {
+              visionTracks.push({
+                id: `person-${visionTracks.length + 1}`,
+                cx: face.cx,
+                cy: face.cy,
+                w: face.width,
+                h: face.height,
+                hits: 1,
+                maxScore: face.score,
+                avgActivity: 0.5,
+                isCorner: false,
+                samples: [
+                  {
+                    t: relT,
+                    cx: face.cx,
+                    cy: face.cy,
+                    w: face.width,
+                    h: face.height,
+                    activity: 0.5,
+                    score: face.score,
+                  },
+                ],
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      usedNeuralFaceDetector = false;
+    }
   }
 
-  // 2. Full-Frame Face Clusters & Corner Webcam Disambiguation.
-  const fullFrameVision = visionTracks
-    .filter((t) => !t.isCorner && t.hits >= 2)
-    .sort((a, b) => a.cx - b.cx)
-    .slice(0, 2);
-
-  const heuristicFullFrameFaces = detectFullFrameFaceClustersHeuristic(rawSamples);
-  const twoSymmetricSpeakersLikely =
-    (fullFrameVision.length >= 2 &&
-      fullFrameVision[0].cx < 0.48 &&
-      fullFrameVision[1].cx > 0.52 &&
-      Math.abs(fullFrameVision[0].cy - fullFrameVision[1].cy) < 0.25) ||
-    (heuristicFullFrameFaces.length >= 2 &&
-      heuristicFullFrameFaces[0].cx < 0.48 &&
-      heuristicFullFrameFaces[1].cx > 0.52 &&
-      Math.abs(heuristicFullFrameFaces[0].cy - heuristicFullFrameFaces[1].cy) < 0.25);
-
+  // 2. Corner PIP Zone Scoring & Disambiguation (distinguish true corner gaming PIP from podcast/2x2 grids).
   const sampleCount = Math.max(1, rawSamples.length);
   const scoredZones = CANDIDATE_CAM_ZONES.map((zone, idx) => {
     let skinHits = 0;
     let steadyMotionHits = 0;
     let avgBorder = 0;
+    let avgLBorder = 0;
     let avgSkin = 0;
     let skinCxSum = 0;
     let skinCySum = 0;
@@ -757,12 +1425,14 @@ export async function analyzeForSmartLayout(
       }
       if (z.motion >= 0.45 && z.motion <= 26) steadyMotionHits++;
       avgBorder += z.borderStrength;
+      avgLBorder += z.lBorderRatio;
       avgSkin += z.skinRatio;
     }
 
     const skinPersistence = skinHits / sampleCount;
     const motionPersistence = steadyMotionHits / sampleCount;
     const avgBorderVal = avgBorder / sampleCount;
+    const avgLBorderRatio = avgLBorder / sampleCount;
     const borderScore = Math.min(1, avgBorderVal / 38);
     avgSkin /= sampleCount;
 
@@ -774,16 +1444,19 @@ export async function analyzeForSmartLayout(
     });
 
     const score =
-      skinPersistence * 0.44 +
-      Math.min(1, avgSkin * 5.2) * 0.26 +
-      motionPersistence * 0.18 +
-      borderScore * 0.12;
+      skinPersistence * 0.4 +
+      Math.min(1, avgSkin * 5.0) * 0.22 +
+      motionPersistence * 0.16 +
+      borderScore * 0.14 +
+      avgLBorderRatio * 0.08;
 
     return {
       zone,
       score,
+      avgSkin,
       skinPersistence,
       avgBorderVal,
+      avgLBorderRatio,
       outsideMotion: outsideStats.avgMotion,
       outsideEdge: outsideStats.avgEdge,
       skinCx: skinValid > 0 ? skinCxSum / skinValid : zone.x + zone.width * 0.5,
@@ -792,22 +1465,89 @@ export async function analyzeForSmartLayout(
     };
   }).sort((a, b) => b.score - a.score);
 
-  const visionCornerFace = visionTracks
-    .filter((t) => t.isCorner && t.hits >= 2)
-    .sort((a, b) => b.hits - a.hits)[0];
+  const hasNeuralData = usedVisionWorker || usedNeuralFaceDetector;
+  const reliableVisionTracks = visionTracks.filter((tr) =>
+    usedVisionWorker ? tr.hits >= 2 : tr.hits >= 2 || tr.maxScore >= 0.55
+  );
+
+  // Only classify a vision track as corner PIP webcam if there is a single corner candidate matching a bordered PIP zone with outside gameplay motion.
   const bestCornerZone = scoredZones[0];
+  const matchingCornerZone =
+    reliableVisionTracks.length === 1
+      ? scoredZones.find(
+          (sz) =>
+            reliableVisionTracks[0].cx >= sz.zone.x - 0.04 &&
+            reliableVisionTracks[0].cx <= sz.zone.x + sz.zone.width + 0.04 &&
+            reliableVisionTracks[0].cy >= sz.zone.y - 0.04 &&
+            reliableVisionTracks[0].cy <= sz.zone.y + sz.zone.height + 0.04
+        )
+      : undefined;
+  const singleVisionInCorner =
+    reliableVisionTracks.length === 1 &&
+    (reliableVisionTracks[0].cx < 0.34 || reliableVisionTracks[0].cx > 0.66) &&
+    (reliableVisionTracks[0].cy < 0.38 || reliableVisionTracks[0].cy > 0.62) &&
+    reliableVisionTracks[0].w < 0.28 &&
+    Boolean(
+      matchingCornerZone &&
+        matchingCornerZone.avgBorderVal >= 16 &&
+        matchingCornerZone.avgLBorderRatio >= 0.26 &&
+        matchingCornerZone.outsideMotion >= 1.5
+    );
+  if (singleVisionInCorner) {
+    reliableVisionTracks[0].isCorner = true;
+  }
+
+  const fullFrameVision = reliableVisionTracks
+    .filter((t) => !t.isCorner)
+    .sort((a, b) => a.cx - b.cx)
+    .slice(0, 4);
+
+  const heuristicFullFrameFaces = detectFullFrameFaceTracksHeuristic(rawSamples);
+  const activeGlobalFaces = hasNeuralData
+    ? fullFrameVision
+    : heuristicFullFrameFaces;
+
+  const twoSymmetricSpeakersLikely =
+    activeGlobalFaces.length >= 2 &&
+    activeGlobalFaces[0].cx < 0.48 &&
+    activeGlobalFaces[1].cx > 0.52 &&
+    Math.abs(activeGlobalFaces[0].cy - activeGlobalFaces[1].cy) < 0.25;
+
+  const centerStats = measureBoxInSamples(rawSamples, {
+    x: 0.3,
+    y: 0.15,
+    width: 0.4,
+    height: 0.65,
+  });
+
+  const visionCornerFace = reliableVisionTracks
+    .filter((t) => t.isCorner)
+    .sort((a, b) => b.hits - a.hits)[0];
 
   const isMidZone =
     bestCornerZone?.zone.id === 'mid-left' || bestCornerZone?.zone.id === 'mid-right';
+  const hasCenteredFullFrameSpeaker = activeGlobalFaces.some(
+    (f) => f.cx >= 0.28 && f.cx <= 0.72
+  );
+  const centerHasStrongSpeaker =
+    hasCenteredFullFrameSpeaker ||
+    (!hasNeuralData &&
+      centerStats.avgSkin >= 0.055 &&
+      heuristicFullFrameFaces.length === 1 &&
+      heuristicFullFrameFaces[0].cx >= 0.28 &&
+      heuristicFullFrameFaces[0].cx <= 0.72);
+
   const heuristicCornerSupported = Boolean(
     bestCornerZone &&
-      bestCornerZone.score >= 0.42 &&
-      bestCornerZone.skinPersistence >= 0.35 &&
-      // Reject symmetric studio podcasts/interviews unless there is a clear PIP border + external content activity.
+      bestCornerZone.score >= 0.46 &&
+      bestCornerZone.skinPersistence >= 0.4 &&
+      bestCornerZone.avgBorderVal >= (isMidZone ? 24 : 18) &&
+      bestCornerZone.avgLBorderRatio >= 0.28 &&
+      bestCornerZone.outsideMotion >= (isMidZone ? 2.5 : 1.5) &&
+      !centerHasStrongSpeaker &&
+      !(hasNeuralData && fullFrameVision.length >= 1) &&
       (!twoSymmetricSpeakersLikely ||
-        (bestCornerZone.avgBorderVal >= 22 && bestCornerZone.outsideMotion >= 2.0)) &&
-      // Mid-left / mid-right zones often overlap seated speakers; require real border or external gameplay motion.
-      (!isMidZone || bestCornerZone.avgBorderVal >= 14 || bestCornerZone.outsideMotion >= 1.2)
+        (bestCornerZone.avgBorderVal >= 26 && bestCornerZone.outsideMotion >= 2.5))
   );
 
   let hasWebcam = false;
@@ -820,14 +1560,26 @@ export async function analyzeForSmartLayout(
     webcamConfidence = 0.95;
     webcamBox = {
       ...userCameraBox,
-      faceCx: Number(clamp(camStats.skinCx, userCameraBox.x + 0.03, userCameraBox.x + userCameraBox.width - 0.03).toFixed(3)),
-      faceCy: Number(clamp(camStats.skinCy, userCameraBox.y + 0.03, userCameraBox.y + userCameraBox.height - 0.03).toFixed(3)),
+      faceCx: Number(
+        clamp(
+          camStats.skinCx,
+          userCameraBox.x + userCameraBox.width * 0.35,
+          userCameraBox.x + userCameraBox.width * 0.65
+        ).toFixed(3)
+      ),
+      faceCy: Number(
+        clamp(
+          camStats.skinCy,
+          userCameraBox.y + userCameraBox.height * 0.35,
+          userCameraBox.y + userCameraBox.height * 0.55
+        ).toFixed(3)
+      ),
       faceHeight: Number(camStats.skinHeight.toFixed(3)),
       zoom: 1,
     };
   } else if (visionCornerFace && !twoSymmetricSpeakersLikely) {
     hasWebcam = true;
-    webcamConfidence = Number(clamp(visionCornerFace.hits / 10, 0.68, 0.98).toFixed(2));
+    webcamConfidence = Number(clamp(visionCornerFace.maxScore, 0.68, 0.98).toFixed(2));
     const boxW = clamp(visionCornerFace.w * 2.4, 0.22, 0.38);
     const boxH = clamp(visionCornerFace.h * 2.4, 0.25, 0.44);
     const bx = clamp(visionCornerFace.cx - boxW / 2, 0, 1 - boxW);
@@ -872,12 +1624,20 @@ export async function analyzeForSmartLayout(
     cy: Number(t.cy.toFixed(3)),
     width: Number(t.w.toFixed(3)),
     height: Number(t.h.toFixed(3)),
-    persistence: Number(clamp(t.hits / 8, 0.4, 0.98).toFixed(2)),
+    persistence: Number(clamp(t.hits / 3, 0.6, 0.98).toFixed(2)),
     isCornerOverlay: false,
   }));
 
-  if (!faces.length && !hasWebcam) {
-    faces = heuristicFullFrameFaces;
+  if (!hasNeuralData && !faces.length && !hasWebcam) {
+    faces = heuristicFullFrameFaces.map(({ id, cx, cy, width, height, persistence, isCornerOverlay }) => ({
+      id,
+      cx,
+      cy,
+      width,
+      height,
+      persistence,
+      isCornerOverlay,
+    }));
   }
   if (hasWebcam && !faces.some((f) => f.isCornerOverlay)) {
     faces.unshift({
@@ -904,8 +1664,8 @@ export async function analyzeForSmartLayout(
     ? Math.max(1, diarizedSpeakers.size)
     : Math.max(nonCornerFaces.length, diarizedSpeakers.size, clipSegments.length > 0 ? 1 : 0);
 
-  // 5. Non-Speaker Content / Screen / Presentation / Object ROI Detection.
-  const speakerBoxes = nonCornerFaces.map((f) => ({
+  // 5. Global & Per-Shot Segmentation (so cuts between 1-cam, 2-cam, and screenshare get analyzed accurately).
+  const speakerBoxesGlobal = nonCornerFaces.map((f) => ({
     x: clamp(f.cx - 0.16, 0, 0.8),
     y: clamp(f.cy - 0.24, 0, 0.7),
     width: 0.32,
@@ -913,16 +1673,300 @@ export async function analyzeForSmartLayout(
   }));
   const contentAnalysis = detectNonSpeakerContentRegion(
     rawSamples,
-    speakerBoxes,
+    speakerBoxesGlobal,
     hasWebcam ? webcamBox : undefined
   );
 
+  // Attach smooth per-frame tracking to each neural face by matching nearby heuristic tracks.
+  const attachSmoothTracking = (
+    neuralFaces: Array<{ id: string; cx: number; cy: number; width: number; height: number; persistence: number }>,
+    hTracks: TrackedHeadCluster[]
+  ): ShotFaceTrack[] =>
+    neuralFaces.map((nf) => {
+      const matched = hTracks.find((ht) => Math.hypot(ht.cx - nf.cx, ht.cy - nf.cy) < 0.18);
+      if (!matched) {
+        return { ...nf, isCornerOverlay: false };
+      }
+      const shiftedPerFrame = new Map<number, { cx: number; cy: number; height: number }>();
+      for (const [idx, pos] of matched.perFrame.entries()) {
+        shiftedPerFrame.set(idx, {
+          cx: clamp(nf.cx + (pos.cx - matched.cx), 0.04, 0.96),
+          cy: clamp(nf.cy + (pos.cy - matched.cy), 0.06, 0.94),
+          height: clamp(nf.height, 0.1, 0.36),
+        });
+      }
+      return {
+        ...nf,
+        isCornerOverlay: false,
+        perFrame: shiftedPerFrame,
+      };
+    });
+
+  // Build shot boundaries from scene cuts in rawSamples.
+  type ShotFaceTrack = AnalyzedFaceCluster & {
+    perFrame?: Map<number, { cx: number; cy: number; height: number }>;
+  };
+  interface ShotAnalysisInfo {
+    startSampleIdx: number;
+    endSampleIdx: number;
+    midRelTime: number;
+    faces: ShotFaceTrack[];
+    content: ReturnType<typeof detectNonSpeakerContentRegion>;
+    wideTextDocScore: number;
+    wideTextSpan: number;
+    wideTextExceedsVertical: boolean;
+    isObjectDemo: boolean;
+    geminiInsight?: GeminiShotVisionInsight;
+  }
+  const shots: ShotAnalysisInfo[] = [];
+  if (rawSamples.length > 0) {
+    for (let k = 0; k < shotBoundaries.length; k++) {
+      const s0 = shotBoundaries[k].s0;
+      const s1 = shotBoundaries[k].s1;
+      const shotSamples = rawSamples.slice(s0, s1);
+      const shotT0 = shotSamples[0]?.t ?? 0;
+      const shotT1 = (shotSamples[shotSamples.length - 1]?.t ?? shotT0) + sampleIntervalSec;
+      const midRelTime = Number(((shotT0 + shotT1) * 0.5).toFixed(2));
+
+      const shotHeuristicTracks =
+        shotBoundaries.length === 1
+          ? heuristicFullFrameFaces
+          : detectFullFrameFaceTracksHeuristic(shotSamples);
+
+      let shotFaces: ShotFaceTrack[] = [];
+      const shotWasNeuralSampled = neuralSampledRelTimes.some(
+        (nt) => nt >= shotT0 - 0.35 && nt <= shotT1 + 0.35
+      );
+
+      if (hasNeuralData && !hasWebcam) {
+        // Cluster neural samples falling inside this shot and consolidate overlapping/zoom-shifted duplicates
+        const shotTracks: Array<{
+          cx: number;
+          cy: number;
+          w: number;
+          h: number;
+          hits: number;
+          maxScore: number;
+        }> = [];
+        for (const tr of reliableVisionTracks) {
+          if (tr.isCorner) continue;
+          const shotSp = tr.samples.filter(
+            (sp) => sp.t >= shotT0 - 0.35 && sp.t <= shotT1 + 0.35
+          );
+          if (!shotSp.length) continue;
+          const avgCx = shotSp.reduce((acc, p) => acc + p.cx, 0) / shotSp.length;
+          const avgCy = shotSp.reduce((acc, p) => acc + p.cy, 0) / shotSp.length;
+          const avgW = shotSp.reduce((acc, p) => acc + p.w, 0) / shotSp.length;
+          const avgH = shotSp.reduce((acc, p) => acc + p.h, 0) / shotSp.length;
+          const maxScore = Math.max(...shotSp.map((p) => p.score));
+          if (shotSp.length >= 2 || maxScore >= 0.55 || shotBoundaries.length === 1) {
+            shotTracks.push({
+              cx: avgCx,
+              cy: avgCy,
+              w: avgW,
+              h: avgH,
+              hits: shotSp.length,
+              maxScore,
+            });
+          }
+        }
+        const shotHasSeam =
+          shotSamples.filter((s) => s.hasHorizontalSplitSeam || s.hasVerticalSplitSeam).length /
+            Math.max(1, shotSamples.length) >=
+          0.4;
+        const consolidatedTracks = consolidateShotFaceDetections(
+          shotTracks.map((tr) => ({
+            cx: tr.cx,
+            cy: tr.cy,
+            width: tr.w,
+            height: tr.h,
+            score: tr.maxScore,
+          })),
+          shotHasSeam
+        );
+        consolidatedTracks.sort((a, b) =>
+          Math.abs(a.cy - b.cy) < 0.22 ? a.cx - b.cx : a.cy - b.cy
+        );
+        const rawShotNeural = consolidatedTracks.slice(0, 4).map((tr, idx) => ({
+          id: `person-${idx + 1}`,
+          cx: Number(tr.cx.toFixed(3)),
+          cy: Number(tr.cy.toFixed(3)),
+          width: Number(tr.width.toFixed(3)),
+          height: Number(tr.height.toFixed(3)),
+          persistence: Number(clamp(tr.score, 0.6, 0.98).toFixed(2)),
+        }));
+        shotFaces = attachSmoothTracking(rawShotNeural, shotHeuristicTracks);
+      }
+
+      if (!hasNeuralData && !hasWebcam) {
+        shotFaces = shotHeuristicTracks;
+      }
+
+      // On real videos where neural detection ran, never invent multi-face splits from warm props/lamps/mics!
+      const effectiveShotFaces: ShotFaceTrack[] =
+        shotFaces.length > 0
+          ? shotFaces
+          : hasNeuralData && shotWasNeuralSampled
+            ? []
+            : hasNeuralData && !shotWasNeuralSampled
+              ? nonCornerFaces.slice(0, 1)
+              : !hasNeuralData && shotSamples.length < 2
+                ? heuristicFullFrameFaces.length
+                  ? heuristicFullFrameFaces
+                  : nonCornerFaces
+                : [];
+
+      const shotSpeakerBoxes = effectiveShotFaces.map((f) => ({
+        x: clamp(f.cx - 0.16, 0, 0.8),
+        y: clamp(f.cy - 0.24, 0, 0.7),
+        width: 0.32,
+        height: 0.65,
+      }));
+      const shotContent =
+        cutIndices.length > 1
+          ? detectNonSpeakerContentRegion(
+              shotSamples,
+              shotSpeakerBoxes,
+              hasWebcam ? webcamBox : undefined
+            )
+          : contentAnalysis;
+
+      const avgDocScore =
+        shotSamples.reduce((acc, s) => acc + s.wideText.documentScore, 0) /
+        Math.max(1, shotSamples.length);
+      const maxSpan = shotSamples.reduce(
+        (mx, s) => Math.max(mx, s.wideText.horizontalContentSpan),
+        0
+      );
+      const wideExceedsRatio =
+        shotSamples.filter((s) => s.wideText.wideContentExceedsVertical).length /
+        Math.max(1, shotSamples.length);
+
+      const leftBand = measureBoxInSamples(shotSamples, {
+        x: 0.02,
+        y: 0.26,
+        width: 0.26,
+        height: 0.56,
+      });
+      const rightBand = measureBoxInSamples(shotSamples, {
+        x: 0.72,
+        y: 0.26,
+        width: 0.26,
+        height: 0.56,
+      });
+      const outBand = measureBoxInSamples(shotSamples, {
+        x: 0.1,
+        y: 0.1,
+        width: 0.8,
+        height: 0.8,
+      });
+      const avgWideMetrics = shotSamples[Math.floor(shotSamples.length / 2)]?.wideText ?? {
+        wideTextDensity: 0,
+        wideContentExceedsVertical: false,
+        horizontalContentSpan: 0,
+        documentScore: 0,
+        cleanBackdropRatio: 0,
+      };
+      const objEval = evaluateObjectDemoSignal({
+        frameMetrics: avgWideMetrics,
+        faces: effectiveShotFaces,
+        outsideMotion: outBand.avgMotion,
+        outsideEdge: outBand.avgEdge,
+        leftBandEdge: leftBand.avgEdge,
+        leftBandMotion: leftBand.avgMotion,
+        rightBandEdge: rightBand.avgEdge,
+        rightBandMotion: rightBand.avgMotion,
+        leftBandSkin: leftBand.avgSkin,
+        rightBandSkin: rightBand.avgSkin,
+      });
+
+      shots.push({
+        startSampleIdx: s0,
+        endSampleIdx: s1,
+        midRelTime,
+        faces: effectiveShotFaces,
+        content: shotContent,
+        wideTextDocScore: Number(avgDocScore.toFixed(3)),
+        wideTextSpan: Number(maxSpan.toFixed(3)),
+        wideTextExceedsVertical: wideExceedsRatio >= 0.45 && effectiveShotFaces.length === 0,
+        isObjectDemo: objEval.isObjectDemo,
+      });
+    }
+  }
+
+  // 5b. Optional Gemini Vision semantic enrichment (only when GEMINI_API_KEY is configured on real videos)
+  let geminiVisionUsed = false;
+  if (process.env.GEMINI_API_KEY?.trim() && !isSyntheticFlatVideo && shots.length > 0) {
+    const candidateTimes = shots
+      .filter(
+        (sh) =>
+          sh.faces.length === 0 ||
+          sh.wideTextExceedsVertical ||
+          sh.isObjectDemo ||
+          sh.faces.length >= 2 ||
+          shots.length <= 4
+      )
+      .slice(0, 5)
+      .map((sh) => sh.midRelTime);
+
+    if (candidateTimes.length > 0) {
+      const insights = await analyzeKeyframesWithGeminiVision({
+        mediaPath,
+        startTime,
+        timestampsRel: candidateTimes,
+      });
+      if (insights.length > 0) {
+        geminiVisionUsed = true;
+        for (const ins of insights) {
+          const matchedShot = shots.reduce<ShotAnalysisInfo | null>((best, sh) => {
+            if (!best) return sh;
+            return Math.abs(sh.midRelTime - ins.timestampSec) <
+              Math.abs(best.midRelTime - ins.timestampSec)
+              ? sh
+              : best;
+          }, null);
+          if (matchedShot) {
+            matchedShot.geminiInsight = ins;
+            if (ins.distinctSpeakersVisible > 0 && matchedShot.faces.length > ins.distinctSpeakersVisible) {
+              matchedShot.faces = matchedShot.faces.slice(0, ins.distinctSpeakersVisible);
+            }
+            if (ins.hasReadableWideText || ins.requires16x9Fit) {
+              matchedShot.wideTextExceedsVertical = true;
+            }
+            if (ins.personShowingObject) {
+              matchedShot.isObjectDemo = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
   const webcamMetrics = hasWebcam ? measureBoxInSamples(rawSamples, webcamBox) : null;
 
-  // 6. Build 0.5s-1.0s Multimodal Windows with VAD, Active Speaker Correlation & Silence Streak.
+  // 6. Build 0.5s-1.0s Multimodal Windows with VAD, Active Speaker Correlation & Shot Context.
   const windowCount = Math.max(1, Math.ceil(durationSec / sampleIntervalSec));
   const windows: SmartLayoutAnalysisWindow[] = [];
   let silenceStreakSec = 0;
+  let soloSpeakerStreakSec = 0;
+  let lastSoloSpeakerId: string | undefined;
+
+  const resolveSmoothedLocalFace = (
+    face: ShotFaceTrack,
+    localIdx: number
+  ): { cx: number; cy: number; height: number } | undefined => {
+    if (!face.perFrame || face.perFrame.size === 0) return undefined;
+    const pts: Array<{ cx: number; cy: number; height: number }> = [];
+    for (const offset of [-1, 0, 1]) {
+      const p = face.perFrame.get(localIdx + offset);
+      if (p) pts.push(p);
+    }
+    if (!pts.length) return undefined;
+    const avgCx = pts.reduce((acc, p) => acc + p.cx, 0) / pts.length;
+    const avgCy = pts.reduce((acc, p) => acc + p.cy, 0) / pts.length;
+    const avgH = pts.reduce((acc, p) => acc + p.height, 0) / pts.length;
+    return { cx: avgCx, cy: avgCy, height: avgH };
+  };
 
   for (let w = 0; w < windowCount; w++) {
     const winStart = Number((w * sampleIntervalSec).toFixed(2));
@@ -935,6 +1979,31 @@ export async function analyzeForSmartLayout(
       Math.round((winStart / Math.max(0.5, durationSec)) * Math.max(0, rawSamples.length - 1))
     );
     const frame = rawSamples[sampleIdx];
+    const shotInfo =
+      shots.find((sh) => sampleIdx >= sh.startSampleIdx && sampleIdx < sh.endSampleIdx) ??
+      shots[0];
+    const localSampleIdx = shotInfo ? sampleIdx - shotInfo.startSampleIdx : sampleIdx;
+    const shotFaces = shotInfo ? shotInfo.faces : nonCornerFaces;
+    const shotContent = shotInfo?.content ?? contentAnalysis;
+
+    const resolvedShotFaces = shotFaces.map((f) => {
+      const local = resolveSmoothedLocalFace(f, localSampleIdx);
+      return {
+        cluster: f,
+        local,
+        cx: local ? local.cx : f.cx,
+        cy: local ? local.cy : f.cy,
+        roi: buildPersonRoiFromCluster(f, local),
+      };
+    });
+
+    const shotSpeakerBoxes = resolvedShotFaces.map((rf) => ({
+      x: clamp(rf.cx - 0.16, 0, 0.8),
+      y: clamp(rf.cy - 0.24, 0, 0.7),
+      width: 0.32,
+      height: 0.65,
+    }));
+
     const audioSecIdx = Math.min(
       Math.max(0, audio.events.length - 1),
       Math.floor((winStart + winEnd) / 2)
@@ -961,7 +2030,7 @@ export async function analyzeForSmartLayout(
       silenceStreakSec = 0;
     }
 
-    // Gameplay / outside-webcam motion & spatial focus centroid.
+    // Gameplay / outside-speaker motion & spatial focus centroid.
     let outsideMotionSum = 0;
     let outsideCount = 0;
     let weightedFx = 0;
@@ -990,7 +2059,7 @@ export async function analyzeForSmartLayout(
           contentHighEdgeSum += e;
           outsideCount++;
 
-          const inSpeaker = speakerBoxes.some(
+          const inSpeaker = shotSpeakerBoxes.some(
             (b) => cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height
           );
           if (!inSpeaker) {
@@ -1020,7 +2089,7 @@ export async function analyzeForSmartLayout(
     );
 
     const isSceneCut = Boolean(
-      frame && (frame.sceneCutScore >= 42 || frame.avgLumaDelta >= 15)
+      frame && (frame.sceneCutScore >= 36 || frame.avgLumaDelta >= 13)
     );
 
     // Determine active speaker IDs via transcript diarization first, else visual motion correlation.
@@ -1034,37 +2103,33 @@ export async function analyzeForSmartLayout(
       ),
     ];
 
-    if (segSpeakers.length > 0 && nonCornerFaces.length >= 2) {
+    if (segSpeakers.length > 0 && resolvedShotFaces.length >= 2) {
       const sortedSpeakers = [...diarizedSpeakers];
       activeSpeakerIds = segSpeakers
         .map((sp) => {
           const sIdx = sortedSpeakers.indexOf(sp);
-          return nonCornerFaces[Math.min(nonCornerFaces.length - 1, Math.max(0, sIdx))]?.id;
+          return resolvedShotFaces[Math.min(resolvedShotFaces.length - 1, Math.max(0, sIdx))]?.cluster.id;
         })
         .filter((id): id is string => Boolean(id));
-    } else if (nonCornerFaces.length >= 2 && speechActive && frame) {
-      // Compare motion in left vs right face ROI to identify active speaker.
-      const f1 = nonCornerFaces[0];
-      const f2 = nonCornerFaces[1];
-      const m1 = measureBoxInSamples([frame], {
-        x: clamp(f1.cx - 0.12, 0, 0.8),
-        y: clamp(f1.cy - 0.18, 0, 0.7),
-        width: 0.24,
-        height: 0.36,
-      }).avgMotion;
-      const m2 = measureBoxInSamples([frame], {
-        x: clamp(f2.cx - 0.12, 0, 0.8),
-        y: clamp(f2.cy - 0.18, 0, 0.7),
-        width: 0.24,
-        height: 0.36,
-      }).avgMotion;
-      if (Math.abs(m1 - m2) < 1.2) {
-        activeSpeakerIds = [f1.id, f2.id];
-      } else {
-        activeSpeakerIds = [m1 > m2 ? f1.id : f2.id];
+    } else if (resolvedShotFaces.length >= 2 && speechActive && frame) {
+      // Compare motion across up to 4 face ROIs to identify active speaker(s).
+      const motions = resolvedShotFaces.map((rf) => ({
+        id: rf.cluster.id,
+        motion: measureBoxInSamples([frame], {
+          x: clamp(rf.cx - 0.12, 0, 0.8),
+          y: clamp(rf.cy - 0.18, 0, 0.7),
+          width: 0.24,
+          height: 0.36,
+        }).avgMotion,
+      }));
+      motions.sort((a, b) => b.motion - a.motion);
+      if (motions.length >= 2 && Math.abs(motions[0].motion - motions[1].motion) < 1.2) {
+        activeSpeakerIds = motions.map((m) => m.id);
+      } else if (motions.length >= 1) {
+        activeSpeakerIds = [motions[0].id];
       }
-    } else if (nonCornerFaces.length >= 1 && speechActive) {
-      activeSpeakerIds = [nonCornerFaces[0].id];
+    } else if (resolvedShotFaces.length >= 1 && speechActive) {
+      activeSpeakerIds = [resolvedShotFaces[0].cluster.id];
     } else if (hasWebcam && speechActive) {
       activeSpeakerIds = ['webcam-1'];
     }
@@ -1074,7 +2139,7 @@ export async function analyzeForSmartLayout(
 
     // For gaming + corner webcam, compute a gameplay content crop avoiding the webcam corner horizontally when possible.
     let windowContentRegion: SmartLayoutRegionAdjustment = {
-      ...contentAnalysis.region,
+      ...shotContent.region,
     };
     if (hasWebcam) {
       const camCenterX = webcamBox.x + webcamBox.width * 0.5;
@@ -1089,74 +2154,157 @@ export async function analyzeForSmartLayout(
       };
     }
 
-    const p1Cluster = nonCornerFaces[0];
-    const p2Cluster = nonCornerFaces[1];
+    const person1 = hasWebcam ? webcamBox : resolvedShotFaces[0]?.roi;
+    const person2 = resolvedShotFaces[1]?.roi;
+    const person3 = resolvedShotFaces[2]?.roi;
+    const person4 = resolvedShotFaces[3]?.roi;
 
-    const person1: SmartLayoutRegionAdjustment | undefined = hasWebcam
-      ? webcamBox
-      : p1Cluster
-        ? {
-            x: Number(clamp(p1Cluster.cx - 0.2, 0, 0.6).toFixed(3)),
-            y: Number(clamp(p1Cluster.cy - 0.32, 0, 0.4).toFixed(3)),
-            width: 0.4,
-            height: 0.85,
-            faceCx: p1Cluster.cx,
-            faceCy: p1Cluster.cy,
-            faceHeight: p1Cluster.height,
-          }
-        : undefined;
+    const visibleFaceCount = hasWebcam ? Math.max(1, resolvedShotFaces.length) : resolvedShotFaces.length;
 
-    const person2: SmartLayoutRegionAdjustment | undefined = p2Cluster
-      ? {
-          x: Number(clamp(p2Cluster.cx - 0.2, 0, 0.6).toFixed(3)),
-          y: Number(clamp(p2Cluster.cy - 0.32, 0, 0.4).toFixed(3)),
-          width: 0.4,
-          height: 0.85,
-          faceCx: p2Cluster.cx,
-          faceCy: p2Cluster.cy,
-          faceHeight: p2Cluster.height,
-        }
-      : undefined;
+    // Track extended solo monologue duration across 2-3 person scenes (>4s rule)
+    if (
+      (visibleFaceCount === 2 || visibleFaceCount === 3) &&
+      speechActive &&
+      activeSpeakerIds.length === 1
+    ) {
+      if (lastSoloSpeakerId === activeSpeakerIds[0]) {
+        soloSpeakerStreakSec = Number((soloSpeakerStreakSec + winDur).toFixed(2));
+      } else {
+        lastSoloSpeakerId = activeSpeakerIds[0];
+        soloSpeakerStreakSec = winDur;
+      }
+    } else {
+      soloSpeakerStreakSec = 0;
+      lastSoloSpeakerId = undefined;
+    }
+
+    const gemini = shotInfo?.geminiInsight;
+    const wideTextScore = Math.max(
+      shotInfo?.wideTextDocScore ?? 0,
+      frame?.wideText.documentScore ?? 0
+    );
+    const isObjectDemo = Boolean(shotInfo?.isObjectDemo || gemini?.personShowingObject);
+    const hasDemonstration = Boolean(
+      gemini?.hasScreenShare ||
+        (shotContent.hasContentRegion &&
+          (shotContent.contentScore >= 0.42 || contentActivityScore >= 18))
+    );
+    const requiresWideFit = Boolean(
+      gemini?.requires16x9Fit ||
+        gemini?.hasReadableWideText ||
+        shotInfo?.wideTextExceedsVertical ||
+        frame?.wideText.wideContentExceedsVertical ||
+        isObjectDemo
+    );
+
+    const sceneClass = classifyWindowScene({
+      hasWebcam,
+      visibleFaceCount,
+      activeSpeakerIds,
+      speechActive,
+      soloSpeakerStreakSec,
+      hasDemonstration,
+      requiresWideFit,
+      isObjectDemo,
+      gameplayMotion,
+      wideTextDensity: frame?.wideText.wideTextDensity ?? 0,
+    });
 
     windows.push({
       start: winStart,
       end: winEnd,
+      sceneClass,
       speechActive,
       activeSpeakerIds,
+      visibleFaceCount,
       audioEnergy,
       silenceStreakSec,
+      soloSpeakerStreakSec,
       webcamMotion,
       streamerReactionScore,
       gameplayMotion,
       contentActivityScore,
       contentImportanceScore,
-      hasDemonstration: contentAnalysis.hasContentRegion && contentActivityScore >= 18,
+      wideTextScore: Number(wideTextScore.toFixed(2)),
+      requiresWideFit,
+      isObjectDemo,
+      hasDemonstration,
       isSceneCut,
       person1,
       person2,
+      person3,
+      person4,
       contentRegion: windowContentRegion,
+      ...(gemini?.reasonPtBr ? { geminiReason: gemini.reasonPtBr } : {}),
     });
   }
 
-  // 7. Recommend overall scenario using combined multimodal cues (never face count alone).
-  let recommendedScenario: SmartLayoutPreset = 'single_speaker';
+  // 7. Recommend overall scenario & dominant scene class using classified windows.
+  const sceneCounts = new Map<SmartLayoutSceneClass, number>();
+  for (const w of windows) {
+    if (w.sceneClass) {
+      sceneCounts.set(w.sceneClass, (sceneCounts.get(w.sceneClass) ?? 0) + 1);
+    }
+  }
+  const dominantSceneClass =
+    [...sceneCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'A_solo_speaker';
+
+  const observedCounts = windows.map((w) => w.visibleFaceCount ?? 0);
+  const twoPlusRatio = observedCounts.filter((c) => c >= 2).length / Math.max(1, observedCounts.length);
+  const threePlusRatio = observedCounts.filter((c) => c >= 3).length / Math.max(1, observedCounts.length);
+  const fourPlusRatio = observedCounts.filter((c) => c >= 4).length / Math.max(1, observedCounts.length);
+
+  const hasWindowFaceData = windows.some((w) => typeof w.visibleFaceCount === 'number');
+  const dominantMaxFaces = hasWindowFaceData
+    ? fourPlusRatio >= 0.25
+      ? 4
+      : threePlusRatio >= 0.25
+        ? 3
+        : twoPlusRatio >= 0.25
+          ? 2
+          : observedCounts.some((c) => c >= 1)
+            ? 1
+            : 0
+    : nonCornerFaces.length >= 4
+      ? 4
+      : nonCornerFaces.length === 3
+        ? 3
+        : nonCornerFaces.length === 2
+          ? 2
+          : nonCornerFaces.length === 1
+            ? 1
+            : 0;
+
+  const demoRatio =
+    windows.filter((w) => w.hasDemonstration).length / Math.max(1, windows.length);
+  const hasMeaningfulDemo = contentAnalysis.hasContentRegion || demoRatio >= 0.3;
+  const textOrWideContentDetected = windows.some((w) => Boolean(w.requiresWideFit));
+  const objectDemoDetected = windows.some((w) => Boolean(w.isObjectDemo));
+
+  let recommendedScenario: SmartLayoutPreset = mapSceneClassToPreset(
+    dominantSceneClass,
+    hasWebcam
+  );
   if (hasWebcam) {
     const avgGpMotion =
       windows.reduce((s, w) => s + w.gameplayMotion, 0) / Math.max(1, windows.length);
     const hasVaryingIntensity =
       windows.some((w) => w.streamerReactionScore >= 65 && w.gameplayMotion < 28) ||
       windows.some((w) => w.silenceStreakSec >= 3.2 && w.gameplayMotion >= 42);
-    recommendedScenario = hasVaryingIntensity || avgGpMotion >= 28 ? 'smart_gaming_switch' : 'webcam_gameplay';
-  } else if (nonCornerFaces.length >= 2 || speakerCount >= 2) {
-    recommendedScenario = contentAnalysis.hasContentRegion
-      ? 'two_speakers_content'
-      : 'two_speakers';
-  } else if (nonCornerFaces.length === 1) {
-    recommendedScenario = contentAnalysis.hasContentRegion
-      ? 'speaker_content'
-      : 'single_speaker';
-  } else if (contentAnalysis.hasContentRegion) {
-    recommendedScenario = 'webcam_gameplay'; // pure visual/screen focus will resolve to gameplay_full
+    recommendedScenario =
+      hasVaryingIntensity || avgGpMotion >= 28 ? 'smart_gaming_switch' : 'webcam_gameplay';
+  } else if (dominantMaxFaces >= 4) {
+    recommendedScenario = 'four_speakers';
+  } else if (dominantMaxFaces === 3) {
+    recommendedScenario = 'three_speakers';
+  } else if (dominantMaxFaces === 2 && dominantSceneClass === 'B_two_dialogue') {
+    recommendedScenario = hasMeaningfulDemo ? 'two_speakers_content' : 'two_speakers';
+  } else if (dominantSceneClass === 'H_presentation_text' || dominantSceneClass === 'G_object_demo') {
+    recommendedScenario = 'fit';
+  } else if (dominantMaxFaces === 1) {
+    recommendedScenario = hasMeaningfulDemo ? 'speaker_content' : 'single_speaker';
+  } else if (hasMeaningfulDemo) {
+    recommendedScenario = 'fit';
   }
 
   return {
@@ -1168,10 +2316,14 @@ export async function analyzeForSmartLayout(
     webcamConfidence,
     webcamBox,
     faces,
-    speakerCount,
-    hasContentRegion: contentAnalysis.hasContentRegion,
+    speakerCount: Math.max(speakerCount, dominantMaxFaces),
+    hasContentRegion: hasMeaningfulDemo,
     contentRegion: contentAnalysis.region,
     usedVisionWorker,
+    geminiVisionUsed,
+    textOrWideContentDetected,
+    objectDemoDetected,
+    dominantSceneClass,
     recommendedScenario,
     windows,
   };

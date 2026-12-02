@@ -77,10 +77,13 @@ export async function suggestSmartLayout(
 
   return composeSmartLayout(analysis, {
     preset: options.preset ?? 'auto',
+    targetAspectRatio: options.targetAspectRatio,
+    allowedAiLayouts: options.allowedAiLayouts,
+    fitCropRatio: options.fitCropRatio,
     webcamRatio: options.webcamRatio ?? 0.4,
     speakerTopRatio: options.speakerTopRatio,
     transitionDurationSec: options.transitionDurationSec ?? 0.35,
-    minDwellSec: options.minDwellSec ?? 3.0,
+    minDwellSec: options.minDwellSec ?? 2.0,
     hysteresisMargin: options.hysteresisMargin ?? 0.15,
     primaryFocus: options.primaryFocus ?? 'auto',
     manualOverrides: options.manualOverrides,

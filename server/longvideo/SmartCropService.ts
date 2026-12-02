@@ -1,9 +1,13 @@
+import { suggestSmartLayout } from '../smartLayout.ts';
 import type {
+  AiAvailableLayoutId,
   AspectRatio,
+  FitLayoutCropRatio,
   FramingMode,
   SmartCropMode,
   SmartLayoutConfig,
   SmartLayoutInterval,
+  SmartLayoutPreset,
   SplitScreenConfig,
   TranscriptSegment,
 } from '../types.ts';
@@ -117,7 +121,7 @@ function buildSplitConfigFromFaces(
       offsetY: 0,
       zoom: 1,
       keyframes: [
-        { t: 0, x: f1.cx, y: Math.min(0.85, f1.cy + f1.height * 0.12), faceHeight: Math.max(0.16, f1.height) },
+        { t: 0, x: f1.cx, y: clamp01(f1.cy), faceHeight: Math.min(0.36, Math.max(0.14, f1.height)) },
       ],
     },
     bottom: {
@@ -125,7 +129,7 @@ function buildSplitConfigFromFaces(
       offsetY: 0,
       zoom: 1,
       keyframes: [
-        { t: 0, x: f2.cx, y: Math.min(0.85, f2.cy + f2.height * 0.12), faceHeight: Math.max(0.16, f2.height) },
+        { t: 0, x: f2.cx, y: clamp01(f2.cy), faceHeight: Math.min(0.36, Math.max(0.14, f2.height)) },
       ],
     },
     swapPositions: false,
@@ -182,20 +186,21 @@ export function resolveSmartCropPlan(params: {
       }
     : { x: 0.36, y: 0.18, width: 0.28, height: 0.45 };
 
-  // 1. Single Speaker: lock vertical 9:16 focus smoothly onto main speaker (never cut face)
+  // 1. Single Speaker: lock focus smoothly onto main speaker (never cut face)
   if (mode === 'single_speaker') {
     const focusX = primaryFace ? clamp01(primaryFace.cx) : 0.5;
     const focusY = primaryFace ? clamp01(primaryFace.cy) : 0.44;
     return {
       smartCropMode: 'single_speaker',
       framingMode: 'smart_layout',
-      aspectRatio: '9:16',
+      aspectRatio: fallbackAspectRatio,
       cropOffsetX: focusX,
       smartLayout: {
         enabled: true,
         preset: 'single_speaker',
+        targetAspectRatio: fallbackAspectRatio,
         webcamRatio: 0.4,
-        speakerTopRatio: 0.55,
+        speakerTopRatio: 0.5,
         transitionDurationSec: 0.35,
         minDwellSec: 3.0,
         hysteresisMargin: 0.15,
@@ -245,15 +250,16 @@ export function resolveSmartCropPlan(params: {
     return {
       smartCropMode: 'multiple_speakers',
       framingMode: nonCorner.length >= 2 ? 'smart_layout' : 'split_screen',
-      aspectRatio: '9:16',
+      aspectRatio: nonCorner.length >= 2 ? fallbackAspectRatio : '9:16',
       cropOffsetX: 0.5,
       splitScreen: splitFromFaces,
       smartLayout: nonCorner.length >= 2
         ? {
             enabled: true,
             preset: 'two_speakers',
+            targetAspectRatio: fallbackAspectRatio,
             webcamRatio: 0.4,
-            speakerTopRatio: 0.55,
+            speakerTopRatio: 0.5,
             transitionDurationSec: 0.35,
             minDwellSec: 3.0,
             hysteresisMargin: 0.15,
@@ -266,8 +272,8 @@ export function resolveSmartCropPlan(params: {
                 mode: 'two_speakers',
                 confidence: 0.88,
                 regions: {
-                  topRegion: { y: 0, height: 0.55 },
-                  bottomRegion: { y: 0.55, height: 0.45 },
+                  topRegion: { y: 0, height: 0.5 },
+                  bottomRegion: { y: 0.5, height: 0.5 },
                   person1: {
                     x: clamp01(f1.cx - 0.2),
                     y: clamp01(f1.cy - 0.32),
@@ -286,7 +292,7 @@ export function resolveSmartCropPlan(params: {
                     faceCy: f2.cy,
                     faceHeight: f2.height,
                   },
-                  splitRatioTop: 0.55,
+                  splitRatioTop: 0.5,
                 },
               },
             ],
@@ -300,9 +306,7 @@ export function resolveSmartCropPlan(params: {
 
   // 3. Active Speaker: dynamic speaker switching across turns, or alternating focus if no diarization turns
   if (mode === 'active_speaker') {
-    const clipSegs = segments.filter((s) => s.end > clipStart && s.start < clipEnd);
-    const hasDiarizationTurns = clipSegs.some((s) => s.speaker || (s.speakers?.length ?? 0) > 0);
-    if (hasDiarizationTurns || faceCount >= 2) {
+    if (faceCount >= 2) {
       const splitFromFaces = speakers ? buildSplitConfigFromFaces(speakers.faces) : undefined;
       return {
         smartCropMode: 'active_speaker',
@@ -370,7 +374,7 @@ export function resolveSmartCropPlan(params: {
     };
   }
 
-  if (speakerCount >= 2 && (faceCount >= 2 || segments.some((s) => s.speaker || s.speakers?.length))) {
+  if (speakerCount >= 2 && faceCount >= 2) {
     const splitFromFaces = speakers ? buildSplitConfigFromFaces(speakers.faces) : undefined;
     return {
       smartCropMode: 'smart_dynamic',
@@ -396,11 +400,12 @@ export function resolveSmartCropPlan(params: {
   return {
     smartCropMode: 'smart_dynamic',
     framingMode: 'smart_layout',
-    aspectRatio: '9:16',
+    aspectRatio: fallbackAspectRatio,
     cropOffsetX: primaryFace?.cx ?? 0.5,
     smartLayout: {
       enabled: true,
       preset: 'auto',
+      targetAspectRatio: fallbackAspectRatio,
       webcamRatio: 0.4,
       transitionDurationSec: 0.35,
       minDwellSec: 3.0,
@@ -412,4 +417,98 @@ export function resolveSmartCropPlan(params: {
       contentType: analysis?.understanding.contentType,
     },
   };
+}
+
+/**
+ * Full per-clip multimodal Smart Layout analysis (VAD, multi-face shot segmentation,
+ * screenshare/demo detection, corner PIP disambiguation, and allowedAiLayouts enforcement).
+ */
+export async function resolveSmartCropPlanWithAnalysis(params: {
+  mode: SmartCropMode;
+  analysis?: MultimodalLongVideoAnalysis;
+  mediaPath: string;
+  hasAudio?: boolean;
+  srcWidth?: number;
+  srcHeight?: number;
+  clipStart: number;
+  clipEnd: number;
+  segments?: TranscriptSegment[];
+  fallbackAspectRatio?: AspectRatio;
+  manualCropOffsetX?: number;
+  aiLayouts?: AiAvailableLayoutId[];
+  fitCropRatio?: FitLayoutCropRatio;
+}): Promise<ResolvedSmartCropPlan> {
+  const {
+    mode,
+    analysis,
+    mediaPath,
+    hasAudio = true,
+    srcWidth = 1920,
+    srcHeight = 1080,
+    clipStart,
+    clipEnd,
+    segments = [],
+    fallbackAspectRatio = '9:16',
+    manualCropOffsetX = 0.5,
+    aiLayouts,
+    fitCropRatio,
+  } = params;
+
+  if (mode === 'manual') {
+    return resolveSmartCropPlan({
+      mode,
+      analysis,
+      clipStart,
+      clipEnd,
+      segments,
+      fallbackAspectRatio,
+      manualCropOffsetX,
+    });
+  }
+
+  const presetMap: Record<Exclude<SmartCropMode, 'manual'>, SmartLayoutPreset> = {
+    single_speaker: 'single_speaker',
+    multiple_speakers: 'two_speakers',
+    active_speaker: 'auto',
+    smart_dynamic: 'auto',
+  };
+
+  try {
+    const smartLayout = await suggestSmartLayout(
+      mediaPath,
+      clipStart,
+      clipEnd,
+      segments,
+      undefined,
+      {
+        preset: presetMap[mode],
+        targetAspectRatio: fallbackAspectRatio,
+        allowedAiLayouts: aiLayouts,
+        fitCropRatio,
+        hasAudio,
+        srcWidth,
+        srcHeight,
+      }
+    );
+    if (analysis?.understanding.contentType) {
+      smartLayout.contentType = analysis.understanding.contentType;
+    }
+    return {
+      smartCropMode: mode,
+      framingMode: 'smart_layout',
+      aspectRatio: fallbackAspectRatio,
+      cropOffsetX: smartLayout.intervals[0]?.focus?.x ?? 0.5,
+      smartLayout,
+    };
+  } catch {
+    return resolveSmartCropPlan({
+      mode,
+      analysis,
+      clipStart,
+      clipEnd,
+      segments,
+      fallbackAspectRatio,
+      manualCropOffsetX,
+    });
+  }
 }

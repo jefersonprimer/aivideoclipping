@@ -23,7 +23,7 @@ import {
 import { detectHooksTimeline, type SecondHookSignal } from './HookDetectionService.ts';
 
 export interface MultimodalLongVideoAnalysis {
-  version: 1;
+  version: 2;
   mediaId: string;
   startTime: number;
   endTime: number;
@@ -62,7 +62,7 @@ export async function analyzeLongVideoContent(params: {
       const cached = JSON.parse(raw) as MultimodalLongVideoAnalysis;
       if (
         cached &&
-        cached.version === 1 &&
+        cached.version === 2 &&
         cached.audio?.events?.length &&
         cached.scene?.events?.length &&
         cached.hooks?.length
@@ -114,7 +114,7 @@ export async function analyzeLongVideoContent(params: {
   });
 
   const analysis: MultimodalLongVideoAnalysis = {
-    version: 1,
+    version: 2,
     mediaId: params.mediaId,
     startTime: params.startTime,
     endTime: params.endTime,

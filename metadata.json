@@ -2,5 +2,5 @@
   "name": "AI Video Clipper",
   "description": "Plataforma de edição e geração automática de cortes de vídeos com inteligência artificial.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["LOCAL_AI_PROVIDERS", "VIDEO_CLIP_PROCESSING"]
+  "majorCapabilities": ["LOCAL_AI_PROVIDERS", "VIDEO_CLIP_PROCESSING", "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

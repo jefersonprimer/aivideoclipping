@@ -9,6 +9,7 @@ import {
 import type { AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import { buildSmartLayoutFilterGraph } from './smartlayout/SmartLayoutRenderer.ts';
 import type {
+  AiAvailableLayoutId,
   AiEmojiConfig,
   AspectRatio,
   AutoColorConfig,
@@ -17,6 +18,7 @@ import type {
   AutoTransitionConfig,
   AutoZoomConfig,
   EnhancementOptions,
+  FitLayoutCropRatio,
   FramingMode,
   MotionGraphicsConfig,
   SplitScreenConfig,
@@ -288,6 +290,8 @@ export function getTargetDimensions(aspectRatio: AspectRatio): { width: number; 
   switch (aspectRatio) {
     case '9:16':
       return { width: 1080, height: 1920 };
+    case '4:5':
+      return { width: 1080, height: 1350 };
     case '1:1':
       return { width: 1080, height: 1080 };
     case '16:9':
@@ -333,9 +337,13 @@ export function generateAssContent(
       ? style.position === 'middle'
         ? 0
         : 260
-      : style.position === 'middle'
-        ? 0
-        : 90;
+      : aspectRatio === '4:5'
+        ? style.position === 'middle'
+          ? 0
+          : 150
+        : style.position === 'middle'
+          ? 0
+          : 90;
   const borderStyle = style.backgroundBox ? 3 : 1;
   const outlineWidth =
     typeof style.outlineWidth === 'number' && Number.isFinite(style.outlineWidth)
@@ -354,7 +362,11 @@ export function generateAssContent(
       ? Math.max(-2, Math.min(12, style.letterSpacing))
       : 0;
   const scaledFontSize =
-    aspectRatio === '9:16' ? style.fontSize : Math.round(style.fontSize * 0.85);
+    aspectRatio === '9:16'
+      ? style.fontSize
+      : aspectRatio === '4:5'
+        ? Math.round(style.fontSize * 0.92)
+        : Math.round(style.fontSize * 0.85);
 
   const clipDuration = Math.max(0.1, clipEnd - clipStart);
   const effectiveHook =
@@ -432,8 +444,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     const words = resolveSegmentWords(seg);
 
-    // Group words into compact 3-word lines for vertical readability (6 for landscape/square)
-    const chunkSize = aspectRatio === '9:16' ? 3 : 6;
+    // Group words into compact 3-word lines for vertical readability (4 for 4:5, 6 for landscape/square)
+    const chunkSize = aspectRatio === '9:16' ? 3 : aspectRatio === '4:5' ? 4 : 6;
     for (let i = 0; i < words.length; i += chunkSize) {
       const chunk = words.slice(i, i + chunkSize);
       if (chunk.length === 0) continue;
@@ -545,6 +557,8 @@ export interface RenderClipParams {
   aspectRatio: AspectRatio;
   cropOffsetX: number; // 0..1
   framingMode?: FramingMode;
+  selectedAiLayout?: AiAvailableLayoutId;
+  fitCropRatio?: FitLayoutCropRatio;
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
   adaptiveFraming?: AdaptiveFramingPlan;
@@ -1125,12 +1139,16 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   let renderedOutH = getTargetDimensions(aspectRatio).height;
 
   if (framingMode === 'smart_layout' && params.smartLayout?.enabled !== false) {
-    renderedOutW = 1080;
-    renderedOutH = 1920;
-    const config = params.smartLayout;
-    if (!config?.intervals.length) {
+    const baseConfig = params.smartLayout;
+    if (!baseConfig?.intervals.length) {
       throw new Error('Configure a câmera e gere a timeline do Smart Layout antes de renderizar.');
     }
+    const effectiveAspect = baseConfig.targetAspectRatio ?? aspectRatio;
+    const config = {
+      ...baseConfig,
+      targetAspectRatio: effectiveAspect,
+      fitCropRatio: baseConfig.fitCropRatio ?? params.fitCropRatio,
+    };
     const graph = buildSmartLayoutFilterGraph({
       config,
       vSourceLabel,
@@ -1143,6 +1161,8 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       keptIntervals,
       mapTime: mapSourceTimeToEditedTime,
     });
+    renderedOutW = graph.outWidth;
+    renderedOutH = graph.outHeight;
     const filters: string[] = [...graph.filters];
     const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
     const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
@@ -1150,13 +1170,13 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       ...buildPostVideoEffectsChain(
         graph.outLabel,
         postOutLabel,
-        1080,
-        1920,
+        renderedOutW,
+        renderedOutH,
         effectiveDuration,
         assPath,
         hasSubtitles,
         enhancements,
-        { ...hookCtx, aspectRatio: '9:16' },
+        { ...hookCtx, aspectRatio: effectiveAspect },
         { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode: 'smart_layout' }
       )
     );
@@ -1309,9 +1329,51 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       cropY = Math.round((srcHeight - cropH) / 2);
     }
 
+    let baseFilters: string[];
+    if (params.selectedAiLayout === 'fit') {
+      const innerRatioMap: Record<Exclude<FitLayoutCropRatio, 'original'>, number> = {
+        '16:9': 16 / 9,
+        '4:3': 4 / 3,
+        '1:1': 1,
+      };
+      const innerTargetRatio =
+        params.fitCropRatio && params.fitCropRatio !== 'original'
+          ? innerRatioMap[params.fitCropRatio]
+          : null;
+      let innerCropPrefix = '';
+      if (innerTargetRatio) {
+        let inW = srcWidth - (srcWidth % 2);
+        let inH = srcHeight - (srcHeight % 2);
+        if (srcRatio > innerTargetRatio) {
+          inH = srcHeight - (srcHeight % 2);
+          inW = Math.floor(inH * innerTargetRatio);
+          inW -= inW % 2;
+          inW = Math.min(inW, srcWidth - (srcWidth % 2));
+        } else {
+          inW = srcWidth - (srcWidth % 2);
+          inH = Math.floor(inW / innerTargetRatio);
+          inH -= inH % 2;
+          inH = Math.min(inH, srcHeight - (srcHeight % 2));
+        }
+        const clampedOffset = Math.max(0, Math.min(1, cropOffsetX));
+        const inX = Math.max(0, Math.round((srcWidth - inW) * clampedOffset));
+        const inY = Math.max(0, Math.round((srcHeight - inH) / 2));
+        innerCropPrefix = `crop=${inW}:${inH}:${inX}:${inY},`;
+      }
+      baseFilters = [
+        `${vSourceLabel}split=2[vfit_bg_src][vfit_fg_src]`,
+        `[vfit_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.12,setsar=1[vfit_bg]`,
+        `[vfit_fg_src]${innerCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[vfit_fg]`,
+        `[vfit_bg][vfit_fg]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]`,
+      ];
+    } else {
+      baseFilters = [
+        `${vSourceLabel}crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`,
+      ];
+    }
+
     const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
     const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
-    const baseFilter = `${vSourceLabel}crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`;
     const postEffects = buildPostVideoEffectsChain(
       '[vbase]',
       postOutLabel,
@@ -1356,7 +1418,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       ...audioPlan.extraInputArgs,
       ...emojiPlan.inputArgs,
       '-filter_complex',
-      [...cutPlan.filters, baseFilter, ...postEffects, ...emojiPlan.filterChain, ...audioPlan.extraFilterGraph].join(';'),
+      [...cutPlan.filters, ...baseFilters, ...postEffects, ...emojiPlan.filterChain, ...audioPlan.extraFilterGraph].join(';'),
       '-map',
       emojiPlan.finalLabel,
       ...audioPlan.audioOutputArgs,
@@ -1385,7 +1447,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       tempDir: path.dirname(outClipPath),
       width: renderedOutW,
       height: renderedOutH,
-      aspectRatio: framingMode === 'split_screen' || framingMode === 'smart_layout' ? '9:16' : aspectRatio,
+      aspectRatio: framingMode === 'split_screen' ? '9:16' : (params.smartLayout?.targetAspectRatio ?? aspectRatio),
       autoHook: params.autoHook,
       headlineText: params.hookTitle ?? '',
       clipStartTime: startTime,

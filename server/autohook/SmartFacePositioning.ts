@@ -113,8 +113,22 @@ export function computeSmartHookPosition(params: {
       }
     : null;
 
-  const fontScale = aspectRatio === '9:16' ? 1 : aspectRatio === '1:1' ? 0.9 : 0.86;
-  const defaultWidthPct = aspectRatio === '9:16' ? 86 : aspectRatio === '1:1' ? 80 : 68;
+  const fontScale =
+    aspectRatio === '9:16'
+      ? 1
+      : aspectRatio === '4:5'
+        ? 0.94
+        : aspectRatio === '1:1'
+          ? 0.9
+          : 0.86;
+  const defaultWidthPct =
+    aspectRatio === '9:16'
+      ? 86
+      : aspectRatio === '4:5'
+        ? 84
+        : aspectRatio === '1:1'
+          ? 80
+          : 68;
 
   // Respect explicit manual placement when autoFaceAvoidance is off or placement is custom
   if (placement === 'custom' && customPosition && customPosition.autoFaceAvoidance === false) {

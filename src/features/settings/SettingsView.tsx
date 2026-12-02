@@ -94,6 +94,7 @@ export function SettingsView({ settings, onUpdated }: SettingsViewProps) {
               className="w-full rounded-lg border border-zinc-800 bg-[#09090B] px-3.5 py-2.5 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
             >
               <option value="9:16">9:16 Vertical (Shorts / Reels / TikTok)</option>
+              <option value="4:5">4:5 Retrato (Feed Instagram / LinkedIn)</option>
               <option value="1:1">1:1 Quadrado</option>
               <option value="16:9">16:9 Horizontal</option>
             </select>

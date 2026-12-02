@@ -40,7 +40,11 @@ import {
 } from 'lucide-react';
 import { VideoSourceDropzone } from '../../components/VideoSourceDropzone';
 import { ProjectClipsGallery } from './ProjectClipsGallery';
-import { LayoutModal } from './LayoutModal';
+import {
+  AI_LAYOUT_CARDS,
+  DEFAULT_AI_LAYOUTS,
+  LayoutModal,
+} from './LayoutModal';
 import {
   BUILTIN_RECIPES,
   CUSTOM_RECIPES_STORAGE_KEY,
@@ -60,6 +64,7 @@ import {
 import {
   api,
   formatBytes,
+  formatJobProgressWithEta,
   formatTimecode,
   getThumbnailUrl,
 } from '../../lib/api';
@@ -116,6 +121,7 @@ import {
 } from '../aiemoji/aiEmojiPresets';
 import {
   SUBTITLE_PRESETS,
+  type AiAvailableLayoutId,
   type AiEmojiIntensity,
   type AppSettings,
   type AspectRatio,
@@ -125,6 +131,7 @@ import {
   type BRollSuggestionMode,
   type Clip,
   type ColorEnhancementPreset,
+  type FitLayoutCropRatio,
   type FramingMode,
   type GamingDurationPreset,
   type GamingFacecamMode,
@@ -257,6 +264,7 @@ interface ProjectWorkspaceProps {
   onBack: () => void;
   onOpenEditor: (clipId: string) => void;
   onProjectsChanged: () => void;
+  onProcessingStarted?: () => void;
 }
 
 const JOB_PHASE_LABELS: Record<string, string> = {
@@ -322,6 +330,7 @@ export function ProjectWorkspace({
   onBack,
   onOpenEditor,
   onProjectsChanged,
+  onProcessingStarted,
 }: ProjectWorkspaceProps) {
   const [project, setProject] = useState<Project | null>(null);
   const [media, setMedia] = useState<MediaFile | null>(null);
@@ -390,6 +399,11 @@ export function ProjectWorkspace({
   const [framingMode, setFramingMode] = useState<FramingMode>(
     settings.defaultFramingMode
   );
+  const [aiLayouts, setAiLayouts] = useState<AiAvailableLayoutId[]>(
+    () => [...DEFAULT_AI_LAYOUTS]
+  );
+  const [fitCropRatio, setFitCropRatio] =
+    useState<FitLayoutCropRatio>('original');
   const [presetId, setPresetId] = useState<SubtitlePresetId>(
     settings.defaultSubtitleStyle.presetId
   );
@@ -541,7 +555,7 @@ export function ProjectWorkspace({
     'all' | GamingMomentCategory | LongVideoMomentCategory
   >('all');
   const [clipAspectFilter, setClipAspectFilter] = useState<
-    'all' | '9:16' | '1:1' | '16:9'
+    'all' | '9:16' | '1:1' | '4:5' | '16:9'
   >('all');
   const [clipSortBy, setClipSortBy] = useState<
     'virality' | 'shortest' | 'longest' | 'chronological'
@@ -637,7 +651,7 @@ export function ProjectWorkspace({
   const onProjectsChangedRef = useRef(onProjectsChanged);
   onProjectsChangedRef.current = onProjectsChanged;
 
-  // Subscribe to SSE if active job is running (with backed-off fallback so proxy drops never storm 429)
+  // Subscribe to SSE if active job is running (with lightweight exponential-backoff job polling if SSE drops)
   useEffect(() => {
     if (
       !activeJob ||
@@ -648,26 +662,54 @@ export function ProjectWorkspace({
 
     let retryTimer: number | null = null;
     let disposed = false;
+    let fallbackStep = 0;
+
+    const pollJob = () => {
+      if (disposed) return;
+      const delayMs = Math.min(25000, 5000 * Math.pow(2, fallbackStep));
+      fallbackStep = Math.min(3, fallbackStep + 1);
+      retryTimer = window.setTimeout(async () => {
+        if (disposed) return;
+        try {
+          const { job: updated } = await api.jobs.get(activeJob.id);
+          if (disposed) return;
+          setActiveJob(updated);
+          if (updated.status === 'completed') {
+            setWorkspaceMode('clips');
+            setActiveTab('clips');
+            void loadProject();
+            onProjectsChangedRef.current();
+            return;
+          }
+          if (updated.status === 'failed' || updated.status === 'cancelled') {
+            onProjectsChangedRef.current();
+            return;
+          }
+        } catch {
+          // Ignore transient 429 / network drops during background polling
+        }
+        pollJob();
+      }, delayMs);
+    };
 
     const unsubscribe = api.jobs.subscribe(
       activeJob.id,
       (updated) => {
         if (disposed) return;
+        fallbackStep = 0;
         setActiveJob(updated);
         if (updated.status === 'completed') {
           setWorkspaceMode('clips');
           setActiveTab('clips');
           void loadProject();
           onProjectsChangedRef.current();
+        } else if (updated.status === 'failed' || updated.status === 'cancelled') {
+          onProjectsChangedRef.current();
         }
       },
       () => {
         if (disposed) return;
-        retryTimer = window.setTimeout(() => {
-          if (!disposed) {
-            void loadProject();
-          }
-        }, 3000);
+        pollJob();
       }
     );
 
@@ -737,7 +779,7 @@ export function ProjectWorkspace({
     setDurationPreset('custom');
     setFramingMode(cfg.framingMode);
     setAspectRatio(
-      cfg.framingMode === 'split_screen' || cfg.framingMode === 'smart_layout'
+      cfg.framingMode === 'split_screen'
         ? '9:16'
         : cfg.aspectRatio
     );
@@ -1140,14 +1182,10 @@ export function ProjectWorkspace({
           captionTranslation: captionTranslation && captionsEnabled && Boolean(media?.hasAudio),
           captionTranslationLanguage,
         },
-        aspectRatio: isTalkingMode
-          ? effectiveFraming === 'split_screen'
-            ? '9:16'
-            : aspectRatio
-          : effectiveFraming === 'split_screen' || effectiveFraming === 'smart_layout'
-            ? '9:16'
-            : aspectRatio,
+        aspectRatio: effectiveFraming === 'split_screen' ? '9:16' : aspectRatio,
         framingMode: effectiveFraming,
+        aiLayouts,
+        fitCropRatio,
         subtitleStyle: {
           ...preset.style,
           enabled: captionsEnabled && Boolean(media?.hasAudio),
@@ -1158,8 +1196,12 @@ export function ProjectWorkspace({
         },
       });
       setActiveJob(job);
-      setWorkspaceMode('configure');
       onProjectsChanged();
+      if (onProcessingStarted) {
+        onProcessingStarted();
+      } else {
+        setWorkspaceMode('configure');
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Falha ao iniciar processamento.'
@@ -1172,6 +1214,7 @@ export function ProjectWorkspace({
     try {
       const { job } = await api.jobs.cancel(activeJob.id);
       setActiveJob(job);
+      onProjectsChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao cancelar tarefa.');
     }
@@ -1575,16 +1618,24 @@ export function ProjectWorkspace({
     !['completed', 'failed', 'cancelled'].includes(activeJob.status);
 
   const showClipsGallery =
-    workspaceMode === 'clips' && clips.length > 0 && !isJobRunning;
+    workspaceMode === 'clips' && clips.length > 0;
 
   const selectedPreset =
     SUBTITLE_PRESETS.find((p) => p.id === presetId) ?? SUBTITLE_PRESETS[0];
 
   const effectiveAspectRatio: AspectRatio =
-    framingMode === 'split_screen' ||
-    (framingMode === 'smart_layout' && !talkingEditEnabled)
-      ? '9:16'
-      : aspectRatio;
+    framingMode === 'split_screen' ? '9:16' : aspectRatio;
+
+  const layoutButtonLabel = useMemo(() => {
+    if (aiLayouts.length === AI_LAYOUT_CARDS.length) {
+      return `${effectiveAspectRatio}, ${FRAMING_LABELS[framingMode]}`;
+    }
+    if (aiLayouts.length === 1) {
+      const single = AI_LAYOUT_CARDS.find((c) => c.id === aiLayouts[0]);
+      return `${effectiveAspectRatio}, ${single?.label ?? FRAMING_LABELS[framingMode]}`;
+    }
+    return `${effectiveAspectRatio}, ${aiLayouts.length} layouts`;
+  }, [aiLayouts, effectiveAspectRatio, framingMode]);
 
   const mediaDuration = Math.max(2, media?.durationSec ?? 2);
   const startPct = Math.max(0, Math.min(100, (sourceStartTime / mediaDuration) * 100));
@@ -1701,6 +1752,51 @@ export function ProjectWorkspace({
             </div>
           )}
 
+          {isJobRunning && activeJob && (
+            <div className="mx-auto max-w-[1440px] px-5 sm:px-6 pt-4">
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-medium text-amber-100 truncate">
+                        Processando em segundo plano ·{' '}
+                        <span className="font-mono tabular-nums">
+                          {formatJobProgressWithEta(activeJob)}
+                        </span>
+                      </p>
+                      <p className="text-xs text-amber-200/80 truncate">
+                        {activeJob.message}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={onBack}
+                      className="rounded-lg border border-amber-400/30 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                    >
+                      Voltar para Projetos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelJob()}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800/80">
+                  <div
+                    className="h-full bg-amber-400 transition-all duration-300"
+                    style={{ width: `${Math.max(4, Math.min(100, activeJob.progress))}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           <ProjectClipsGallery
             project={project}
             media={media}
@@ -1768,7 +1864,7 @@ export function ProjectWorkspace({
               <button
                 type="button"
                 onClick={() => {
-                  if (clips.length > 0 && !isJobRunning) {
+                  if (clips.length > 0) {
                     setWorkspaceMode('clips');
                   } else {
                     onBack();
@@ -1776,7 +1872,7 @@ export function ProjectWorkspace({
                 }}
                 className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors shrink-0 cursor-pointer"
                 aria-label={
-                  clips.length > 0 && !isJobRunning
+                  clips.length > 0
                     ? 'Voltar para cortes gerados'
                     : 'Voltar para projetos'
                 }
@@ -1792,7 +1888,7 @@ export function ProjectWorkspace({
 
             {media && (
               <div className="flex items-center gap-2.5 shrink-0">
-                {clips.length > 0 && !isJobRunning && (
+                {clips.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setWorkspaceMode('clips')}
@@ -2093,7 +2189,7 @@ export function ProjectWorkspace({
                       >
                         <Smartphone className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
                         <span className="whitespace-nowrap">
-                          {effectiveAspectRatio}, {FRAMING_LABELS[framingMode]}
+                          {layoutButtonLabel}
                         </span>
                         <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
                       </button>
@@ -2171,7 +2267,7 @@ export function ProjectWorkspace({
                     onChange={(e) => {
                       const mode = e.target.value as FramingMode;
                       setFramingMode(mode);
-                      if (mode === 'split_screen' || mode === 'smart_layout') {
+                      if (mode === 'split_screen') {
                         setAspectRatio('9:16');
                       }
                     }}
@@ -2180,7 +2276,7 @@ export function ProjectWorkspace({
                     <option value="center" className="bg-[#1C1C1F]">Centralizado</option>
                     <option value="manual" className="bg-[#1C1C1F]">Posição Manual</option>
                     <option value="split_screen" className="bg-[#1C1C1F]">Foco por fala (9:16)</option>
-                    <option value="smart_layout" className="bg-[#1C1C1F]">Smart Layout (9:16)</option>
+                    <option value="smart_layout" className="bg-[#1C1C1F]">Smart Layout (IA)</option>
                   </select>
                 </div>
               </div>
@@ -3559,9 +3655,11 @@ export function ProjectWorkspace({
                               className={`relative overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 ${
                                 effectiveAspectRatio === '9:16'
                                   ? 'aspect-[9/16] w-48'
-                                  : effectiveAspectRatio === '1:1'
-                                    ? 'aspect-square w-60'
-                                    : 'aspect-video w-full max-w-md'
+                                  : effectiveAspectRatio === '4:5'
+                                    ? 'aspect-[4/5] w-52'
+                                    : effectiveAspectRatio === '1:1'
+                                      ? 'aspect-square w-60'
+                                      : 'aspect-video w-full max-w-md'
                               }`}
                             >
                               {thumbUrl ? (
@@ -4629,18 +4727,25 @@ export function ProjectWorkspace({
               {isJobRunning || activeJob?.status === 'failed' ? (
                 <div className="space-y-5">
                   <div>
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <h2 className="text-base font-semibold text-zinc-100">
                         Processamento com IA
                       </h2>
-                      <span className="font-mono text-sm font-medium text-white tabular-nums">
-                        {activeJob.progress}%
+                      <span className="font-mono text-xs sm:text-sm font-medium text-white tabular-nums text-right">
+                        {activeJob.status === 'failed'
+                          ? `${activeJob.progress}%`
+                          : formatJobProgressWithEta(activeJob)}
                       </span>
                     </div>
 
                     <p className="mt-2 text-sm text-zinc-300">
                       {activeJob.message}
                     </p>
+                    {activeJob.status !== 'failed' && (
+                      <p className="mt-1 text-xs text-zinc-500">
+                        O processamento continua em segundo plano na lista de Projetos.
+                      </p>
+                    )}
 
                     <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
                       <div
@@ -4717,17 +4822,24 @@ export function ProjectWorkspace({
                       <button
                         type="button"
                         onClick={handleStartProcessing}
-                        className="w-full rounded-full bg-white px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors"
+                        className="w-full rounded-full bg-white px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer"
                       >
                         Tentar Novamente
                       </button>
                     </div>
                   ) : (
-                    <div className="pt-4 border-t border-zinc-800">
+                    <div className="pt-4 border-t border-zinc-800 space-y-2.5">
+                      <button
+                        type="button"
+                        onClick={onBack}
+                        className="w-full rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer"
+                      >
+                        Continuar em segundo plano
+                      </button>
                       <button
                         type="button"
                         onClick={handleCancelJob}
-                        className="w-full rounded-full border border-zinc-800 px-5 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
+                        className="w-full rounded-full border border-zinc-800 px-5 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900 transition-colors cursor-pointer"
                       >
                         Cancelar Processamento
                       </button>
@@ -5493,22 +5605,33 @@ export function ProjectWorkspace({
       <LayoutModal
         open={layoutModalOpen}
         aspectRatio={effectiveAspectRatio}
-        framingMode={framingMode}
+        aiLayouts={aiLayouts}
+        fitCropRatio={fitCropRatio}
         onSelectAspectRatio={(ratio) => {
           setAspectRatio(ratio);
-          if (
-            ratio !== '9:16' &&
-            (framingMode === 'split_screen' || framingMode === 'smart_layout')
-          ) {
+          if (ratio !== '9:16' && framingMode === 'split_screen') {
             setFramingMode('center');
           }
         }}
-        onSelectFramingMode={(mode) => {
-          setFramingMode(mode);
-          if (mode === 'split_screen' || mode === 'smart_layout') {
-            setAspectRatio('9:16');
-          }
+        onToggleAiLayout={(layoutId) => {
+          setAiLayouts((prev) => {
+            const exists = prev.includes(layoutId);
+            if (exists) {
+              if (prev.length <= 1) return prev;
+              const next = prev.filter((item) => item !== layoutId);
+              const hasSplitCapable = next.some((id) =>
+                ['split', 'three', 'four'].includes(id)
+              );
+              if (!hasSplitCapable && framingMode === 'split_screen') {
+                setFramingMode('smart_layout');
+              }
+              return next;
+            }
+            return [...prev, layoutId];
+          });
         }}
+        onSelectAllAiLayouts={() => setAiLayouts([...DEFAULT_AI_LAYOUTS])}
+        onChangeFitCropRatio={setFitCropRatio}
         onClose={() => setLayoutModalOpen(false)}
       />
     </>

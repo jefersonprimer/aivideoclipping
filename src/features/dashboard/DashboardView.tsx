@@ -11,7 +11,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { formatTimecode, getThumbnailUrl } from '../../lib/api';
+import { formatJobProgressWithEta, formatTimecode, getThumbnailUrl } from '../../lib/api';
 import type { EnrichedProject } from '../../types/studio';
 import {
   BUILTIN_RECIPES,
@@ -41,6 +41,7 @@ interface DashboardViewProps {
 function getRecentStatus(project: EnrichedProject): {
   label: string;
   tone: 'neutral' | 'active' | 'success' | 'error';
+  progress?: number;
 } {
   const job = project.latestJob;
   if (!project.media) {
@@ -58,7 +59,11 @@ function getRecentStatus(project: EnrichedProject): {
   if (job.status === 'cancelled') {
     return { label: 'Cancelado', tone: 'neutral' };
   }
-  return { label: `Processando (${job.progress}%)`, tone: 'active' };
+  return {
+    label: `Processando ${formatJobProgressWithEta(job)}`,
+    tone: 'active',
+    progress: Math.max(2, Math.min(100, job.progress ?? 0)),
+  };
 }
 
 export function DashboardView({
@@ -577,6 +582,15 @@ export function DashboardView({
                       </span>
                     </div>
                   </div>
+
+                  {status.tone === 'active' && typeof status.progress === 'number' && (
+                    <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-900">
+                      <div
+                        className="h-full bg-indigo-500 transition-all duration-300"
+                        style={{ width: `${status.progress}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

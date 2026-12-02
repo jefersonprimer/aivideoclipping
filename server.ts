@@ -11,13 +11,14 @@ import {
   extractThumbnail,
   probeVideo,
 } from './server/ffmpeg.ts';
-import { cancelJob, renderClipAsset, renderLocalizedClipVariant, startProcessingJob, subscribeToJob } from './server/jobs.ts';
+import { cancelJob, renderClipAsset, renderLocalizedClipVariant, startProcessingJob, subscribeToAllJobs, subscribeToJob } from './server/jobs.ts';
 import {
   createDefaultSplitScreenConfig,
   detectSplitScreenTracks,
 } from './server/splitScreen.ts';
 import { db, DEFAULT_SUBTITLE_STYLE, storage } from './server/storage.ts';
 import type {
+  AiAvailableLayoutId,
   AiEmojiConfig,
   AspectRatio,
   AudioEnhancementPreset,
@@ -27,6 +28,7 @@ import type {
   ClipTitleGeneratorState,
   ColorEnhancementPreset,
   EnhancementOptions,
+  FitLayoutCropRatio,
   FramingMode,
   GamingConfig,
   GamingDurationPreset,
@@ -65,7 +67,7 @@ import { resyncSegmentWords } from './server/core/CaptionGenerationService.ts';
 import { resolveLongVideoDurationWindow } from './server/longvideo/ClipBoundaryDetector.ts';
 import { analyzeLongVideoContent } from './server/longvideo/LongVideoAnalyzer.ts';
 import { regenerateTitlesForClipData } from './server/longvideo/MetadataGenerationService.ts';
-import { resolveSmartCropPlan } from './server/longvideo/SmartCropService.ts';
+import { resolveSmartCropPlanWithAnalysis } from './server/longvideo/SmartCropService.ts';
 import { generateTitlesForClip } from './server/titles/TitleGeneratorService.ts';
 import {
   MUSIC_LIBRARY_TRACKS,
@@ -1178,12 +1180,10 @@ async function bootstrap() {
       : 'center';
 
     const requestedAspect = body.aspectRatio ?? settings.defaultAspectRatio;
-    const isTalkingRequest = Boolean(body.talkingEdit?.enabled);
     const aspectRatio: AspectRatio =
-      !isTalkingRequest &&
-      (framingMode === 'split_screen' || framingMode === 'smart_layout')
+      framingMode === 'split_screen'
         ? '9:16'
-        : ['9:16', '16:9', '1:1'].includes(requestedAspect)
+        : ['9:16', '16:9', '1:1', '4:5'].includes(requestedAspect)
           ? (requestedAspect as AspectRatio)
           : '9:16';
 
@@ -1688,6 +1688,32 @@ async function bootstrap() {
           })()
         : undefined;
 
+    const ALL_AI_LAYOUTS: AiAvailableLayoutId[] = [
+      'fill',
+      'fit',
+      'split',
+      'three',
+      'four',
+      'screenshare',
+      'gameplay',
+    ];
+    const allowedAiLayoutSet = new Set<AiAvailableLayoutId>(ALL_AI_LAYOUTS);
+    const aiLayouts: AiAvailableLayoutId[] = Array.isArray(body.aiLayouts)
+      ? Array.from(
+          new Set(
+            body.aiLayouts.filter((item): item is AiAvailableLayoutId =>
+              allowedAiLayoutSet.has(item as AiAvailableLayoutId)
+            )
+          )
+        )
+      : ALL_AI_LAYOUTS;
+    const resolvedAiLayouts = aiLayouts.length > 0 ? aiLayouts : ALL_AI_LAYOUTS;
+    const allowedFitCropRatios = new Set<FitLayoutCropRatio>(['original', '16:9', '4:3', '1:1']);
+    const fitCropRatio: FitLayoutCropRatio =
+      body.fitCropRatio && allowedFitCropRatios.has(body.fitCropRatio)
+        ? body.fitCropRatio
+        : 'original';
+
     const effectiveFramingMode: FramingMode = gaming?.enabled
       ? 'smart_layout'
       : framingMode;
@@ -1718,6 +1744,8 @@ async function bootstrap() {
       maxDurationSec: resolvedDurationWindow.maxSec,
       aspectRatio: effectiveAspectRatio,
       framingMode: effectiveFramingMode,
+      aiLayouts: resolvedAiLayouts,
+      fitCropRatio,
       sourceStartTime,
       sourceEndTime,
       momentsPrompt,
@@ -1743,6 +1771,33 @@ async function bootstrap() {
 
     const job = startProcessingJob(project, media, options);
     res.status(202).json({ job });
+  });
+
+  // Global jobs SSE stream so /projects stays live across background jobs
+  app.get('/api/v1/jobs/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const activeJobs = db
+      .get()
+      .jobs.filter((j) => !['completed', 'failed', 'cancelled'].includes(j.status));
+    res.write(`data: ${JSON.stringify({ type: 'snapshot', jobs: activeJobs })}\n\n`);
+
+    const unsubscribe = subscribeToAllJobs((updated) => {
+      res.write(`data: ${JSON.stringify({ type: 'job', job: updated })}\n\n`);
+    });
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
   });
 
   // Jobs status, SSE stream, and cancel
@@ -1774,6 +1829,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const sendEvent = (payload: typeof job) => {
@@ -1912,6 +1968,8 @@ async function bootstrap() {
       startTime?: number;
       endTime?: number;
       aspectRatio?: AspectRatio;
+      selectedAiLayout?: AiAvailableLayoutId;
+      fitCropRatio?: FitLayoutCropRatio;
       framingMode?: FramingMode;
       cropOffsetX?: number;
       splitScreen?: Partial<SplitScreenConfig>;
@@ -2018,8 +2076,22 @@ async function bootstrap() {
         Math.min(maxDur, Number(body.endTime.toFixed(2)))
       );
     }
-    if (body.aspectRatio && ['9:16', '16:9', '1:1'].includes(body.aspectRatio)) {
+    if (body.aspectRatio && ['9:16', '16:9', '1:1', '4:5'].includes(body.aspectRatio)) {
       clip.aspectRatio = body.aspectRatio;
+    }
+    if (
+      typeof body.selectedAiLayout === 'string' &&
+      ['fill', 'fit', 'split', 'three', 'four', 'screenshare', 'gameplay'].includes(
+        body.selectedAiLayout
+      )
+    ) {
+      clip.selectedAiLayout = body.selectedAiLayout;
+    }
+    if (
+      typeof body.fitCropRatio === 'string' &&
+      ['original', '16:9', '4:3', '1:1'].includes(body.fitCropRatio)
+    ) {
+      clip.fitCropRatio = body.fitCropRatio;
     }
     if (body.framingMode && ['center', 'manual', 'split_screen', 'smart_layout'].includes(body.framingMode)) {
       clip.framingMode = body.framingMode;
@@ -2031,9 +2103,12 @@ async function bootstrap() {
           clip.splitScreen = createDefaultSplitScreenConfig();
         }
       } else if (body.framingMode === 'smart_layout') {
-        clip.aspectRatio = '9:16';
         if (!clip.smartLayout) clip.smartLayout = createDefaultSmartLayout(clip.endTime - clip.startTime);
       }
+    }
+    if (clip.smartLayout) {
+      clip.smartLayout.targetAspectRatio = clip.aspectRatio;
+      if (clip.fitCropRatio) clip.smartLayout.fitCropRatio = clip.fitCropRatio;
     }
     if (typeof body.cropOffsetX === 'number' && Number.isFinite(body.cropOffsetX)) {
       clip.cropOffsetX = Math.max(0, Math.min(1, body.cropOffsetX));
@@ -3233,6 +3308,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const latest = speechCleanupLatestProgress.get(clipId);
@@ -3549,6 +3625,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const latest = getLatestEnhanceAudioProgress(clipId);
@@ -3816,6 +3893,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeAutoSfxProgress(clipId, (ev) => {
@@ -4145,6 +4223,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeAutoZoomProgress(clipId, (ev) => {
@@ -4428,6 +4507,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeAutoTransitionsProgress(clipId, (ev) => {
@@ -4810,6 +4890,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeAutoColorProgress(clipId, (ev) => {
@@ -5253,6 +5334,9 @@ async function bootstrap() {
         camera?: SmartLayoutConfig['camera'];
         respectUserCameraBox?: boolean;
         preset?: SmartLayoutConfig['preset'];
+        targetAspectRatio?: AspectRatio;
+        allowedAiLayouts?: AiAvailableLayoutId[];
+        fitCropRatio?: FitLayoutCropRatio;
         webcamRatio?: number;
         speakerTopRatio?: number;
         transitionDurationSec?: number;
@@ -5264,6 +5348,7 @@ async function bootstrap() {
       const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
       const camera = body.camera ?? base.camera;
       const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
+      const targetAspect = body.targetAspectRatio ?? clip.aspectRatio;
       clip.smartLayout = await suggestSmartLayout(
         storage.getFilePath(media.relativePath),
         clip.startTime,
@@ -5276,6 +5361,9 @@ async function bootstrap() {
           srcHeight: media.height,
           respectUserCameraBox: Boolean(body.respectUserCameraBox),
           preset: body.preset ?? base.preset ?? 'auto',
+          targetAspectRatio: targetAspect,
+          allowedAiLayouts: body.allowedAiLayouts ?? clip.aiLayouts,
+          fitCropRatio: body.fitCropRatio ?? clip.fitCropRatio,
           webcamRatio: body.webcamRatio ?? base.webcamRatio ?? 0.4,
           speakerTopRatio: body.speakerTopRatio ?? base.speakerTopRatio,
           transitionDurationSec: body.transitionDurationSec ?? base.transitionDurationSec ?? 0.35,
@@ -5286,7 +5374,7 @@ async function bootstrap() {
         }
       );
       clip.framingMode = 'smart_layout';
-      clip.aspectRatio = '9:16';
+      clip.aspectRatio = targetAspect;
       clip.updatedAt = new Date().toISOString();
       db.commit();
       res.json({ clip });
@@ -5489,14 +5577,20 @@ async function bootstrap() {
               segments: clipSegments,
             });
 
-      const plan = resolveSmartCropPlan({
+      const plan = await resolveSmartCropPlanWithAnalysis({
         mode: requestedMode,
         analysis,
+        mediaPath: storage.getFilePath(media.relativePath),
+        hasAudio: media.hasAudio,
+        srcWidth: media.width,
+        srcHeight: media.height,
         clipStart: clip.startTime,
         clipEnd: clip.endTime,
         segments: transcript?.segments ?? [],
         fallbackAspectRatio: clip.aspectRatio,
         manualCropOffsetX: clip.cropOffsetX,
+        aiLayouts: clip.aiLayouts,
+        fitCropRatio: clip.fitCropRatio,
       });
 
       clip.smartCropMode = plan.smartCropMode;
@@ -5594,6 +5688,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeVoiceDubbingProgress(clipId, (ev) => {
@@ -5933,6 +6028,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const unsubscribe = subscribeCaptionTranslationProgress(clipId, (ev) => {
@@ -6457,7 +6553,7 @@ async function bootstrap() {
     if (typeof body.defaultLanguage === 'string' && body.defaultLanguage.trim()) {
       state.settings.defaultLanguage = body.defaultLanguage.trim();
     }
-    if (body.defaultAspectRatio && ['9:16', '16:9', '1:1'].includes(body.defaultAspectRatio)) {
+    if (body.defaultAspectRatio && ['9:16', '16:9', '1:1', '4:5'].includes(body.defaultAspectRatio)) {
       state.settings.defaultAspectRatio = body.defaultAspectRatio;
     }
     if (

@@ -5,7 +5,9 @@ import {
 import { extractAudio } from '../ffmpeg.ts';
 import { storage } from '../storage.ts';
 import type {
+  AiAvailableLayoutId,
   AspectRatio,
+  FitLayoutCropRatio,
   FramingMode,
   SmartCropMode,
   SmartLayoutConfig,
@@ -20,7 +22,7 @@ import { generateSmartGraphics } from './GraphicsEngine.ts';
 import { generateTalkingHookSuggestions } from './HookGenerationService.ts';
 import { detectSilencesForClip } from './SilenceDetectionService.ts';
 import { buildSmartCutTimeline } from './SmartCutEngine.ts';
-import { resolveTalkingSmartLayout } from './SmartLayoutEngine.ts';
+import { resolveTalkingSmartLayoutAsync } from './SmartLayoutEngine.ts';
 import { generateSmartZoomKeyframes } from './SmartZoomEngine.ts';
 import { analyzeTalkingVideo } from './TalkingVideoAnalyzer.ts';
 import { adaptVideoEnhancementForDiagnostics } from './VideoEnhancementService.ts';
@@ -47,6 +49,8 @@ export async function generateTalkingEditCandidates(params: {
   projectId: string;
   mediaId: string;
   mediaPath: string;
+  mediaWidth?: number;
+  mediaHeight?: number;
   hasAudio: boolean;
   language: string;
   sourceStartTime: number;
@@ -56,6 +60,8 @@ export async function generateTalkingEditCandidates(params: {
   maxDurationSec: number;
   aspectRatio: AspectRatio;
   framingMode: FramingMode;
+  aiLayouts?: AiAvailableLayoutId[];
+  fitCropRatio?: FitLayoutCropRatio;
   momentsPrompt?: string;
   segments: TranscriptSegment[];
   allTranscriptSegments: TranscriptSegment[];
@@ -65,6 +71,8 @@ export async function generateTalkingEditCandidates(params: {
     projectId,
     mediaId,
     mediaPath,
+    mediaWidth,
+    mediaHeight,
     hasAudio,
     language,
     sourceStartTime,
@@ -73,6 +81,8 @@ export async function generateTalkingEditCandidates(params: {
     minDurationSec,
     maxDurationSec,
     aspectRatio,
+    aiLayouts,
+    fitCropRatio,
     momentsPrompt,
     segments,
     allTranscriptSegments,
@@ -237,14 +247,20 @@ export async function generateTalkingEditCandidates(params: {
     });
 
     // 8. Smart Layout
-    const layoutPlan = resolveTalkingSmartLayout({
+    const layoutPlan = await resolveTalkingSmartLayoutAsync({
       mode: config.smartLayoutMode,
       targetAspectRatio: aspectRatio,
       analysis,
+      mediaPath,
+      hasAudio,
+      srcWidth: mediaWidth,
+      srcHeight: mediaHeight,
       clipStart: win.start,
       clipEnd: win.end,
       segments: allTranscriptSegments,
       manualCropOffsetX: 0.5,
+      aiLayouts,
+      fitCropRatio,
     });
 
     // 9. Adaptive Video & Audio configs

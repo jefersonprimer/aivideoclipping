@@ -432,3 +432,505 @@ test('composeSmartLayout: enforces hysteresisMargin and minDwellSec to prevent r
   assert.equal(composed.intervals[composed.intervals.length - 1].mode, 'gameplay_full');
 });
 
+test('smartLayoutGeometry: supports fit, three_speakers, four_speakers and 4:5 / 16:9 canvas dimensions', () => {
+  const fitConfig: SmartLayoutConfig = {
+    enabled: true,
+    preset: 'fit',
+    targetAspectRatio: '4:5',
+    fitCropRatio: '16:9',
+    camera: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+    autoDetected: true,
+    intervals: [
+      {
+        start: 0,
+        end: 5,
+        mode: 'fit',
+        regions: {
+          person1: { x: 0.3, y: 0.15, width: 0.4, height: 0.7, faceCx: 0.5, faceCy: 0.35, faceHeight: 0.2 },
+        },
+      },
+    ],
+  };
+
+  const fitGeom = resolveIntervalCompositionGeometry({
+    config: fitConfig,
+    interval: fitConfig.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: true,
+  });
+  assert.equal(fitGeom.canvasWidth, 1080);
+  assert.equal(fitGeom.canvasHeight, 1350);
+  assert.equal(fitGeom.cells.length, 1);
+  assert.equal(fitGeom.cells[0].fitContain, true);
+  assert.equal(fitGeom.cells[0].outW, 1080);
+  assert.equal(fitGeom.cells[0].outH, 1350);
+
+  const threeConfig: SmartLayoutConfig = {
+    enabled: true,
+    preset: 'three_speakers',
+    targetAspectRatio: '9:16',
+    camera: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+    autoDetected: true,
+    intervals: [
+      {
+        start: 0,
+        end: 5,
+        mode: 'three_speakers',
+        regions: {
+          person1: { x: 0.05, y: 0.15, width: 0.28, height: 0.7, faceCx: 0.19, faceCy: 0.35, faceHeight: 0.18 },
+          person2: { x: 0.36, y: 0.15, width: 0.28, height: 0.7, faceCx: 0.5, faceCy: 0.35, faceHeight: 0.18 },
+          person3: { x: 0.67, y: 0.15, width: 0.28, height: 0.7, faceCx: 0.81, faceCy: 0.35, faceHeight: 0.18 },
+        },
+      },
+    ],
+  };
+  const threeGeom = resolveIntervalCompositionGeometry({
+    config: threeConfig,
+    interval: threeConfig.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: true,
+  });
+  assert.equal(threeGeom.canvasWidth, 1080);
+  assert.equal(threeGeom.canvasHeight, 1920);
+  assert.equal(threeGeom.cells.length, 3);
+
+  const fourConfig: SmartLayoutConfig = {
+    enabled: true,
+    preset: 'four_speakers',
+    targetAspectRatio: '16:9',
+    camera: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+    autoDetected: true,
+    intervals: [
+      {
+        start: 0,
+        end: 5,
+        mode: 'four_speakers',
+        regions: {
+          person1: { x: 0.04, y: 0.15, width: 0.2, height: 0.7, faceCx: 0.14, faceCy: 0.35, faceHeight: 0.16 },
+          person2: { x: 0.28, y: 0.15, width: 0.2, height: 0.7, faceCx: 0.38, faceCy: 0.35, faceHeight: 0.16 },
+          person3: { x: 0.52, y: 0.15, width: 0.2, height: 0.7, faceCx: 0.62, faceCy: 0.35, faceHeight: 0.16 },
+          person4: { x: 0.76, y: 0.15, width: 0.2, height: 0.7, faceCx: 0.86, faceCy: 0.35, faceHeight: 0.16 },
+        },
+      },
+    ],
+  };
+  const fourGeom = resolveIntervalCompositionGeometry({
+    config: fourConfig,
+    interval: fourConfig.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: true,
+  });
+  assert.equal(fourGeom.canvasWidth, 1920);
+  assert.equal(fourGeom.canvasHeight, 1080);
+  assert.equal(fourGeom.cells.length, 4);
+});
+
+test('composeSmartLayout: preset=auto enforces allowedAiLayouts and switches dynamically between split and screenshare', () => {
+  const p1 = { x: 0.08, y: 0.15, width: 0.34, height: 0.72, faceCx: 0.25, faceCy: 0.36, faceHeight: 0.2 };
+  const p2 = { x: 0.58, y: 0.15, width: 0.34, height: 0.72, faceCx: 0.75, faceCy: 0.36, faceHeight: 0.2 };
+  const content = { x: 0.2, y: 0.12, width: 0.62, height: 0.78 };
+
+  const analysis = {
+    durationSec: 12,
+    sampleIntervalSec: 1,
+    srcWidth: 1920,
+    srcHeight: 1080,
+    hasWebcam: false,
+    webcamConfidence: 0.05,
+    webcamBox: { x: 0.3, y: 0.2, width: 0.4, height: 0.6 },
+    faces: [
+      { id: 'person-1', cx: 0.25, cy: 0.36, width: 0.34, height: 0.72, persistence: 0.9, isCornerOverlay: false },
+      { id: 'person-2', cx: 0.75, cy: 0.36, width: 0.34, height: 0.72, persistence: 0.9, isCornerOverlay: false },
+    ],
+    speakerCount: 2,
+    hasContentRegion: true,
+    contentRegion: content,
+    usedVisionWorker: false,
+    recommendedScenario: 'two_speakers' as const,
+    windows: Array.from({ length: 12 }, (_, idx) => {
+      const showingContent = idx >= 6;
+      return {
+        start: idx,
+        end: idx + 1,
+        speechActive: true,
+        activeSpeakerIds: idx % 2 === 0 ? ['person-1'] : ['person-2'],
+        visibleFaceCount: 2,
+        audioEnergy: 65,
+        silenceStreakSec: 0,
+        webcamMotion: 24,
+        streamerReactionScore: 28,
+        gameplayMotion: showingContent ? 65 : 8,
+        contentActivityScore: showingContent ? 82 : 10,
+        contentImportanceScore: showingContent ? 85 : 10,
+        hasDemonstration: showingContent,
+        isSceneCut: idx === 6,
+        person1: p1,
+        person2: p2,
+        contentRegion: showingContent ? content : undefined,
+      };
+    }),
+  };
+
+  // Fill only
+  const fillOnly = composeSmartLayout(analysis, {
+    preset: 'auto',
+    allowedAiLayouts: ['fill'],
+  });
+  assert.ok(fillOnly.intervals.every((iv) => iv.mode === 'single_speaker'));
+
+  // Fit only
+  const fitOnly = composeSmartLayout(analysis, {
+    preset: 'auto',
+    allowedAiLayouts: ['fit'],
+    fitCropRatio: '16:9',
+  });
+  assert.ok(fitOnly.intervals.every((iv) => iv.mode === 'fit'));
+  assert.equal(fitOnly.fitCropRatio, '16:9');
+
+  // Split + Screenshare: switches from two_speakers (first half) to two_speakers_content (second half)
+  const splitAndShare = composeSmartLayout(analysis, {
+    preset: 'auto',
+    allowedAiLayouts: ['split', 'screenshare'],
+    minDwellSec: 3.0,
+  });
+  assert.equal(splitAndShare.intervals[0].mode, 'two_speakers');
+  assert.equal(splitAndShare.intervals[splitAndShare.intervals.length - 1].mode, 'two_speakers_content');
+});
+
+test('AI Analysis: off-center single speaker without corner PIP border does not trigger false-positive hasWebcam', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'smartlayout-nopip-'));
+  try {
+    const offCenterPath = path.join(tmpDir, 'offcenter_solo.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x1e2430:s=1280x720:d=5:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=240:duration=5',
+      '-vf', "drawbox=x=920:y=140:w=220:h=260:color=0xe0a888:t=fill,drawbox=x=890:y=410:w=280:h=280:color=0x2c3e50:t=fill",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', offCenterPath,
+    ]);
+
+    const analysis = await analyzeForSmartLayout({
+      mediaPath: offCenterPath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [{ id: 's1', start: 0.2, end: 4.5, text: 'Falando em estúdio sem gameplay', speaker: 'Host', words: [] }],
+    });
+    assert.equal(analysis.hasWebcam, false, 'Off-center studio speaker should not trigger corner webcam PIP');
+    const layout = composeSmartLayout(analysis, { preset: 'auto' });
+    assert.equal(layout.intervals[0].mode, 'single_speaker');
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('smartLayoutGeometry: manual user-drawn webcam recenters cleanly inside drawn box ignoring stale person1 faceCx', () => {
+  // User drew a clean 16:9 webcam box excluding chat on the right, while interval.regions.person1 still holds stale chat-shifted faceCx
+  const drawnCam = { x: 0.65, y: 0.55, width: 0.24, height: 0.24 };
+  const config: SmartLayoutConfig = {
+    enabled: true,
+    preset: 'webcam_gameplay',
+    camera: drawnCam,
+    webcamRatio: 0.4,
+    autoDetected: false,
+    facecamDetected: true,
+    intervals: [
+      {
+        start: 0,
+        end: 10,
+        mode: 'webcam_gameplay',
+        regions: {
+          person1: {
+            x: 0.65,
+            y: 0.55,
+            width: 0.34,
+            height: 0.4,
+            faceCx: 0.92, // stale coordinate outside drawnCam right edge!
+            faceCy: 0.85, // stale coordinate outside drawnCam bottom edge!
+            faceHeight: 0.16,
+          },
+          contentRegion: { x: 0.1, y: 0.05, width: 0.55, height: 0.9 },
+        },
+      },
+    ],
+  };
+
+  const geom = resolveIntervalCompositionGeometry({
+    config,
+    interval: config.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: false,
+  });
+
+  const camCrop = geom.cells[0].crop;
+  // Must stay strictly inside user-drawn webcam box (zero chat bleed)
+  assert.ok(camCrop.normX >= drawnCam.x - 0.001);
+  assert.ok(camCrop.normX + camCrop.normW <= drawnCam.x + drawnCam.width + 0.001);
+  assert.ok(camCrop.normY >= drawnCam.y - 0.001);
+  assert.ok(camCrop.normY + camCrop.normH <= drawnCam.y + drawnCam.height + 0.001);
+
+  // Must recenter around the center of drawnCam (0.65 + 0.12 = 0.77, 0.55 + 0.12 = 0.67)
+  const cropCenterX = camCrop.normX + camCrop.normW * 0.5;
+  const cropCenterY = camCrop.normY + camCrop.normH * 0.5;
+  assert.ok(Math.abs(cropCenterX - (drawnCam.x + drawnCam.width * 0.5)) < 0.01);
+  assert.ok(Math.abs(cropCenterY - (drawnCam.y + drawnCam.height * 0.5)) < 0.01);
+});
+
+test('AI Layout Intelligence: solo speaker + gesturing hand stays Fill, 2 speakers + table hands stays Split, 2x2 grid stays Four, and angle-cut solo clip stays centered on each speaker', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'smartlayout-intel-'));
+  try {
+    // Case 1: Solo speaker (center-right) + gesturing hand waving above head & beside torso -> MUST stay single_speaker (Fill), NEVER Split!
+    const soloHandPath = path.join(tmpDir, 'solo_waving_hand.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x161b26:s=1280x720:d=5:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=250:duration=5',
+      '-vf',
+      "drawbox=x=550:y=240:w=180:h=220:color=0xe0a888:t=fill," +
+        "drawbox=x=490:y=465:w=300:h=250:color=0x263248:t=fill," +
+        "drawbox=x=585:y=95:w=70:h=85:color=0xe0a888:t=fill:enable='lt(mod(t,2),1.2)'",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', soloHandPath,
+    ]);
+    const soloHandAnalysis = await analyzeForSmartLayout({
+      mediaPath: soloHandPath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'sh1', start: 0.1, end: 4.8, text: 'Vocês sabiam que isso acontece o tempo todo?', speaker: 'Host', words: [] },
+      ],
+    });
+    const nonCornerSolo = soloHandAnalysis.faces.filter((f) => !f.isCornerOverlay);
+    assert.equal(nonCornerSolo.length, 1, `Expected 1 speaker (hand suppressed), got ${nonCornerSolo.length}`);
+    assert.equal(soloHandAnalysis.recommendedScenario, 'single_speaker');
+    const soloHandLayout = composeSmartLayout(soloHandAnalysis, { preset: 'auto' });
+    assert.equal(soloHandLayout.intervals[0].mode, 'single_speaker');
+    const soloFaceCx = soloHandLayout.intervals[0].regions?.person1?.faceCx ?? 0;
+    assert.ok(Math.abs(soloFaceCx - 0.5) < 0.06, `Expected centered solo speaker ~0.50, got ${soloFaceCx}`);
+
+    // Case 2: 2 speakers side-by-side + hands/arms resting on lower table -> MUST stay Split (2 speakers), NEVER Four!
+    const twoHandsPath = path.join(tmpDir, 'two_speakers_hands.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x17202b:s=1280x720:d=5:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=280:duration=5',
+      '-vf',
+      "drawbox=x=210:y=150:w=185:h=225:color=0xe0a888:t=fill," +
+        "drawbox=x=885:y=150:w=185:h=225:color=0xd89b7c:t=fill," +
+        "drawbox=x=245:y=515:w=110:h=95:color=0xe0a888:t=fill," +
+        "drawbox=x=925:y=515:w=110:h=95:color=0xd89b7c:t=fill",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', twoHandsPath,
+    ]);
+    const twoHandsAnalysis = await analyzeForSmartLayout({
+      mediaPath: twoHandsPath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'th1', start: 0.1, end: 2.4, text: 'Concordo com você.', speaker: 'Speaker A', words: [] },
+        { id: 'th2', start: 2.5, end: 4.8, text: 'Exatamente isso.', speaker: 'Speaker B', words: [] },
+      ],
+    });
+    const nonCornerTwo = twoHandsAnalysis.faces.filter((f) => !f.isCornerOverlay);
+    assert.equal(nonCornerTwo.length, 2, `Expected strictly 2 speakers (table hands suppressed), got ${nonCornerTwo.length}`);
+    assert.equal(twoHandsAnalysis.recommendedScenario, 'two_speakers');
+    const twoHandsLayout = composeSmartLayout(twoHandsAnalysis, { preset: 'auto' });
+    assert.equal(twoHandsLayout.intervals[0].mode, 'two_speakers');
+
+    // Case 3: True 2x2 4-speaker video call with distinct divider grid -> MUST detect 4 speakers (Four)
+    const fourGridPath = path.join(tmpDir, 'four_call_grid.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x131a24:s=1280x720:d=5:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=300:duration=5',
+      '-vf',
+      "drawbox=x=0:y=356:w=1280:h=8:color=0xf8fafc:t=fill," +
+        "drawbox=x=636:y=0:w=8:h=720:color=0xf8fafc:t=fill," +
+        "drawbox=x=240:y=80:w=150:h=185:color=0xe0a888:t=fill," +
+        "drawbox=x=890:y=80:w=150:h=185:color=0xd89b7c:t=fill," +
+        "drawbox=x=240:y=430:w=150:h=185:color=0xe0a888:t=fill," +
+        "drawbox=x=890:y=430:w=150:h=185:color=0xd89b7c:t=fill",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', fourGridPath,
+    ]);
+    const fourAnalysis = await analyzeForSmartLayout({
+      mediaPath: fourGridPath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+    });
+    const nonCornerFour = fourAnalysis.faces.filter((f) => !f.isCornerOverlay);
+    assert.equal(nonCornerFour.length, 4, `Expected 4 speakers in 2x2 call grid, got ${nonCornerFour.length}`);
+    assert.equal(fourAnalysis.recommendedScenario, 'four_speakers');
+    const fourLayout = composeSmartLayout(fourAnalysis, { preset: 'auto' });
+    assert.equal(fourLayout.intervals[0].mode, 'four_speakers');
+
+    // Case 4: Two-angle cut clip (Speaker A left 0..4s -> camera cut -> Speaker B right 4..8s)
+    // MUST produce 2 separate single_speaker intervals centered on ~0.24 then ~0.77 (NEVER averaged to 0.50!)
+    const shotAPath = path.join(tmpDir, 'shot_a_left.mp4');
+    const shotBPath = path.join(tmpDir, 'shot_b_right.mp4');
+    const cutClipPath = path.join(tmpDir, 'two_angle_cut.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x162032:s=1280x720:d=4:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=240:duration=4',
+      '-vf', "drawbox=x=210:y=165:w=190:h=230:color=0xe0a888:t=fill",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', shotAPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x334155:s=1280x720:d=4:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=340:duration=4',
+      '-vf', "drawbox=x=890:y=165:w=190:h=230:color=0xe0a888:t=fill",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', shotBPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-i', shotAPath,
+      '-i', shotBPath,
+      '-filter_complex', '[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]',
+      '-map', '[v]', '-map', '[a]',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', cutClipPath,
+    ]);
+
+    const cutAnalysis = await analyzeForSmartLayout({
+      mediaPath: cutClipPath,
+      startTime: 0,
+      endTime: 8,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'c1', start: 0.1, end: 3.8, text: 'Primeiro ângulo na esquerda.', speaker: 'Speaker 1', words: [] },
+        { id: 'c2', start: 4.1, end: 7.8, text: 'Agora outro ângulo na direita.', speaker: 'Speaker 2', words: [] },
+      ],
+    });
+    const cutLayout = composeSmartLayout(cutAnalysis, { preset: 'auto', minDwellSec: 3.0 });
+    assert.ok(
+      cutLayout.intervals.length >= 2,
+      `Expected camera-cut split into >= 2 intervals, got ${JSON.stringify(cutLayout.intervals)}`
+    );
+    const firstCx = cutLayout.intervals[0].regions?.person1?.faceCx ?? 0.5;
+    const lastCx = cutLayout.intervals[cutLayout.intervals.length - 1].regions?.person1?.faceCx ?? 0.5;
+    assert.ok(firstCx < 0.36, `First shot should center left speaker (<0.36), got ${firstCx}`);
+    assert.ok(lastCx > 0.65, `Second shot should center right speaker (>0.65), got ${lastCx}`);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Local BlazeFace Neural Detection: ignores foreground hand + brown leather couch (stays Fill), detects 2 real speakers (Split)', async () => {
+  const screenshotPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Screenshot_From_2026-12-02_17-34-40_7644a165.png'
+  );
+  assert.ok(fs.existsSync(screenshotPath), 'Expected reference screenshot fixture to exist');
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'smartlayout-neural-'));
+  try {
+    // 1. Wide 16:9 frame: Left = hand + brown leather couch + warm lamp, Right = man with cap & headphones
+    const couchSpeakerPath = path.join(tmpDir, 'couch_hand_plus_speaker_16x9.mp4');
+    await runFfmpeg([
+      '-y',
+      '-loop', '1', '-t', '4', '-i', screenshotPath,
+      '-f', 'lavfi', '-i', 'sine=frequency=240:duration=4',
+      '-filter_complex',
+      '[0:v]split=2[top][bot];' +
+        '[top]crop=202:154:96:2,scale=640:720:force_original_aspect_ratio=increase,crop=640:720[left];' +
+        '[bot]crop=202:170:96:158,scale=640:720:force_original_aspect_ratio=increase,crop=640:720[right];' +
+        '[left][right]hstack=inputs=2[v]',
+      '-map', '[v]', '-map', '1:a',
+      '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', couchSpeakerPath,
+    ]);
+
+    const couchAnalysis = await analyzeForSmartLayout({
+      mediaPath: couchSpeakerPath,
+      startTime: 0,
+      endTime: 4,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'n1', start: 0.1, end: 3.8, text: 'Falando sentado no sofá com a mão gesticulando.', speaker: 'Host', words: [] },
+      ],
+    });
+    const couchNonCorner = couchAnalysis.faces.filter((f) => !f.isCornerOverlay);
+    assert.equal(
+      couchNonCorner.length,
+      1,
+      `BlazeFace must detect strictly 1 real face (ignoring hand & brown couch), got ${JSON.stringify(couchNonCorner)}`
+    );
+    assert.equal(couchAnalysis.hasWebcam, false);
+    assert.equal(couchAnalysis.recommendedScenario, 'single_speaker');
+    const couchLayout = composeSmartLayout(couchAnalysis, { preset: 'auto' });
+    assert.equal(couchLayout.intervals[0].mode, 'single_speaker');
+    const speakerCx = couchLayout.intervals[0].regions?.person1?.faceCx ?? 0;
+    assert.ok(
+      speakerCx > 0.65,
+      `Expected Fill crop to center on right-side speaker (>0.65), got ${speakerCx}`
+    );
+
+    // 2. Wide 16:9 frame with 2 real faces side-by-side -> MUST detect strictly 2 faces and choose Split
+    const twoRealPath = path.join(tmpDir, 'two_real_speakers_16x9.mp4');
+    await runFfmpeg([
+      '-y',
+      '-loop', '1', '-t', '4', '-i', screenshotPath,
+      '-f', 'lavfi', '-i', 'sine=frequency=280:duration=4',
+      '-filter_complex',
+      '[0:v]crop=202:170:96:158,scale=640:720:force_original_aspect_ratio=increase,crop=640:720,split=2[l][r];' +
+        '[r]hflip[rf];[l][rf]hstack=inputs=2[v]',
+      '-map', '[v]', '-map', '1:a',
+      '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', twoRealPath,
+    ]);
+
+    const twoRealAnalysis = await analyzeForSmartLayout({
+      mediaPath: twoRealPath,
+      startTime: 0,
+      endTime: 4,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'n2a', start: 0.1, end: 1.9, text: 'Primeiro convidado falando.', speaker: 'Guest 1', words: [] },
+        { id: 'n2b', start: 2.0, end: 3.8, text: 'Segundo convidado respondendo.', speaker: 'Guest 2', words: [] },
+      ],
+    });
+    const twoRealNonCorner = twoRealAnalysis.faces.filter((f) => !f.isCornerOverlay);
+    assert.equal(
+      twoRealNonCorner.length,
+      2,
+      `Expected strictly 2 real speakers, got ${JSON.stringify(twoRealNonCorner)}`
+    );
+    assert.ok(twoRealNonCorner[0].cx < 0.42);
+    assert.ok(twoRealNonCorner[1].cx > 0.58);
+    assert.equal(twoRealAnalysis.recommendedScenario, 'two_speakers');
+    const twoRealLayout = composeSmartLayout(twoRealAnalysis, { preset: 'auto' });
+    assert.equal(twoRealLayout.intervals[0].mode, 'two_speakers');
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+
+
+

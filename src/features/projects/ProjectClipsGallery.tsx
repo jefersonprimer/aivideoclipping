@@ -69,8 +69,8 @@ interface ProjectClipsGalleryProps {
   activeFeatureCount: number;
   searchQuery: string;
   onChangeSearchQuery: (q: string) => void;
-  clipAspectFilter: 'all' | '9:16' | '1:1' | '16:9';
-  onChangeAspectFilter: (aspect: 'all' | '9:16' | '1:1' | '16:9') => void;
+  clipAspectFilter: 'all' | '9:16' | '1:1' | '4:5' | '16:9';
+  onChangeAspectFilter: (aspect: 'all' | '9:16' | '1:1' | '4:5' | '16:9') => void;
   onBack: () => void;
   onOpenEditor: (clipId: string) => void;
   onPreviewClip: (clip: Clip) => void;
@@ -576,7 +576,7 @@ export function ProjectClipsGallery({
 
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="mr-1 text-zinc-400 font-medium">Proporção:</span>
-            {(['all', '9:16', '1:1', '16:9'] as const).map((ratio) => (
+            {(['all', '9:16', '1:1', '4:5', '16:9'] as const).map((ratio) => (
               <button
                 key={ratio}
                 type="button"

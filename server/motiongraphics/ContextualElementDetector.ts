@@ -1,4 +1,5 @@
 import type {
+  AspectRatio,
   MotionElementCategory,
   MotionGraphicsElement,
   MotionHighlightShape,
@@ -137,13 +138,20 @@ export function buildCandidateElementsFromAnalysis(params: {
   analysis: MotionGraphicsAnalysisResult;
   templateId: MotionTemplateId;
   enabledCategories: Record<MotionElementCategory, boolean>;
-  aspectRatio: '9:16' | '16:9' | '1:1';
+  aspectRatio: AspectRatio;
 }): MotionGraphicsElement[] {
   const { analysis, templateId, enabledCategories, aspectRatio } = params;
   const tpl = getMotionTemplate(templateId);
   const candidates: MotionGraphicsElement[] = [];
 
-  const baseFontSize = aspectRatio === '9:16' ? 34 : aspectRatio === '1:1' ? 30 : 28;
+  const baseFontSize =
+    aspectRatio === '9:16'
+      ? 34
+      : aspectRatio === '4:5'
+        ? 32
+        : aspectRatio === '1:1'
+          ? 30
+          : 28;
   const makeBaseStyle = () => ({
     templateId: tpl.id,
     primaryColor: tpl.primaryColor,

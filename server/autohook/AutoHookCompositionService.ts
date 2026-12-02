@@ -114,7 +114,14 @@ export function resolveHookBoxLayout(params: {
   const pos = autoHook.position ?? {
     x: 0.5,
     y: autoHook.placement === 'center' ? 0.48 : autoHook.placement === 'bottom' ? 0.72 : 0.16,
-    maxWidthPct: aspectRatio === '9:16' ? 86 : aspectRatio === '1:1' ? 80 : 68,
+    maxWidthPct:
+      aspectRatio === '9:16'
+        ? 86
+        : aspectRatio === '4:5'
+          ? 84
+          : aspectRatio === '1:1'
+            ? 80
+            : 68,
     autoFaceAvoidance: true,
   };
 
@@ -132,9 +139,11 @@ export function resolveHookBoxLayout(params: {
   const scaleFactor =
     aspectRatio === '9:16'
       ? outWidth / 1080
-      : aspectRatio === '1:1'
-        ? (outWidth / 1080) * 0.9
-        : (outWidth / 1920) * 1.1;
+      : aspectRatio === '4:5'
+        ? (outWidth / 1080) * 0.94
+        : aspectRatio === '1:1'
+          ? (outWidth / 1080) * 0.9
+          : (outWidth / 1920) * 1.1;
 
   const fontSize = Math.max(24, Math.round(typo.fontSize * Math.max(0.65, scaleFactor)));
   const maxWidthPx = Math.round(outWidth * (Math.max(42, Math.min(94, pos.maxWidthPct)) / 100));

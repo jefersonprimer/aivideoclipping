@@ -541,6 +541,7 @@ export function ClipEditorView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const bottomVideoRef = useRef<HTMLVideoElement | null>(null);
   const rightVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fourthVideoRef = useRef<HTMLVideoElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const cameraSelectionStart = useRef<{ x: number; y: number } | null>(null);
   const userDrewCameraRef = useRef(false);
@@ -1176,6 +1177,9 @@ export function ClipEditorView({
     if (rightVideoRef.current && previewMode === 'live') {
       rightVideoRef.current.currentTime = target;
     }
+    if (fourthVideoRef.current && previewMode === 'live') {
+      fourthVideoRef.current.currentTime = target;
+    }
     if (beforeCompareVideoRef.current && previewMode === 'live') {
       beforeCompareVideoRef.current.currentTime = target;
     }
@@ -1257,6 +1261,9 @@ export function ClipEditorView({
         camera: overrides?.camera ?? smartLayout.camera,
         respectUserCameraBox: overrides?.respectUserCameraBox ?? userDrewCameraRef.current,
         preset: overrides?.preset ?? smartLayout.preset ?? 'auto',
+        targetAspectRatio: aspectRatio,
+        allowedAiLayouts: clip.aiLayouts,
+        fitCropRatio: clip.fitCropRatio,
         webcamRatio: overrides?.webcamRatio ?? smartLayout.webcamRatio ?? 0.4,
         speakerTopRatio: overrides?.speakerTopRatio ?? smartLayout.speakerTopRatio,
         transitionDurationSec:
@@ -1269,7 +1276,7 @@ export function ClipEditorView({
       setClip(updated);
       setSmartLayout(updated.smartLayout ?? smartLayout);
       setFramingMode('smart_layout');
-      setAspectRatio('9:16');
+      setAspectRatio(updated.aspectRatio ?? aspectRatio);
       onClipUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao sugerir layouts.');
@@ -1292,27 +1299,84 @@ export function ClipEditorView({
     cameraSelectionStart.current = point;
     userDrewCameraRef.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
-    setSmartLayout((prev) => ({ ...prev, autoDetected: false, camera: { ...prev.camera, x: point.x, y: point.y, width: 0.02, height: 0.02 } }));
+    setSmartLayout((prev) => ({
+      ...prev,
+      enabled: true,
+      autoDetected: false,
+      facecamDetected: true,
+      camera: { x: point.x, y: point.y, width: 0.02, height: 0.02 },
+      manualOverrides: {
+        ...prev.manualOverrides,
+        webcam: { zoom: 1, offsetX: 0, offsetY: 0 },
+      },
+    }));
   };
 
   const handleCameraPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const origin = cameraSelectionStart.current;
     if (!selectingCamera || !origin) return;
     const point = pointerPosition(event);
+    const nextCamera = {
+      x: Math.min(origin.x, point.x),
+      y: Math.min(origin.y, point.y),
+      width: Math.max(0.02, Math.abs(point.x - origin.x)),
+      height: Math.max(0.02, Math.abs(point.y - origin.y)),
+    };
     setSmartLayout((prev) => ({
       ...prev,
+      enabled: true,
       autoDetected: false,
-      camera: {
-        x: Math.min(origin.x, point.x), y: Math.min(origin.y, point.y),
-        width: Math.max(0.02, Math.abs(point.x - origin.x)),
-        height: Math.max(0.02, Math.abs(point.y - origin.y)),
-      },
+      facecamDetected: true,
+      camera: nextCamera,
     }));
   };
 
   const handleCameraPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const hadOrigin = Boolean(cameraSelectionStart.current);
     cameraSelectionStart.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!hadOrigin) return;
+    setSmartLayout((prev) => {
+      const hasWebcamInterval = prev.intervals.some(
+        (iv) => iv.mode === 'webcam_gameplay' || iv.mode === 'camera_full'
+      );
+      const safeCam = {
+        x: Math.max(0, Math.min(0.95, prev.camera.x)),
+        y: Math.max(0, Math.min(0.95, prev.camera.y)),
+        width: Math.max(0.05, Math.min(1 - prev.camera.x, prev.camera.width)),
+        height: Math.max(0.05, Math.min(1 - prev.camera.y, prev.camera.height)),
+      };
+      return {
+        ...prev,
+        enabled: true,
+        autoDetected: false,
+        facecamDetected: true,
+        camera: safeCam,
+        manualOverrides: {
+          ...prev.manualOverrides,
+          webcam: { zoom: 1, offsetX: 0, offsetY: 0 },
+        },
+        intervals: prev.intervals.map((iv) => {
+          const nextMode = hasWebcamInterval ? iv.mode : 'webcam_gameplay';
+          const cleanPerson1 =
+            nextMode === 'webcam_gameplay' || nextMode === 'camera_full'
+              ? { ...safeCam }
+              : iv.regions?.person1;
+          return {
+            ...iv,
+            mode: nextMode,
+            regions: iv.regions
+              ? {
+                  ...iv.regions,
+                  ...(cleanPerson1 ? { person1: cleanPerson1 } : {}),
+                }
+              : undefined,
+          };
+        }),
+      };
+    });
   };
 
   const handleGenerateTitles = async (mode: TitleToneMode = 'balanced') => {
@@ -1457,8 +1521,7 @@ export function ClipEditorView({
         startTime,
         endTime,
         aspectRatio:
-          framingMode === 'split_screen' ||
-          (framingMode === 'smart_layout' && !talkingEdit)
+          framingMode === 'split_screen'
             ? '9:16'
             : aspectRatio,
         framingMode,
@@ -3008,7 +3071,7 @@ export function ClipEditorView({
   // Active subtitle chunk for live preview overlay (respecting cleaned cuts in 'after' mode and AI Emojis)
   const activeSubtitleChunk = useMemo(() => {
     if (!subtitleStyle.enabled) return null;
-    const chunkSize = aspectRatio === '9:16' ? 3 : 6;
+    const chunkSize = aspectRatio === '9:16' ? 3 : aspectRatio === '4:5' ? 4 : 6;
     const activeApprovedCuts =
       previewMode === 'live' && compareView === 'after' && speechCleanup.enabled
         ? speechCleanup.changes.filter((c) => c.status === 'approved')
@@ -3414,7 +3477,7 @@ export function ClipEditorView({
   };
 
   const cycleAspectRatio = () => {
-    const order: AspectRatio[] = ['9:16', '1:1', '16:9'];
+    const order: AspectRatio[] = ['9:16', '4:5', '1:1', '16:9'];
     const next = order[(order.indexOf(aspectRatio) + 1) % order.length];
     setAspectRatio(next);
     if (framingMode === 'split_screen' && next !== '9:16') {
@@ -3974,7 +4037,7 @@ export function ClipEditorView({
             <button
               type="button"
               onClick={cycleAspectRatio}
-              title="Clique para alternar a proporção (9:16, 1:1, 16:9)"
+              title="Clique para alternar a proporção (9:16, 4:5, 1:1, 16:9)"
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               <span className="font-mono text-[11px] font-medium text-white tabular-nums">
@@ -4045,17 +4108,18 @@ export function ClipEditorView({
             <div
               className={`relative overflow-hidden rounded-xl border border-white/[0.12] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)] ${
                 selectingCamera && framingMode === 'smart_layout'
-                  ? 'w-full max-w-2xl max-h-full'
+                  ? 'inline-flex items-center justify-center max-w-2xl max-h-full'
                   : aspectRatio === '9:16'
                     ? 'aspect-[9/16] h-full max-h-[540px] min-h-[220px] w-auto max-w-full'
-                    : aspectRatio === '1:1'
-                      ? 'aspect-square h-full max-h-[480px] min-h-[220px] w-auto max-w-full'
-                      : 'aspect-video w-full max-w-2xl max-h-full'
+                    : aspectRatio === '4:5'
+                      ? 'aspect-[4/5] h-full max-h-[520px] min-h-[220px] w-auto max-w-full'
+                      : aspectRatio === '1:1'
+                        ? 'aspect-square h-full max-h-[480px] min-h-[220px] w-auto max-w-full'
+                        : 'aspect-video w-full max-w-2xl max-h-full'
               }`}
-              style={selectingCamera && framingMode === 'smart_layout' ? { aspectRatio: `${media.width}/${media.height}` } : undefined}
             >
               {selectingCamera && framingMode === 'smart_layout' ? (
-                <>
+                <div className="relative inline-block max-h-full max-w-full">
                   <video
                     ref={videoRef}
                     playsInline
@@ -4069,7 +4133,7 @@ export function ClipEditorView({
                     onPlay={() => setIsPlaying(true)}
                     onPause={() => setIsPlaying(false)}
                     onError={(e) => handleVideoElementError(e, 'o vídeo para reprodução')}
-                    className="pointer-events-none absolute inset-0 h-full w-full object-fill"
+                    className="pointer-events-none block max-h-[500px] max-w-full w-auto h-auto"
                   />
                   <div
                     className="absolute inset-0 cursor-crosshair touch-none"
@@ -4096,7 +4160,7 @@ export function ClipEditorView({
                       }}>{isPlaying ? 'Pausar' : 'Continuar'}</button>
                     </div>
                   </div>
-                </>
+                </div>
               ) : previewMode === 'rendered' && clip.renderStatus === 'ready' ? (
                 <video
                   ref={videoRef}
@@ -4169,7 +4233,7 @@ export function ClipEditorView({
                             width: `${(1 / Math.max(0.01, fallbackCrop.normW)) * 100}%`,
                             height: `${(1 / Math.max(0.01, fallbackCrop.normH)) * 100}%`,
                             objectFit: 'fill',
-                            transform: `translate3d(${(-fallbackCrop.normX / Math.max(0.01, fallbackCrop.normW)) * 100}%, ${(-fallbackCrop.normY / Math.max(0.01, fallbackCrop.normH)) * 100}%, 0)`,
+                            transform: `translate3d(${-fallbackCrop.normX * 100}%, ${-fallbackCrop.normY * 100}%, 0)`,
                           }}
                         />
                       </div>
@@ -4177,7 +4241,11 @@ export function ClipEditorView({
                   }
 
                   const geom = resolveIntervalCompositionGeometry({
-                    config: smartLayout,
+                    config: {
+                      ...smartLayout,
+                      targetAspectRatio: aspectRatio,
+                      fitCropRatio: smartLayout.fitCropRatio ?? clip?.fitCropRatio,
+                    },
                     interval: activeInterval,
                     srcWidth: media.width,
                     srcHeight: media.height,
@@ -4189,12 +4257,14 @@ export function ClipEditorView({
                     cellIdx: number
                   ) => {
                     const isPrimary = cellIdx === 0;
-                    const isSecond = cellIdx === 1;
-                    const cellRef = isPrimary
-                      ? videoRef
-                      : isSecond
-                        ? bottomVideoRef
-                        : rightVideoRef;
+                    const cellRef =
+                      cellIdx === 0
+                        ? videoRef
+                        : cellIdx === 1
+                          ? bottomVideoRef
+                          : cellIdx === 2
+                            ? rightVideoRef
+                            : fourthVideoRef;
 
                     const crop = cell.crop;
                     const coverStyle: React.CSSProperties = {
@@ -4206,15 +4276,28 @@ export function ClipEditorView({
                       width: `${(1 / Math.max(0.01, crop.normW)) * 100}%`,
                       height: `${(1 / Math.max(0.01, crop.normH)) * 100}%`,
                       objectFit: 'fill',
-                      transform: `translate3d(${(-crop.normX / Math.max(0.01, crop.normW)) * 100}%, ${(-crop.normY / Math.max(0.01, crop.normH)) * 100}%, 0)`,
+                      transform: `translate3d(${-crop.normX * 100}%, ${-crop.normY * 100}%, 0)`,
                       transition:
                         transMs > 0 ? `transform ${Math.min(450, transMs)}ms ease-out` : undefined,
                     };
 
+                    const fitInnerAspect = crop.cropW / Math.max(1, crop.cropH);
+                    const cellContainerAspect = cell.outW / Math.max(1, cell.outH);
+                    const fitBoxStyle: React.CSSProperties =
+                      fitInnerAspect >= cellContainerAspect
+                        ? {
+                            width: '100%',
+                            height: `${(cellContainerAspect / fitInnerAspect) * 100}%`,
+                          }
+                        : {
+                            height: '100%',
+                            width: `${(fitInnerAspect / cellContainerAspect) * 100}%`,
+                          };
+
                     return (
                       <div
                         key={`${cell.id}-${cellIdx}`}
-                        className="absolute overflow-hidden bg-black"
+                        className="absolute overflow-hidden bg-black flex items-center justify-center"
                         style={{
                           left: `${(cell.outX / geom.canvasWidth) * 100}%`,
                           top: `${(cell.outY / geom.canvasHeight) * 100}%`,
@@ -4226,56 +4309,75 @@ export function ClipEditorView({
                               : undefined,
                         }}
                       >
-                        <video
-                          ref={cellRef}
-                          playsInline
-                          preload="auto"
-                          muted={
-                            isPrimary
-                              ? usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive
-                              : true
+                        {cell.fitContain && (
+                          <div
+                            className="absolute inset-0 scale-110 bg-zinc-900/90 backdrop-blur-2xl"
+                            style={{
+                              background:
+                                'radial-gradient(circle at center, rgba(63,63,70,0.45), rgba(9,9,11,0.95))',
+                            }}
+                          />
+                        )}
+                        <div
+                          className={
+                            cell.fitContain
+                              ? 'relative overflow-hidden shadow-2xl'
+                              : 'relative h-full w-full overflow-hidden'
                           }
-                          src={`/api/v1/media/${media.id}/stream${isPrimary ? '' : `?layer=${cell.id}_${cellIdx}`}`}
-                          onLoadedMetadata={(event) => {
-                            const syncTarget =
-                              !isPrimary && videoRef.current && videoRef.current.readyState >= 1
-                                ? videoRef.current.currentTime
-                                : Math.max(startTime, Math.min(endTime, currentTime || startTime));
-                            event.currentTarget.currentTime = syncTarget;
-                            if (!isPrimary && videoRef.current && !videoRef.current.paused) {
-                              void event.currentTarget.play().catch(() => undefined);
+                          style={cell.fitContain ? fitBoxStyle : undefined}
+                        >
+                          <video
+                            ref={cellRef}
+                            playsInline
+                            preload="auto"
+                            muted={
+                              isPrimary
+                                ? usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive
+                                : true
                             }
-                          }}
-                          onPlay={
-                            isPrimary
-                              ? () => {
-                                  setIsPlaying(true);
-                                  const mainT = videoRef.current?.currentTime ?? startTime;
-                                  [bottomVideoRef.current, rightVideoRef.current].forEach((sec) => {
-                                    if (!sec) return;
-                                    if (sec.readyState >= 1) sec.currentTime = mainT;
-                                    void sec.play().catch(() => undefined);
-                                  });
-                                }
-                              : undefined
-                          }
-                          onPause={
-                            isPrimary
-                              ? () => {
-                                  setIsPlaying(false);
-                                  bottomVideoRef.current?.pause();
-                                  rightVideoRef.current?.pause();
-                                }
-                              : undefined
-                          }
-                          onTimeUpdate={isPrimary ? handleTimeUpdate : undefined}
-                          onError={
-                            isPrimary
-                              ? (e) => handleVideoElementError(e, 'o vídeo para reprodução')
-                              : undefined
-                          }
-                          style={coverStyle}
-                        />
+                            src={`/api/v1/media/${media.id}/stream${isPrimary ? '' : `?layer=${cell.id}_${cellIdx}`}`}
+                            onLoadedMetadata={(event) => {
+                              const syncTarget =
+                                !isPrimary && videoRef.current && videoRef.current.readyState >= 1
+                                  ? videoRef.current.currentTime
+                                  : Math.max(startTime, Math.min(endTime, currentTime || startTime));
+                              event.currentTarget.currentTime = syncTarget;
+                              if (!isPrimary && videoRef.current && !videoRef.current.paused) {
+                                void event.currentTarget.play().catch(() => undefined);
+                              }
+                            }}
+                            onPlay={
+                              isPrimary
+                                ? () => {
+                                    setIsPlaying(true);
+                                    const mainT = videoRef.current?.currentTime ?? startTime;
+                                    [bottomVideoRef.current, rightVideoRef.current, fourthVideoRef.current].forEach((sec) => {
+                                      if (!sec) return;
+                                      if (sec.readyState >= 1) sec.currentTime = mainT;
+                                      void sec.play().catch(() => undefined);
+                                    });
+                                  }
+                                : undefined
+                            }
+                            onPause={
+                              isPrimary
+                                ? () => {
+                                    setIsPlaying(false);
+                                    bottomVideoRef.current?.pause();
+                                    rightVideoRef.current?.pause();
+                                    fourthVideoRef.current?.pause();
+                                  }
+                                : undefined
+                            }
+                            onTimeUpdate={isPrimary ? handleTimeUpdate : undefined}
+                            onError={
+                              isPrimary
+                                ? (e) => handleVideoElementError(e, 'o vídeo para reprodução')
+                                : undefined
+                            }
+                            style={coverStyle}
+                          />
+                        </div>
                       </div>
                     );
                   };
@@ -5207,8 +5309,8 @@ export function ClipEditorView({
                   <label className="block text-xs font-medium text-zinc-400 mb-1.5">
                     Proporção do vídeo
                   </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(['9:16', '1:1', '16:9'] as const).map((ratio) => (
+                  <div className="grid grid-cols-4 gap-2">
+                    {(['9:16', '4:5', '1:1', '16:9'] as const).map((ratio) => (
                       <button
                         key={ratio}
                         type="button"
@@ -5218,7 +5320,6 @@ export function ClipEditorView({
                             setFramingMode('center');
                             setCropOffsetX(0.5);
                           }
-                          if (framingMode === 'smart_layout' && ratio !== '9:16') setFramingMode('center');
                         }}
                         className={`rounded-lg border py-2 font-mono text-xs font-medium transition-colors ${
                           aspectRatio === ratio
@@ -5315,7 +5416,6 @@ export function ClipEditorView({
                       onClick={() => {
                         setFramingMode('smart_layout');
                         setSmartCropMode('smart_dynamic');
-                        setAspectRatio('9:16');
                       }}
                       className={`rounded-lg border py-2 px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         framingMode === 'smart_layout' ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300' : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'

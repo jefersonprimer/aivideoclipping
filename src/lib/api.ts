@@ -1,4 +1,5 @@
 import type {
+  AiAvailableLayoutId,
   AiEmojiCategory,
   AiEmojiConfig,
   AppSettings,
@@ -34,6 +35,7 @@ import type {
   EnhanceAudioProgressEvent,
   EnhancementOptions,
   EnrichedProject,
+  FitLayoutCropRatio,
   FramingMode,
   GamingConfig,
   LongVideoConfig,
@@ -91,17 +93,21 @@ export type SfxLibraryClientItem = SfxLibraryItem & { url: string };
 
 const responseCache = new Map<string, { expiresAt: number; value: unknown }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
+const MAX_CONCURRENT_REQUESTS = 4;
+let activeRequestCount = 0;
+const requestWaiters: Array<() => void> = [];
+let rateLimitCooldownUntil = 0;
 
 function parseRetryAfterMs(res: Response): number | null {
   const header = res.headers.get('retry-after');
   if (!header) return null;
   const seconds = Number(header);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(10000, Math.max(400, seconds * 1000));
+    return Math.min(15000, Math.max(500, seconds * 1000));
   }
   const dateMs = Date.parse(header);
   if (Number.isFinite(dateMs)) {
-    return Math.min(10000, Math.max(400, dateMs - Date.now()));
+    return Math.min(15000, Math.max(500, dateMs - Date.now()));
   }
   return null;
 }
@@ -110,30 +116,71 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+async function acquireRequestSlot(): Promise<void> {
+  if (activeRequestCount >= MAX_CONCURRENT_REQUESTS) {
+    await new Promise<void>((resolve) => {
+      requestWaiters.push(resolve);
+    });
+  }
+  activeRequestCount++;
+}
+
+function releaseRequestSlot(): void {
+  activeRequestCount = Math.max(0, activeRequestCount - 1);
+  const next = requestWaiters.shift();
+  if (next) next();
+}
+
 async function fetchWithRetry(
   url: string,
   init?: RequestInit,
-  maxRetries = 4
+  maxRetries = 5
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const retryable503 = method === 'GET' || method === 'HEAD';
 
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(url, init);
-    const shouldRetry =
-      attempt < maxRetries &&
-      (res.status === 429 || (retryable503 && res.status === 503));
-    if (!shouldRetry) {
-      return res;
+  await acquireRequestSlot();
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const cooldownRemaining = rateLimitCooldownUntil - Date.now();
+      if (cooldownRemaining > 0) {
+        await sleepMs(Math.min(12000, cooldownRemaining));
+      }
+
+      const res = await fetch(url, init);
+      const shouldRetry =
+        attempt < maxRetries &&
+        (res.status === 429 || (retryable503 && res.status === 503));
+      if (!shouldRetry) {
+        return res;
+      }
+
+      const retryAfter = parseRetryAfterMs(res);
+      const backoff =
+        Math.min(12000, 900 * Math.pow(2, attempt)) +
+        Math.floor(Math.random() * 350);
+      const waitMs = retryAfter ?? backoff;
+      if (res.status === 429) {
+        rateLimitCooldownUntil = Math.max(
+          rateLimitCooldownUntil,
+          Date.now() + waitMs
+        );
+      }
+      await res.body?.cancel().catch(() => undefined);
+      await sleepMs(waitMs);
     }
-    const retryAfter = parseRetryAfterMs(res);
-    const backoff = Math.min(8000, 650 * Math.pow(2, attempt)) + Math.floor(Math.random() * 250);
-    await res.body?.cancel().catch(() => undefined);
-    await sleepMs(retryAfter ?? backoff);
+  } finally {
+    releaseRequestSlot();
   }
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    invalidateCachePrefix('/api/v1/projects');
+    invalidateCachePrefix('/api/v1/clips');
+    invalidateCachePrefix('/api/v1/jobs');
+  }
   const res = await fetchWithRetry(url, init);
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
@@ -147,14 +194,14 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-function dedupedGet<T>(url: string, ttlMs = 0): Promise<T> {
-  if (ttlMs > 0) {
+function dedupedGet<T>(url: string, ttlMs = 0, force = false): Promise<T> {
+  if (!force && ttlMs > 0) {
     const cached = responseCache.get(url);
     if (cached && cached.expiresAt > Date.now()) {
       return Promise.resolve(cached.value as T);
     }
   }
-  const existing = inFlightGets.get(url);
+  const existing = !force ? inFlightGets.get(url) : undefined;
   if (existing) {
     return existing as Promise<T>;
   }
@@ -182,31 +229,38 @@ function invalidateCachePrefix(prefix: string): void {
 
 export const api = {
   projects: {
-    list: () => dedupedGet<{ projects: EnrichedProject[] }>('/api/v1/projects'),
-    create: (payload: { name: string; description?: string; language?: string }) =>
-      request<{ project: Project }>('/api/v1/projects', {
+    list: (force = false) =>
+      dedupedGet<{ projects: EnrichedProject[] }>('/api/v1/projects', 1500, force),
+    create: (payload: { name: string; description?: string; language?: string }) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ project: Project }>('/api/v1/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }),
-    get: (id: string) =>
+      });
+    },
+    get: (id: string, force = false) =>
       dedupedGet<{
         project: Project;
         media: MediaFile | null;
         transcript: Transcript | null;
         clips: Clip[];
         jobs: ProcessingJob[];
-      }>(`/api/v1/projects/${id}`),
-    update: (id: string, payload: Partial<Project>) =>
-      request<{ project: Project }>(`/api/v1/projects/${id}`, {
+      }>(`/api/v1/projects/${id}`, 1500, force),
+    update: (id: string, payload: Partial<Project>) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ project: Project }>(`/api/v1/projects/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }),
-    delete: (id: string) =>
-      request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
+      });
+    },
+    delete: (id: string) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
         method: 'DELETE',
-      }),
+      });
+    },
     uploadVideo: async (
       projectId: string,
       file: File,
@@ -265,19 +319,24 @@ export const api = {
         }
       );
 
+      invalidateCachePrefix('/api/v1/projects');
       if (onProgress) onProgress(100);
       return result;
     },
-    importUrl: (projectId: string, url: string) =>
-      request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/import-url`, {
+    importUrl: (projectId: string, url: string) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/import-url`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
-      }),
-    createDemoVideo: (projectId: string) =>
-      request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/demo-video`, {
+      });
+    },
+    createDemoVideo: (projectId: string) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ media: MediaFile }>(`/api/v1/projects/${projectId}/demo-video`, {
         method: 'POST',
-      }),
+      });
+    },
     process: (
       projectId: string,
       payload: {
@@ -302,14 +361,18 @@ export const api = {
         enhancements?: EnhancementOptions;
         aspectRatio: AspectRatio;
         framingMode: FramingMode;
+        aiLayouts?: AiAvailableLayoutId[];
+        fitCropRatio?: FitLayoutCropRatio;
         subtitleStyle: SubtitleStyle;
       }
-    ) =>
-      request<{ job: ProcessingJob }>(`/api/v1/projects/${projectId}/process`, {
+    ) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ job: ProcessingJob }>(`/api/v1/projects/${projectId}/process`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      }),
+      });
+    },
     uploadMusic: async (
       projectId: string,
       file: File
@@ -367,10 +430,15 @@ export const api = {
   },
 
   jobs: {
-    cancel: (jobId: string) =>
-      request<{ job: ProcessingJob }>(`/api/v1/jobs/${jobId}/cancel`, {
+    get: (jobId: string) =>
+      dedupedGet<{ job: ProcessingJob }>(`/api/v1/jobs/${jobId}`, 1000),
+    cancel: (jobId: string) => {
+      invalidateCachePrefix('/api/v1/projects');
+      invalidateCachePrefix('/api/v1/jobs');
+      return request<{ job: ProcessingJob }>(`/api/v1/jobs/${jobId}/cancel`, {
         method: 'POST',
-      }),
+      });
+    },
     subscribe: (
       jobId: string,
       onUpdate: (job: ProcessingJob) => void,
@@ -394,15 +462,41 @@ export const api = {
       };
       return () => source.close();
     },
+    subscribeAll: (
+      onSnapshot: (jobs: ProcessingJob[]) => void,
+      onJobUpdate: (job: ProcessingJob) => void,
+      onError?: () => void
+    ): (() => void) => {
+      const source = new EventSource('/api/v1/jobs/events');
+      source.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as
+            | { type: 'snapshot'; jobs: ProcessingJob[] }
+            | { type: 'job'; job: ProcessingJob };
+          if (parsed.type === 'snapshot' && Array.isArray(parsed.jobs)) {
+            onSnapshot(parsed.jobs);
+          } else if (parsed.type === 'job' && parsed.job) {
+            onJobUpdate(parsed.job);
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      };
+      source.onerror = () => {
+        source.close();
+        onError?.();
+      };
+      return () => source.close();
+    },
   },
 
   clips: {
-    get: (id: string) =>
+    get: (id: string, force = false) =>
       dedupedGet<{
         clip: Clip;
         media: MediaFile | null;
         transcript: Transcript | null;
-      }>(`/api/v1/clips/${id}`),
+      }>(`/api/v1/clips/${id}`, 1500, force),
     update: (
       id: string,
       payload: {
@@ -416,6 +510,8 @@ export const api = {
         endTime?: number;
         aspectRatio?: AspectRatio;
         framingMode?: FramingMode;
+        selectedAiLayout?: AiAvailableLayoutId;
+        fitCropRatio?: FitLayoutCropRatio;
         cropOffsetX?: number;
         splitScreen?: SplitScreenConfig;
         smartLayout?: SmartLayoutConfig;
@@ -530,6 +626,9 @@ export const api = {
             camera?: SmartLayoutConfig['camera'];
             respectUserCameraBox?: boolean;
             preset?: SmartLayoutConfig['preset'];
+            targetAspectRatio?: AspectRatio;
+            allowedAiLayouts?: AiAvailableLayoutId[];
+            fitCropRatio?: FitLayoutCropRatio;
             webcamRatio?: number;
             speakerTopRatio?: number;
             transitionDurationSec?: number;
@@ -1497,6 +1596,24 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatEtaLabel(etaSeconds?: number | null): string {
+  if (typeof etaSeconds !== 'number' || !Number.isFinite(etaSeconds) || etaSeconds <= 0) {
+    return '';
+  }
+  if (etaSeconds < 60) {
+    return 'ETA < 1 min';
+  }
+  const mins = Math.ceil(etaSeconds / 60);
+  return `ETA ~${mins} min`;
+}
+
+export function formatJobProgressWithEta(job: Pick<ProcessingJob, 'progress' | 'etaSeconds' | 'status'>): string {
+  const pct = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+  if (job.status === 'completed') return '100%';
+  const eta = formatEtaLabel(job.etaSeconds);
+  return eta ? `${pct}% (${eta})` : `${pct}%`;
 }
 
 export function getThumbnailUrl(relativePath?: string): string | undefined {

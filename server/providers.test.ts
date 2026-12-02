@@ -49,7 +49,7 @@ test('análise por energia de áudio seleciona picos sem sobreposição', () => 
 test('momentsPrompt com intenção cômica prioriza momentos engraçados no ranking', () => {
   const durationSec = 4;
   const mockAnalysis: MultimodalLongVideoAnalysis = {
-    version: 1,
+    version: 2,
     mediaId: 'test-media',
     startTime: 0,
     endTime: durationSec,

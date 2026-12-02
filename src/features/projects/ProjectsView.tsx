@@ -13,7 +13,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import { formatTimecode, getThumbnailUrl } from '../../lib/api';
+import { formatJobProgressWithEta, formatTimecode, getThumbnailUrl } from '../../lib/api';
 import type { EnrichedProject } from '../../types/studio';
 
 interface ProjectsViewProps {
@@ -22,6 +22,7 @@ interface ProjectsViewProps {
   onOpenProject: (projectId: string) => void;
   onNewProject: () => void;
   onDeleteProject: (projectId: string) => Promise<void>;
+  onCancelJob?: (jobId: string) => Promise<void>;
 }
 
 type StatusFilter = 'all' | 'completed' | 'processing' | 'pending';
@@ -31,6 +32,8 @@ type LayoutMode = 'grid' | 'list';
 function getProjectStatusLabel(project: EnrichedProject): {
   label: string;
   tone: 'neutral' | 'active' | 'success' | 'error';
+  progress?: number;
+  detail?: string;
 } {
   const job = project.latestJob;
   if (!project.media) {
@@ -43,12 +46,17 @@ function getProjectStatusLabel(project: EnrichedProject): {
     return { label: 'Concluído', tone: 'success' };
   }
   if (job.status === 'failed') {
-    return { label: 'Falhou', tone: 'error' };
+    return { label: 'Falhou', tone: 'error', detail: job.error || job.message };
   }
   if (job.status === 'cancelled') {
     return { label: 'Cancelado', tone: 'neutral' };
   }
-  return { label: `Processando (${job.progress}%)`, tone: 'active' };
+  return {
+    label: `Processando ${formatJobProgressWithEta(job)}`,
+    tone: 'active',
+    progress: Math.max(2, Math.min(100, job.progress ?? 0)),
+    detail: job.message,
+  };
 }
 
 function formatShortDate(iso: string): string {
@@ -69,12 +77,24 @@ export function ProjectsView({
   onOpenProject,
   onNewProject,
   onDeleteProject,
+  onCancelJob,
 }: ProjectsViewProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [sortOrder, setSortOrder] = useState<SortOrder>('recent');
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('grid');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+
+  const runningCount = useMemo(
+    () =>
+      projects.filter(
+        (p) =>
+          p.latestJob &&
+          !['completed', 'failed', 'cancelled'].includes(p.latestJob.status)
+      ).length,
+    [projects]
+  );
 
   const filteredAndSorted = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -122,6 +142,17 @@ export function ProjectsView({
     }
   };
 
+  const handleCancel = async (e: React.MouseEvent, jobId: string) => {
+    e.stopPropagation();
+    if (!onCancelJob) return;
+    setCancellingJobId(jobId);
+    try {
+      await onCancelJob(jobId);
+    } finally {
+      setCancellingJobId(null);
+    }
+  };
+
   const resetFilters = () => {
     setSearch('');
     setFilter('all');
@@ -138,7 +169,13 @@ export function ProjectsView({
           <p className="mt-1 text-sm text-zinc-400 tabular-nums">
             {projects.length}{' '}
             {projects.length === 1 ? 'projeto cadastrado' : 'projetos cadastrados'}{' '}
-            no seu estúdio.
+            no seu estúdio
+            {runningCount > 0 && (
+              <span className="text-indigo-400">
+                {' '}· {runningCount} em processamento em segundo plano
+              </span>
+            )}
+            .
           </p>
         </div>
 
@@ -320,9 +357,18 @@ export function ProjectsView({
                       {formatTimecode(project.media.durationSec)}
                     </span>
                   )}
+
+                  {status.tone === 'active' && typeof status.progress === 'number' && (
+                    <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-900/90">
+                      <div
+                        className="h-full bg-indigo-500 transition-all duration-300"
+                        style={{ width: `${status.progress}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex flex-1 flex-col justify-between p-4 space-y-4">
+                <div className="flex flex-1 flex-col justify-between p-4 space-y-3">
                   <div className="space-y-1.5 min-w-0">
                     <h3 className="truncate text-sm font-semibold text-zinc-100">
                       {project.name}
@@ -349,63 +395,88 @@ export function ProjectsView({
                         </>
                       )}
                     </div>
-                    {project.description && (
+                    {status.tone === 'active' && status.detail ? (
+                      <p className="truncate text-[11px] text-indigo-300/80 pt-0.5">
+                        {status.detail}
+                      </p>
+                    ) : project.description ? (
                       <p className="truncate text-xs text-zinc-500 pt-0.5">
                         {project.description}
                       </p>
-                    )}
+                    ) : null}
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
-                    <div className="flex items-center gap-1.5 text-xs font-medium min-w-0">
-                      {status.tone === 'success' && (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                      )}
-                      {status.tone === 'error' && (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
-                      )}
-                      {status.tone === 'active' && (
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
-                      )}
-                      {status.tone === 'neutral' && (
-                        <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                      )}
-                      <span
-                        className={`truncate ${
-                          status.tone === 'success'
-                            ? 'text-emerald-400'
-                            : status.tone === 'error'
-                              ? 'text-red-400'
-                              : status.tone === 'active'
-                                ? 'text-indigo-400'
-                                : 'text-zinc-400'
-                        }`}
-                      >
-                        {status.label}
-                      </span>
-                    </div>
+                  <div className="space-y-2 border-t border-zinc-800/80 pt-3">
+                    {status.tone === 'active' && typeof status.progress === 'number' && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full bg-indigo-500 transition-all duration-300"
+                          style={{ width: `${status.progress}%` }}
+                        />
+                      </div>
+                    )}
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenProject(project.id);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        Abrir
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingId === project.id}
-                        onClick={(e) => handleDelete(e, project.id)}
-                        aria-label={`Excluir projeto ${project.name}`}
-                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-950/50 hover:text-red-400 disabled:opacity-50 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-medium min-w-0 tabular-nums">
+                        {status.tone === 'success' && (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                        )}
+                        {status.tone === 'error' && (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                        )}
+                        {status.tone === 'active' && (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
+                        )}
+                        {status.tone === 'neutral' && (
+                          <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                        )}
+                        <span
+                          className={`truncate ${
+                            status.tone === 'success'
+                              ? 'text-emerald-400'
+                              : status.tone === 'error'
+                                ? 'text-red-400'
+                                : status.tone === 'active'
+                                  ? 'text-indigo-300'
+                                  : 'text-zinc-400'
+                          }`}
+                        >
+                          {status.label}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {status.tone === 'active' && project.latestJob && onCancelJob && (
+                          <button
+                            type="button"
+                            disabled={cancellingJobId === project.latestJob.id}
+                            onClick={(e) => void handleCancel(e, project.latestJob!.id)}
+                            className="inline-flex items-center rounded-lg border border-zinc-800 px-2 py-1.5 text-[11px] font-medium text-zinc-400 hover:border-red-900/60 hover:bg-red-950/30 hover:text-red-300 disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenProject(project.id);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          Abrir
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingId === project.id}
+                          onClick={(e) => handleDelete(e, project.id)}
+                          aria-label={`Excluir projeto ${project.name}`}
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-950/50 hover:text-red-400 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -478,39 +549,64 @@ export function ProjectsView({
                         </>
                       )}
                     </div>
+                    {status.tone === 'active' && status.detail && (
+                      <p className="mt-1 truncate text-[11px] text-indigo-300/80">
+                        {status.detail}
+                      </p>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between sm:justify-end gap-5 shrink-0">
-                  <div className="flex items-center gap-1.5 text-xs font-medium">
-                    {status.tone === 'success' && (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
+                  <div className="flex flex-col items-start sm:items-end gap-1 min-w-[170px]">
+                    <div className="flex items-center gap-1.5 text-xs font-medium tabular-nums">
+                      {status.tone === 'success' && (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                      )}
+                      {status.tone === 'error' && (
+                        <AlertCircle className="h-3.5 w-3.5 text-red-500" />
+                      )}
+                      {status.tone === 'active' && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                      )}
+                      {status.tone === 'neutral' && (
+                        <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                      )}
+                      <span
+                        className={
+                          status.tone === 'success'
+                            ? 'text-emerald-400'
+                            : status.tone === 'error'
+                              ? 'text-red-400'
+                              : status.tone === 'active'
+                                ? 'text-indigo-300'
+                                : 'text-zinc-400'
+                        }
+                      >
+                        {status.label}
+                      </span>
+                    </div>
+                    {status.tone === 'active' && typeof status.progress === 'number' && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full bg-indigo-500 transition-all duration-300"
+                          style={{ width: `${status.progress}%` }}
+                        />
+                      </div>
                     )}
-                    {status.tone === 'error' && (
-                      <AlertCircle className="h-3.5 w-3.5 text-red-500" />
-                    )}
-                    {status.tone === 'active' && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-                    )}
-                    {status.tone === 'neutral' && (
-                      <Clock className="h-3.5 w-3.5 text-zinc-500" />
-                    )}
-                    <span
-                      className={
-                        status.tone === 'success'
-                          ? 'text-emerald-400'
-                          : status.tone === 'error'
-                            ? 'text-red-400'
-                            : status.tone === 'active'
-                              ? 'text-indigo-400'
-                              : 'text-zinc-400'
-                      }
-                    >
-                      {status.label}
-                    </span>
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {status.tone === 'active' && project.latestJob && onCancelJob && (
+                      <button
+                        type="button"
+                        disabled={cancellingJobId === project.latestJob.id}
+                        onClick={(e) => void handleCancel(e, project.latestJob!.id)}
+                        className="inline-flex items-center rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-400 hover:border-red-900/60 hover:bg-red-950/30 hover:text-red-300 disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {

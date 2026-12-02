@@ -9,8 +9,17 @@ export type JobStatus =
   | 'failed'
   | 'cancelled';
 
-export type AspectRatio = '9:16' | '16:9' | '1:1';
+export type AspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
 export type FramingMode = 'center' | 'manual' | 'split_screen' | 'smart_layout';
+export type AiAvailableLayoutId =
+  | 'fill'
+  | 'fit'
+  | 'split'
+  | 'three'
+  | 'four'
+  | 'screenshare'
+  | 'gameplay';
+export type FitLayoutCropRatio = 'original' | '16:9' | '4:3' | '1:1';
 
 export type GamingMomentCategory =
   | 'clutch'
@@ -63,17 +72,23 @@ export type SmartLayoutPreset =
   | 'auto'
   | 'single_speaker'
   | 'two_speakers'
+  | 'three_speakers'
+  | 'four_speakers'
   | 'speaker_content'
   | 'two_speakers_content'
   | 'webcam_gameplay'
-  | 'smart_gaming_switch';
+  | 'smart_gaming_switch'
+  | 'fit';
 
 export type SmartLayoutIntervalMode =
   | 'stacked'
   | 'camera_full'
   | 'gameplay_full'
   | 'single_speaker'
+  | 'fit'
   | 'two_speakers'
+  | 'three_speakers'
+  | 'four_speakers'
   | 'speaker_content'
   | 'two_speakers_content'
   | 'webcam_gameplay';
@@ -100,11 +115,31 @@ export interface SmartLayoutRegionAdjustment {
   offsetY?: number;
 }
 
+export type SmartLayoutSceneClass =
+  | 'A_solo_speaker'
+  | 'B_two_dialogue'
+  | 'C_three_dialogue'
+  | 'D_four_grid'
+  | 'E_speaker_screenshare'
+  | 'F_gameplay_facecam'
+  | 'G_object_demo'
+  | 'H_presentation_text';
+
+export interface SmartLayoutValidationReport {
+  passed: boolean;
+  issues: string[];
+  repairedFromMode?: SmartLayoutIntervalMode;
+  duplicatePrevented?: boolean;
+  textClippingPrevented?: boolean;
+}
+
 export interface SmartLayoutCompositionRegions {
   topRegion?: { y: number; height: number };
   bottomRegion?: { y: number; height: number };
   person1?: SmartLayoutRegionAdjustment;
   person2?: SmartLayoutRegionAdjustment;
+  person3?: SmartLayoutRegionAdjustment;
+  person4?: SmartLayoutRegionAdjustment;
   contentRegion?: SmartLayoutRegionAdjustment;
   splitRatioTop?: number;
 }
@@ -113,6 +148,11 @@ export interface SmartLayoutInterval {
   start: number;
   end: number;
   mode: SmartLayoutIntervalMode;
+  sceneClass?: SmartLayoutSceneClass;
+  visibleFaceCount?: number;
+  fitsVerticalSafe?: boolean;
+  locked?: boolean;
+  validation?: SmartLayoutValidationReport;
   confidence?: number;
   focus?: SmartLayoutFocusRegion;
   regions?: SmartLayoutCompositionRegions;
@@ -122,16 +162,24 @@ export interface SmartLayoutInterval {
 
 export interface SmartLayoutAnalysisSummary {
   detectedScenario: SmartLayoutPreset;
+  dominantSceneClass?: SmartLayoutSceneClass;
   speakerCount: number;
   faceCount: number;
   hasWebcam: boolean;
   hasContentRegion: boolean;
   usedVisionWorker: boolean;
+  geminiVisionUsed?: boolean;
+  textOrWideContentDetected?: boolean;
+  objectDemoDetected?: boolean;
+  validationRepairsCount?: number;
 }
 
 export interface SmartLayoutConfig {
   enabled?: boolean;
   preset?: SmartLayoutPreset;
+  targetAspectRatio?: AspectRatio;
+  allowedAiLayouts?: AiAvailableLayoutId[];
+  fitCropRatio?: FitLayoutCropRatio;
   camera: { x: number; y: number; width: number; height: number };
   webcamRatio?: number;
   speakerTopRatio?: number;
@@ -143,6 +191,8 @@ export interface SmartLayoutConfig {
     webcam?: Partial<SmartLayoutRegionAdjustment>;
     person1?: Partial<SmartLayoutRegionAdjustment>;
     person2?: Partial<SmartLayoutRegionAdjustment>;
+    person3?: Partial<SmartLayoutRegionAdjustment>;
+    person4?: Partial<SmartLayoutRegionAdjustment>;
     content?: Partial<SmartLayoutRegionAdjustment>;
   };
   intervals: SmartLayoutInterval[];
@@ -1815,6 +1865,9 @@ export interface Clip {
   aspectRatio: AspectRatio;
   framingMode: FramingMode;
   cropOffsetX: number; // 0.0 (left) to 1.0 (right), 0.5 = center
+  aiLayouts?: AiAvailableLayoutId[];
+  selectedAiLayout?: AiAvailableLayoutId;
+  fitCropRatio?: FitLayoutCropRatio;
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
   smartCropMode?: SmartCropMode;
@@ -1854,6 +1907,8 @@ export interface ProcessingJob {
   status: JobStatus;
   progress: number;
   message: string;
+  etaSeconds?: number | null;
+  estimatedTotalSeconds?: number;
   startedAt?: string;
   completedAt?: string;
   error?: string;
@@ -1896,6 +1951,8 @@ export interface ProcessOptions {
   maxDurationSec: number;
   aspectRatio: AspectRatio;
   framingMode: FramingMode;
+  aiLayouts?: AiAvailableLayoutId[];
+  fitCropRatio?: FitLayoutCropRatio;
   sourceStartTime: number;
   sourceEndTime: number;
   momentsPrompt?: string;

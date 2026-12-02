@@ -166,9 +166,26 @@ export function buildSmartLayoutFilterGraph(params: {
         const inLabel = `[sl${branchIdx++}]`;
         const outCell = `[slc${sceneIdx}_${rowTag}${ci}]`;
         const { cropX, cropY, cropW, cropH } = cell.crop;
-        filters.push(
-          `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${cell.outW}:${cell.outH}:flags=lanczos,${trim},format=yuv420p,setsar=1${outCell}`
-        );
+        if (cell.fitContain) {
+          const bgIn = `[slfit_bg_in${sceneIdx}_${rowTag}${ci}]`;
+          const fgIn = `[slfit_fg_in${sceneIdx}_${rowTag}${ci}]`;
+          const bgOut = `[slfit_bg${sceneIdx}_${rowTag}${ci}]`;
+          const fgOut = `[slfit_fg${sceneIdx}_${rowTag}${ci}]`;
+          filters.push(`${inLabel}split=2${bgIn}${fgIn}`);
+          filters.push(
+            `${bgIn}${trim},scale=${cell.outW}:${cell.outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${cell.outW}:${cell.outH},gblur=sigma=28,eq=brightness=-0.12,format=yuv420p,setsar=1${bgOut}`
+          );
+          filters.push(
+            `${fgIn}${trim},crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${cell.outW}:${cell.outH}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p,setsar=1${fgOut}`
+          );
+          filters.push(
+            `${bgOut}${fgOut}overlay=(W-w)/2:(H-h)/2,format=yuv420p,setsar=1${outCell}`
+          );
+        } else {
+          filters.push(
+            `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${cell.outW}:${cell.outH}:flags=lanczos,${trim},format=yuv420p,setsar=1${outCell}`
+          );
+        }
         return outCell;
       });
       if (cellLabels.length === 1) return cellLabels[0];
@@ -213,7 +230,7 @@ export function buildSmartLayoutFilterGraph(params: {
   return {
     filters,
     outLabel: '[slconcat]',
-    outWidth: 1080,
-    outHeight: 1920,
+    outWidth: geometries[0].canvasWidth,
+    outHeight: geometries[0].canvasHeight,
   };
 }

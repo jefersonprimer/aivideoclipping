@@ -83,6 +83,7 @@ import { createDefaultAutoColorConfig } from './autocolor/AutoColorSelectionServ
 import { generateTitlesForClip } from './titles/TitleGeneratorService.ts';
 import { db, storage } from './storage.ts';
 import type {
+  AiAvailableLayoutId,
   AiEmojiConfig,
   AspectRatio,
   AutoSfxConfig,
@@ -173,13 +174,79 @@ export function subscribeToJob(
   };
 }
 
+export function subscribeToAllJobs(
+  listener: (job: ProcessingJob) => void
+): () => void {
+  jobEmitter.on('job:any', listener);
+  return () => {
+    jobEmitter.off('job:any', listener);
+  };
+}
+
+function estimateInitialJobDurationSec(
+  media: MediaFile,
+  options: ProcessOptions
+): number {
+  const sourceStart = Math.max(0, options.sourceStartTime ?? 0);
+  const sourceEnd = Math.max(sourceStart + 2, options.sourceEndTime ?? media.durationSec);
+  const sourceDuration = Math.max(2, sourceEnd - sourceStart);
+  const targetClips = Math.max(1, options.targetClips ?? 5);
+
+  const txCost = media.hasAudio
+    ? Math.min(240, Math.max(6, sourceDuration * 0.14))
+    : 0;
+  const analysisCost =
+    8 +
+    Math.min(60, sourceDuration * 0.04) +
+    (options.framingMode === 'smart_layout' ? targetClips * 3.5 : targetClips * 1.2);
+  const perClipRenderCost =
+    (options.framingMode === 'smart_layout' ? 9 : 5) +
+    (options.enhancements?.enhanceAudio ? 2 : 0) +
+    (options.enhancements?.autoZoom ? 2 : 0) +
+    (options.enhancements?.speechCleanup ? 2 : 0) +
+    (options.enhancements?.voiceDubbing ? 4 : 0);
+
+  return Math.max(12, Math.round(4 + txCost + analysisCost + targetClips * perClipRenderCost));
+}
+
+function computeJobEtaSeconds(job: ProcessingJob): number | null {
+  if (
+    job.status === 'completed' ||
+    job.status === 'failed' ||
+    job.status === 'cancelled'
+  ) {
+    return 0;
+  }
+
+  const baselineTotal = Math.max(12, job.estimatedTotalSeconds ?? 90);
+  const startMs = Date.parse(job.startedAt ?? job.createdAt);
+  const elapsedSec = Number.isFinite(startMs)
+    ? Math.max(0.5, (Date.now() - startMs) / 1000)
+    : 1;
+
+  if (job.progress <= 5) {
+    return Math.max(4, Math.round(baselineTotal - elapsedSec));
+  }
+  if (job.progress >= 99) {
+    return 2;
+  }
+
+  const observedTotal = elapsedSec / (job.progress / 100);
+  const alpha = Math.min(0.85, Math.max(0, (job.progress - 6) / 55));
+  const blendedTotal = baselineTotal * (1 - alpha) + observedTotal * alpha;
+  return Math.max(2, Math.round(blendedTotal - elapsedSec));
+}
+
 function updateJob(
   job: ProcessingJob,
   patch: Partial<ProcessingJob>
 ): ProcessingJob {
   Object.assign(job, patch);
+  job.etaSeconds = computeJobEtaSeconds(job);
   db.commit();
-  jobEmitter.emit(`job:${job.id}`, { ...job });
+  const snapshot = { ...job };
+  jobEmitter.emit(`job:${job.id}`, snapshot);
+  jobEmitter.emit('job:any', snapshot);
   const cpRel = path.join('job_checkpoints', job.projectId, `${job.id}.json`);
   void storage
     .saveBuffer(
@@ -191,6 +258,7 @@ function updateJob(
           status: job.status,
           progress: job.progress,
           message: job.message,
+          etaSeconds: job.etaSeconds,
           updatedAt: new Date().toISOString(),
         }),
         'utf-8'
@@ -241,6 +309,7 @@ export function startProcessingJob(
     return existingRunning;
   }
 
+  const estimatedTotalSeconds = estimateInitialJobDurationSec(media, options);
   const job: ProcessingJob = {
     id: `job-${crypto.randomUUID().slice(0, 8)}`,
     projectId: project.id,
@@ -248,6 +317,8 @@ export function startProcessingJob(
     status: 'pending',
     progress: 0,
     message: 'Na fila de processamento...',
+    etaSeconds: estimatedTotalSeconds,
+    estimatedTotalSeconds,
     createdAt: new Date().toISOString(),
   };
 
@@ -255,6 +326,7 @@ export function startProcessingJob(
   project.activeJobId = job.id;
   project.updatedAt = new Date().toISOString();
   db.commit();
+  jobEmitter.emit('job:any', { ...job });
 
   // Execute asynchronously without blocking HTTP request
   void runPipeline(job, project, media, options);
@@ -494,6 +566,8 @@ async function runPipeline(
           projectId: project.id,
           mediaId: media.id,
           mediaPath: originalPath,
+          mediaWidth: media.width,
+          mediaHeight: media.height,
           hasAudio: media.hasAudio,
           sourceStartTime,
           sourceEndTime,
@@ -503,6 +577,8 @@ async function runPipeline(
           minDurationSec: options.minDurationSec,
           maxDurationSec: options.maxDurationSec,
           fallbackAspectRatio: options.aspectRatio,
+          aiLayouts: options.aiLayouts,
+          fitCropRatio: options.fitCropRatio,
           momentsPrompt: options.momentsPrompt,
           config: options.longVideo!,
         })
@@ -521,6 +597,8 @@ async function runPipeline(
           projectId: project.id,
           mediaId: media.id,
           mediaPath: originalPath,
+          mediaWidth: media.width,
+          mediaHeight: media.height,
           hasAudio: media.hasAudio,
           language: project.language || 'pt-BR',
           sourceStartTime,
@@ -530,6 +608,8 @@ async function runPipeline(
           maxDurationSec: options.maxDurationSec,
           aspectRatio: options.aspectRatio,
           framingMode: options.framingMode,
+          aiLayouts: options.aiLayouts,
+          fitCropRatio: options.fitCropRatio,
           momentsPrompt: options.momentsPrompt,
           segments: selectedSegments,
           allTranscriptSegments: transcript?.segments ?? [],
@@ -628,7 +708,7 @@ async function runPipeline(
 
     const defaultFramingMode: FramingMode = isGamingMode ? 'smart_layout' : options.framingMode;
     const defaultAspectRatio: AspectRatio =
-      defaultFramingMode === 'split_screen' || defaultFramingMode === 'smart_layout'
+      defaultFramingMode === 'split_screen'
         ? '9:16'
         : options.aspectRatio;
 
@@ -653,17 +733,97 @@ async function runPipeline(
           : 'standard';
 
     const createdClips: Clip[] = [];
+    const allowedAiLayouts = options.aiLayouts?.length ? options.aiLayouts : undefined;
+    const totalCandidates = Math.max(1, candidates.length);
     for (let idx = 0; idx < candidates.length; idx++) {
       checkCancelled(job.id);
       const cand = candidates[idx];
+      if (candidates.length > 1) {
+        const prepPct = Math.min(69, 64 + Math.round(((idx + 0.5) / totalCandidates) * 5));
+        updateJob(job, {
+          status: 'generating',
+          progress: prepPct,
+          message: `Preparando composição e layout do corte ${idx + 1} de ${totalCandidates}...`,
+        });
+      }
       const id = `clip-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
       const framingMode = cand.framingMode ?? defaultFramingMode;
-      const aspectRatio =
-        cand.aspectRatio ??
-        (framingMode === 'split_screen' || framingMode === 'smart_layout'
+      const aspectRatio: AspectRatio =
+        framingMode === 'split_screen'
           ? '9:16'
-          : defaultAspectRatio);
+          : cand.aspectRatio ?? defaultAspectRatio;
+
+      if (framingMode === 'smart_layout' && !cand.smartLayout) {
+        try {
+          cand.smartLayout = await suggestSmartLayout(
+            originalPath,
+            cand.start,
+            cand.end,
+            transcript?.segments ?? [],
+            undefined,
+            {
+              preset: 'auto',
+              targetAspectRatio: aspectRatio,
+              allowedAiLayouts,
+              fitCropRatio: options.fitCropRatio,
+              hasAudio: media.hasAudio,
+              srcWidth: media.width,
+              srcHeight: media.height,
+            }
+          );
+          cand.cropOffsetX = cand.smartLayout.intervals[0]?.focus?.x ?? cand.cropOffsetX ?? 0.5;
+        } catch (slErr) {
+          console.warn(
+            'Análise automática Smart Layout ignorada:',
+            slErr instanceof Error ? slErr.message : slErr
+          );
+        }
+      }
+
+      const selectedAiLayout: AiAvailableLayoutId | undefined = (() => {
+        if (!allowedAiLayouts) return undefined;
+        if (framingMode === 'center' || framingMode === 'manual') {
+          if (allowedAiLayouts.includes('fit') && !allowedAiLayouts.includes('fill')) {
+            return 'fit';
+          }
+          return allowedAiLayouts.includes('fill') ? 'fill' : allowedAiLayouts[0];
+        }
+        if (framingMode === 'split_screen') {
+          if (allowedAiLayouts.includes('split')) return 'split';
+          if (allowedAiLayouts.includes('three')) return 'three';
+          if (allowedAiLayouts.includes('four')) return 'four';
+        }
+        const primaryMode = cand.smartLayout?.intervals?.[0]?.mode;
+        if (
+          (primaryMode === 'webcam_gameplay' || primaryMode === 'camera_full' || primaryMode === 'gameplay_full' || primaryMode === 'stacked') &&
+          allowedAiLayouts.includes('gameplay')
+        ) {
+          return 'gameplay';
+        }
+        if (
+          (primaryMode === 'speaker_content' || primaryMode === 'two_speakers_content') &&
+          allowedAiLayouts.includes('screenshare')
+        ) {
+          return 'screenshare';
+        }
+        if (primaryMode === 'four_speakers' && allowedAiLayouts.includes('four')) {
+          return 'four';
+        }
+        if (primaryMode === 'three_speakers' && allowedAiLayouts.includes('three')) {
+          return 'three';
+        }
+        if (primaryMode === 'two_speakers' && allowedAiLayouts.includes('split')) {
+          return 'split';
+        }
+        if (primaryMode === 'fit' && allowedAiLayouts.includes('fit')) {
+          return 'fit';
+        }
+        if (primaryMode === 'single_speaker' && allowedAiLayouts.includes('fill')) {
+          return 'fill';
+        }
+        return allowedAiLayouts[0];
+      })();
 
       let preparedAutoHook = baseAutoHook ? { ...baseAutoHook } : undefined;
       if (shouldPrepareAutoHook && baseAutoHook) {
@@ -889,6 +1049,9 @@ async function runPipeline(
         aspectRatio,
         framingMode,
         cropOffsetX: cand.cropOffsetX ?? 0.5,
+        aiLayouts: allowedAiLayouts,
+        selectedAiLayout,
+        fitCropRatio: options.fitCropRatio ?? 'original',
         splitScreen: cand.splitScreen,
         smartLayout: cand.smartLayout,
         smartCropMode: cand.smartCropMode,
@@ -1095,7 +1258,7 @@ async function runPipeline(
     for (let i = 0; i < createdClips.length; i++) {
       checkCancelled(job.id);
       const clip = createdClips[i];
-      const pct = 70 + Math.round(((i + 0.5) / total) * 26);
+      const pct = 70 + Math.round(((i + 0.25) / total) * 26);
 
       updateJob(job, {
         status: 'rendering',
@@ -1104,6 +1267,16 @@ async function runPipeline(
       });
 
       await withStageMetrics(job.id, `renderizar corte ${i + 1}/${total} / ffmpeg`, () => renderClipAsset(clip, media, transcript));
+
+      const donePct = 70 + Math.round(((i + 1) / total) * 26);
+      updateJob(job, {
+        status: 'rendering',
+        progress: Math.min(97, donePct),
+        message:
+          i + 1 < total
+            ? `Corte ${i + 1} de ${total} pronto. Avançando para o próximo...`
+            : `Finalizando ${total} ${total === 1 ? 'corte' : 'cortes'}...`,
+      });
     }
 
     checkCancelled(job.id);
@@ -1193,6 +1366,9 @@ export async function renderClipAsset(
             hasAudio: media.hasAudio,
             srcWidth: media.width,
             srcHeight: media.height,
+            targetAspectRatio: clip.aspectRatio,
+            allowedAiLayouts: clip.aiLayouts,
+            fitCropRatio: clip.fitCropRatio,
           }
         );
         db.commit();
@@ -1487,7 +1663,13 @@ export async function renderClipAsset(
         framingMode: clip.framingMode,
         cropOffsetX: clip.cropOffsetX,
         splitScreen: clip.splitScreen,
-        smartLayout: clip.smartLayout,
+        smartLayout: clip.smartLayout
+          ? {
+              ...clip.smartLayout,
+              targetAspectRatio: clip.aspectRatio,
+              fitCropRatio: clip.smartLayout.fitCropRatio ?? clip.fitCropRatio,
+            }
+          : undefined,
         subtitleEnabled:
           clip.subtitleStyle.enabled ||
           Boolean(hookConfigForRender?.enabled) ||
@@ -1572,6 +1754,8 @@ export async function renderClipAsset(
       aspectRatio: clip.aspectRatio,
       cropOffsetX: clip.cropOffsetX,
       framingMode: clip.framingMode,
+      selectedAiLayout: clip.selectedAiLayout,
+      fitCropRatio: clip.fitCropRatio,
       splitScreen: clip.splitScreen,
       smartLayout: clip.smartLayout,
       adaptiveFraming,
@@ -1817,6 +2001,8 @@ export async function renderLocalizedClipVariant(params: {
     aspectRatio: clip.aspectRatio,
     cropOffsetX: clip.cropOffsetX,
     framingMode: clip.framingMode,
+    selectedAiLayout: clip.selectedAiLayout,
+    fitCropRatio: clip.fitCropRatio,
     splitScreen: clip.splitScreen,
     smartLayout: clip.smartLayout,
     subtitleEnabled:
