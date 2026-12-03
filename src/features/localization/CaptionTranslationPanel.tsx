@@ -23,7 +23,7 @@ import type {
   LocalizationLanguageOption,
   LocalizationProviderOption,
 } from '../../lib/api';
-import { api, formatTimecode } from '../../lib/api';
+import { api, downloadFileFromApi, formatTimecode } from '../../lib/api';
 
 interface CaptionTranslationPanelProps {
   clipId: string;
@@ -677,6 +677,16 @@ export const CaptionTranslationPanel: React.FC<CaptionTranslationPanelProps> = (
                     source: src,
                   })}
                   download
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void downloadFileFromApi(
+                      api.captionTranslation.getExportSubtitlesUrl(clipId, {
+                        format: 'srt',
+                        source: src,
+                      }),
+                      `${clipId}-${src}.srt`
+                    );
+                  }}
                   className="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200 hover:bg-zinc-800"
                 >
                   SRT
@@ -687,6 +697,16 @@ export const CaptionTranslationPanel: React.FC<CaptionTranslationPanelProps> = (
                     source: src,
                   })}
                   download
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void downloadFileFromApi(
+                      api.captionTranslation.getExportSubtitlesUrl(clipId, {
+                        format: 'vtt',
+                        source: src,
+                      }),
+                      `${clipId}-${src}.vtt`
+                    );
+                  }}
                   className="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200 hover:bg-zinc-800"
                 >
                   VTT
@@ -703,6 +723,16 @@ export const CaptionTranslationPanel: React.FC<CaptionTranslationPanelProps> = (
               audioMode: 'original',
             })}
             download
+            onClick={(e) => {
+              e.preventDefault();
+              void downloadFileFromApi(
+                api.clips.getDownloadUrl(clipId, {
+                  subtitleSource: 'translated',
+                  audioMode: 'original',
+                }),
+                `${clipId}-traduzida.mp4`
+              );
+            }}
             className="inline-flex items-center justify-center gap-1 rounded-md border border-zinc-700 bg-[#141416] px-2 py-1.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-800 whitespace-nowrap"
           >
             <Film className="h-3 w-3" />
@@ -714,6 +744,16 @@ export const CaptionTranslationPanel: React.FC<CaptionTranslationPanelProps> = (
               audioMode: 'original',
             })}
             download
+            onClick={(e) => {
+              e.preventDefault();
+              void downloadFileFromApi(
+                api.clips.getDownloadUrl(clipId, {
+                  subtitleSource: 'original',
+                  audioMode: 'original',
+                }),
+                `${clipId}-original.mp4`
+              );
+            }}
             className="inline-flex items-center justify-center gap-1 rounded-md border border-zinc-700 bg-[#141416] px-2 py-1.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-800 whitespace-nowrap"
           >
             <Film className="h-3 w-3" />

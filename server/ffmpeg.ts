@@ -162,11 +162,19 @@ export async function extractFilmstrip(
   outDir: string,
   filePrefix: string,
   durationSec: number,
-  frameCount: number = 8
+  frameCount: number = 8,
+  startSec: number = 0,
+  endSec?: number
 ): Promise<string[]> {
   await fs.promises.mkdir(outDir, { recursive: true });
-  const safeCount = Math.max(2, Math.min(12, Math.round(frameCount)));
+  const safeCount = Math.max(2, Math.min(16, Math.round(frameCount)));
   const safeDuration = Math.max(1, durationSec);
+  const safeStart = Math.max(0, Math.min(safeDuration - 0.5, startSec));
+  const safeEnd =
+    typeof endSec === 'number' && Number.isFinite(endSec)
+      ? Math.max(safeStart + 0.5, Math.min(safeDuration, endSec))
+      : safeDuration;
+  const windowSpan = Math.max(0.5, safeEnd - safeStart);
 
   const filenames: string[] = [];
   for (let i = 0; i < safeCount; i++) {
@@ -185,7 +193,10 @@ export async function extractFilmstrip(
       const outPath = path.join(outDir, name);
       if (fs.existsSync(outPath)) return;
       const ratio = (index + 0.5) / safeCount;
-      const ts = Math.max(0, Math.min(safeDuration - 0.1, safeDuration * ratio));
+      const ts = Math.max(
+        safeStart,
+        Math.min(safeEnd - 0.08, safeStart + windowSpan * ratio)
+      );
       await execFileAsync(
         FFMPEG_PATH,
         [

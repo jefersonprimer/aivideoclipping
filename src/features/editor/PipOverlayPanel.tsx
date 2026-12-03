@@ -6,7 +6,6 @@ import {
   Move,
   PictureInPicture2,
   Repeat,
-  Save,
   Trash2,
   Upload,
   Volume2,
@@ -26,11 +25,9 @@ interface PipOverlayPanelProps {
   projectMedia: MediaFile | null;
   uploading: boolean;
   uploadProgress?: number;
-  saving?: boolean;
   onChange: (next: PipOverlayConfig) => void;
   onUploadFile: (file: File) => void;
   onRemoveVideo: () => void;
-  onSaveNow: () => void;
 }
 
 const PIP_CYCLE_PRESETS = [5, 10, 20, 30] as const;
@@ -57,11 +54,9 @@ export function PipOverlayPanel({
   projectMedia,
   uploading,
   uploadProgress = 0,
-  saving = false,
   onChange,
   onUploadFile,
   onRemoveVideo,
-  onSaveNow,
 }: PipOverlayPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -659,20 +654,6 @@ export function PipOverlayPanel({
           </div>
         )}
       </div>
-
-      <button
-        type="button"
-        disabled={saving}
-        onClick={onSaveNow}
-        className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-[#16161A] px-3.5 py-2.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-800 disabled:opacity-50 transition-colors cursor-pointer"
-      >
-        {saving ? (
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        ) : (
-          <Save className="h-3.5 w-3.5 text-indigo-400" />
-        )}
-        <span>{saving ? 'Salvando PiP...' : 'Salvar ajustes de PiP'}</span>
-      </button>
     </div>
   );
 }

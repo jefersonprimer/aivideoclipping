@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Coins,
   Crosshair,
   Download,
   Eye,
@@ -19,6 +20,7 @@ import {
   Languages,
   Layout,
   Loader2,
+  Menu,
   Mic,
   Music,
   Palette,
@@ -49,6 +51,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  downloadFileFromApi,
   formatTimecode,
   type LocalizationLanguageOption,
   type LocalizationProviderOption,
@@ -337,12 +340,16 @@ interface ClipEditorViewProps {
   clipId: string;
   onBack: (projectId?: string) => void;
   onClipUpdated: () => void;
+  onOpenMobileMenu?: () => void;
+  onOpenCreditsModal?: () => void;
 }
 
 export function ClipEditorView({
   clipId,
   onBack,
   onClipUpdated,
+  onOpenMobileMenu,
+  onOpenCreditsModal,
 }: ClipEditorViewProps) {
   const [clip, setClip] = useState<Clip | null>(null);
   const [media, setMedia] = useState<MediaFile | null>(null);
@@ -549,6 +556,7 @@ export function ClipEditorView({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [rendering, setRendering] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [detectingSplit, setDetectingSplit] = useState(false);
   const [regeneratingTitles, setRegeneratingTitles] = useState(false);
   const [applyingSmartCrop, setApplyingSmartCrop] = useState(false);
@@ -567,6 +575,8 @@ export function ClipEditorView({
   const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | null>(
     null
   );
+  const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
+  const [clipFilmstripFrames, setClipFilmstripFrames] = useState<string[]>([]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -772,6 +782,55 @@ export function ClipEditorView({
       sfxSoloAudioRef.current?.pause();
     };
   }, [loadData]);
+
+  useEffect(() => {
+    if (!media?.id) {
+      setFilmstripFrames([]);
+      return;
+    }
+    let cancelled = false;
+    void api.media
+      .getFilmstrip(media.id, { count: 12 })
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.frames)) {
+          setFilmstripFrames(res.frames);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [media?.id]);
+
+  const isFullVideoWindow =
+    !media || endTime - startTime >= Math.max(1, media.durationSec) * 0.92;
+
+  useEffect(() => {
+    if (!media?.id || draggingHandle) return;
+    if (isFullVideoWindow) {
+      setClipFilmstripFrames([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api.media
+        .getFilmstrip(media.id, {
+          start: startTime,
+          end: endTime,
+          count: 12,
+        })
+        .then((res) => {
+          if (!cancelled && Array.isArray(res.frames)) {
+            setClipFilmstripFrames(res.frames);
+          }
+        })
+        .catch(() => undefined);
+    }, 380);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [media?.id, startTime, endTime, isFullVideoWindow, draggingHandle]);
 
   useEffect(() => {
     if (!clip || !autoHook.enabled || autoHook.mode !== 'visual_intro') {
@@ -2762,6 +2821,31 @@ export function ClipEditorView({
     }
   };
 
+  const handleExportDownload = async (
+    url: string,
+    fallbackFilename: string,
+    options?: { ensureRendered?: boolean }
+  ) => {
+    if (!clip || exporting) return;
+    setExportMenuOpen(false);
+    setExporting(true);
+    setError(null);
+    try {
+      if (options?.ensureRendered && clip.renderStatus !== 'ready') {
+        const saved = await handleSave();
+        if (!saved) return;
+        const { clip: rendered } = await api.clips.render(clip.id);
+        setClip(rendered);
+        onClipUpdated();
+      }
+      await downloadFileFromApi(url, fallbackFilename);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao exportar arquivo.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleGenerateAiEmojis = async () => {
     if (!clip) return;
     setGeneratingAiEmojis(true);
@@ -3622,23 +3706,92 @@ export function ClipEditorView({
 
   if (loading) {
     return (
-      <div className="flex h-[calc(100vh-56px)] items-center justify-center">
-        <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
+        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {onOpenMobileMenu && (
+              <button
+                type="button"
+                onClick={onOpenMobileMenu}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onBack()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+              aria-label="Voltar para o projeto"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <span className="text-xs text-zinc-400">Carregando editor...</span>
+          </div>
+          {onOpenCreditsModal && (
+            <button
+              type="button"
+              onClick={onOpenCreditsModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Coins className="h-3.5 w-3.5" />
+              Adicionar Créditos
+            </button>
+          )}
+        </header>
+        <div className="flex flex-1 items-center justify-center">
+          <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+        </div>
       </div>
     );
   }
 
   if (!clip || !media) {
     return (
-      <div className="p-8 text-center">
-        <p className="text-sm text-red-400">{error || 'Corte não encontrado.'}</p>
-        <button
-          type="button"
-          onClick={() => onBack()}
-          className="mt-4 rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
-        >
-          Voltar
-        </button>
+      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
+        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {onOpenMobileMenu && (
+              <button
+                type="button"
+                onClick={onOpenMobileMenu}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onBack()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+              aria-label="Voltar para o projeto"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          </div>
+          {onOpenCreditsModal && (
+            <button
+              type="button"
+              onClick={onOpenCreditsModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Coins className="h-3.5 w-3.5" />
+              Adicionar Créditos
+            </button>
+          )}
+        </header>
+        <div className="p-8 text-center">
+          <p className="text-sm text-red-400">{error || 'Corte não encontrado.'}</p>
+          <button
+            type="button"
+            onClick={() => onBack()}
+            className="mt-4 rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
+          >
+            Voltar
+          </button>
+        </div>
       </div>
     );
   }
@@ -3761,10 +3914,20 @@ export function ClipEditorView({
     : clipSegments;
 
   return (
-    <div className="flex h-[calc(100vh-56px)] flex-col bg-[#050507] text-zinc-100">
-      {/* Editor Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#0B0B0D] px-4 py-2.5 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
+      {/* Unified Editor & Studio Top Header */}
+      <header className="flex min-h-14 flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {onOpenMobileMenu && (
+            <button
+              type="button"
+              onClick={onOpenMobileMenu}
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer shrink-0"
+              aria-label="Abrir menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onBack(clip.projectId)}
@@ -3773,15 +3936,12 @@ export function ClipEditorView({
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <h1 className="truncate font-display text-sm font-semibold tracking-tight text-zinc-100 max-w-[260px] sm:max-w-[380px]">
+          <h1 className="truncate font-display text-sm font-semibold tracking-tight text-zinc-100 max-w-[200px] sm:max-w-[300px] xl:max-w-[380px]">
             {title || clip.title}
           </h1>
-          <span className="hidden md:inline-block font-mono text-[11px] text-zinc-500 tabular-nums shrink-0">
-            {formatTimecode(startTime)} – {formatTimecode(endTime)} · {aspectRatio}
-          </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {(talkingEdit || autoColor.enabled || speechCleanup.changes.some((c) => c.status === 'approved')) &&
             previewMode === 'live' && (
             <div className="hidden xl:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#050507] p-0.5">
@@ -3879,11 +4039,16 @@ export function ClipEditorView({
           <div className="relative">
             <button
               type="button"
+              disabled={exporting}
               onClick={() => setExportMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" />
-              Exportar
+              {exporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exporting ? 'Exportando...' : 'Exportar'}
             </button>
 
             {exportMenuOpen && (
@@ -3892,103 +4057,146 @@ export function ClipEditorView({
                 className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-white/[0.1] bg-[#141417] p-1.5 shadow-2xl space-y-1 text-xs"
               >
                 {clip.renderStatus === 'ready' && (
-                  <a
-                    href={api.clips.getDownloadUrl(clip.id)}
-                    download
-                    onClick={() => setExportMenuOpen(false)}
-                    className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-100 hover:bg-white/[0.06]"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleExportDownload(
+                        api.clips.getDownloadUrl(clip.id),
+                        `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.mp4`
+                      )
+                    }
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
                   >
                     <span>MP4 Renderizado (Ativo)</span>
                     <Download className="h-3.5 w-3.5 text-zinc-400" />
-                  </a>
+                  </button>
                 )}
-                <a
-                  href={api.clips.getDownloadUrl(clip.id, {
-                    subtitleSource: 'original',
-                    audioMode: 'original',
-                  })}
-                  download
-                  onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleExportDownload(
+                      api.clips.getDownloadUrl(clip.id, {
+                        subtitleSource: 'original',
+                        audioMode: 'original',
+                      }),
+                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-original.mp4`,
+                      { ensureRendered: true }
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
                 >
                   <span>MP4 Original (Áudio + Leg. Original)</span>
                   <Download className="h-3.5 w-3.5 text-zinc-400" />
-                </a>
+                </button>
                 {captionTranslation.segments.length > 0 && (
                   <>
-                    <a
-                      href={api.clips.getDownloadUrl(clip.id, {
-                        subtitleSource: 'translated',
-                        audioMode: 'original',
-                      })}
-                      download
-                      onClick={() => setExportMenuOpen(false)}
-                      className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleExportDownload(
+                          api.clips.getDownloadUrl(clip.id, {
+                            subtitleSource: 'translated',
+                            audioMode: 'original',
+                          }),
+                          `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-traduzida.mp4`
+                        )
+                      }
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
                     >
                       <span>MP4 Leg. Traduzida ({getLanguageShortTag(captionTranslation.targetLanguage)})</span>
                       <Download className="h-3.5 w-3.5 text-indigo-400" />
-                    </a>
-                    <a
-                      href={api.clips.getDownloadUrl(clip.id, {
-                        subtitleSource: 'bilingual',
-                        audioMode: 'original',
-                      })}
-                      download
-                      onClick={() => setExportMenuOpen(false)}
-                      className="flex items-center justify-between rounded-lg px-2.5 py-2 text-zinc-200 hover:bg-white/[0.06]"
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleExportDownload(
+                          api.clips.getDownloadUrl(clip.id, {
+                            subtitleSource: 'bilingual',
+                            audioMode: 'original',
+                          }),
+                          `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-bilingue.mp4`
+                        )
+                      }
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
                     >
                       <span>MP4 Legenda Bilíngue</span>
                       <Download className="h-3.5 w-3.5 text-zinc-400" />
-                    </a>
+                    </button>
                   </>
                 )}
                 {voiceDubbing.segments.length > 0 && (
-                  <a
-                    href={api.clips.getDownloadUrl(clip.id, {
-                      subtitleSource:
-                        captionTranslation.enabled && captionTranslation.segments.length > 0
-                          ? 'translated'
-                          : 'original',
-                      audioMode: 'dubbed',
-                    })}
-                    download
-                    onClick={() => setExportMenuOpen(false)}
-                    className="flex items-center justify-between rounded-lg px-2.5 py-2 text-emerald-200 hover:bg-white/[0.06]"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleExportDownload(
+                        api.clips.getDownloadUrl(clip.id, {
+                          subtitleSource:
+                            captionTranslation.enabled && captionTranslation.segments.length > 0
+                              ? 'translated'
+                              : 'original',
+                          audioMode: 'dubbed',
+                        }),
+                        `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-dublado.mp4`
+                      )
+                    }
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-emerald-200 hover:bg-white/[0.06] cursor-pointer"
                   >
                     <span>MP4 Dublado ({getLanguageShortTag(voiceDubbing.targetLanguage)})</span>
                     <Download className="h-3.5 w-3.5 text-emerald-400" />
-                  </a>
+                  </button>
                 )}
                 <div className="my-1 border-t border-white/[0.08]" />
-                <a
-                  href={api.captionTranslation.getExportSubtitlesUrl(clip.id, {
-                    format: 'srt',
-                    source: 'auto',
-                  })}
-                  download
-                  onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06]"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleExportDownload(
+                      api.captionTranslation.getExportSubtitlesUrl(clip.id, {
+                        format: 'srt',
+                        source: 'auto',
+                      }),
+                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.srt`
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
                 >
                   <span>Baixar Legendas .SRT</span>
                   <span className="font-mono text-[10px] text-zinc-500">SRT</span>
-                </a>
-                <a
-                  href={api.captionTranslation.getExportSubtitlesUrl(clip.id, {
-                    format: 'vtt',
-                    source: 'auto',
-                  })}
-                  download
-                  onClick={() => setExportMenuOpen(false)}
-                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06]"
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleExportDownload(
+                      api.captionTranslation.getExportSubtitlesUrl(clip.id, {
+                        format: 'vtt',
+                        source: 'auto',
+                      }),
+                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.vtt`
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
                 >
                   <span>Baixar Legendas .VTT</span>
                   <span className="font-mono text-[10px] text-zinc-500">VTT</span>
-                </a>
+                </button>
               </div>
             )}
           </div>
+
+          {onOpenCreditsModal && (
+            <>
+              <div className="hidden sm:block h-5 w-px bg-white/[0.08]" />
+              <button
+                type="button"
+                onClick={onOpenCreditsModal}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Coins className="h-3.5 w-3.5" />
+                Adicionar Créditos
+              </button>
+            </>
+          )}
         </div>
-      </div>
+      </header>
 
       {error && (
         <div className="flex items-center gap-2 border-b border-red-900/50 bg-red-950/30 px-5 py-2 text-xs text-red-300 shrink-0">
@@ -5677,7 +5885,6 @@ export function ClipEditorView({
                 projectMedia={media}
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
-                saving={saving}
                 onChange={(next) => {
                   setPipOverlay(next);
                   setPreviewMode('live');
@@ -5685,7 +5892,6 @@ export function ClipEditorView({
                 }}
                 onUploadFile={(file) => void handleUploadPipVideo(file)}
                 onRemoveVideo={() => void handleRemovePipVideo()}
-                onSaveNow={() => void handleSave()}
               />
             )}
 
@@ -8106,7 +8312,7 @@ export function ClipEditorView({
               ) : (
                 <ChevronUp className="h-3.5 w-3.5" />
               )}
-              <span>{showTimeline ? 'Ocultar timeline' : 'Mostrar timeline'}</span>
+            
             </button>
 
             {previewMode === 'live' && hasCachedDubbedAudio && (
@@ -8181,13 +8387,11 @@ export function ClipEditorView({
             >
               {isPlaying ? (
                 <>
-                  <Pause className="h-3.5 w-3.5" />
-                  Pausar
+                  <Pause className="h-3.5 w-3.5" />    
                 </>
               ) : (
                 <>
                   <Play className="h-3.5 w-3.5" />
-                  Reproduzir
                 </>
               )}
             </button>
@@ -8214,7 +8418,7 @@ export function ClipEditorView({
 
         {/* Collapsible Timeline Tracks Area */}
         {showTimeline && (
-          <div className="max-h-[175px] overflow-y-auto bg-[#08080A] px-4 py-3 space-y-2.5">
+          <div className="max-h-[215px] overflow-y-auto bg-[#08080A] px-4 py-3 space-y-2.5">
             <div
               ref={timelineRef}
               onClick={(e) => {
@@ -8226,11 +8430,48 @@ export function ClipEditorView({
                 );
                 seekToAbsolute(ratio * media.durationSec);
               }}
-              className="relative h-9 w-full cursor-pointer select-none rounded-lg border border-white/[0.08] bg-[#0D0D10]"
+              className="relative h-12 w-full cursor-pointer select-none rounded-lg border border-white/[0.1] bg-[#0D0D10]"
             >
+              {/* Full-video Filmstrip Frames */}
+              <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+                {filmstripFrames.length > 0 ? (
+                  <div className="flex h-full w-full divide-x divide-black/30">
+                    {filmstripFrames.map((frameUrl, idx) => (
+                      <img
+                        key={frameUrl}
+                        src={frameUrl}
+                        alt={`Frame ${idx + 1}`}
+                        draggable={false}
+                        className="h-full min-w-0 flex-1 object-cover"
+                      />
+                    ))}
+                  </div>
+                ) : media.thumbnailRelativePath ? (
+                  <div
+                    className="h-full w-full bg-repeat-x bg-center opacity-50"
+                    style={{
+                      backgroundImage: `url(/api/v1/thumbnails/${media.projectId}/${media.thumbnailRelativePath.split('/').pop()})`,
+                      backgroundSize: 'auto 100%',
+                    }}
+                  />
+                ) : (
+                  <div className="h-full w-full bg-gradient-to-r from-zinc-900 via-zinc-800/50 to-zinc-900" />
+                )}
+
+                {/* Dimmed regions outside active clip window */}
+                <div
+                  className="absolute inset-y-0 left-0 bg-black/70"
+                  style={{ width: `${fullStartPct}%` }}
+                />
+                <div
+                  className="absolute inset-y-0 right-0 bg-black/70"
+                  style={{ width: `${Math.max(0, 100 - fullEndPct)}%` }}
+                />
+              </div>
+
               {/* Selected clip window */}
               <div
-                className="absolute top-0 bottom-0 bg-indigo-500/20 border-y border-indigo-400/70"
+                className="absolute top-0 bottom-0 bg-indigo-500/10 border-y-2 border-indigo-400/90"
                 style={{
                   left: `${fullStartPct}%`,
                   width: `${Math.max(1, fullEndPct - fullStartPct)}%`,
@@ -8241,10 +8482,10 @@ export function ClipEditorView({
                     e.stopPropagation();
                     setDraggingHandle('start');
                   }}
-                  className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-indigo-400 flex items-center justify-center"
+                  className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-indigo-400 flex items-center justify-center shadow"
                   title="Arrastar início do corte"
                 >
-                  <span className="h-4 w-0.5 bg-zinc-950 rounded" />
+                  <span className="h-5 w-0.5 bg-zinc-950 rounded" />
                 </div>
 
                 <div
@@ -8252,24 +8493,68 @@ export function ClipEditorView({
                     e.stopPropagation();
                     setDraggingHandle('end');
                   }}
-                  className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-indigo-400 flex items-center justify-center"
+                  className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-indigo-400 flex items-center justify-center shadow"
                   title="Arrastar fim do corte"
                 >
-                  <span className="h-4 w-0.5 bg-zinc-950 rounded" />
+                  <span className="h-5 w-0.5 bg-zinc-950 rounded" />
                 </div>
               </div>
 
               {/* Playhead */}
               <div
-                className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white"
+                className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
                 style={{
                   left: `${
                     fullStartPct +
                     (relPlayhead / 100) * Math.max(0.5, fullEndPct - fullStartPct)
                   }%`,
                 }}
-              />
+              >
+                <span className="absolute -top-1 left-1/2 -translate-x-1/2 h-2 w-2 rotate-45 bg-white" />
+              </div>
             </div>
+
+            {!isFullVideoWindow && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span className="font-medium text-zinc-300">Frames do corte</span>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    {formatTimecode(startTime)} – {formatTimecode(endTime)}
+                  </span>
+                </div>
+                <div
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const ratio = Math.max(
+                      0,
+                      Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                    );
+                    seekToAbsolute(startTime + ratio * clipDuration);
+                  }}
+                  className="relative h-10 w-full cursor-pointer select-none overflow-hidden rounded-lg border border-white/[0.08] bg-[#0D0D10]"
+                >
+                  {clipFilmstripFrames.length > 0 ? (
+                    <div className="flex h-full w-full divide-x divide-black/30">
+                      {clipFilmstripFrames.map((frameUrl, idx) => (
+                        <img
+                          key={frameUrl}
+                          src={frameUrl}
+                          alt={`Frame do corte ${idx + 1}`}
+                          draggable={false}
+                          className="h-full min-w-0 flex-1 object-cover pointer-events-none"
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="h-full w-full animate-pulse bg-zinc-900/70" />
+                  )}
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
+                    style={{ left: `${relPlayhead}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {talkingEdit && (
               <div className="space-y-1.5 border-t border-white/[0.06] pt-2">

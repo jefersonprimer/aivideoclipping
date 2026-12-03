@@ -502,8 +502,14 @@ export default function App() {
     );
   }
 
+  const isEditorView = route.view === 'editor';
+
   return (
-    <div className="flex min-h-screen bg-[#09090B] text-zinc-100">
+    <div
+      className={`flex bg-[#09090B] text-zinc-100 ${
+        isEditorView ? 'h-screen overflow-hidden' : 'min-h-screen'
+      }`}
+    >
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:flex lg:flex-col lg:border-r lg:border-zinc-800/80 bg-[#0D0D10] shrink-0 ${
@@ -658,34 +664,36 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex flex-1 flex-col min-w-0">
-        {/* Top Contextual Header */}
-        <header className="flex h-14 items-center justify-between gap-4 border-b border-zinc-800/80 bg-[#09090B] px-5 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
-              aria-label="Abrir menu"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-          </div>
+      <div className="flex flex-1 flex-col min-w-0 min-h-0">
+        {/* Top Contextual Header (Editor merges its controls into its own unified top bar) */}
+        {!isEditorView && (
+          <header className="flex h-14 items-center justify-between gap-4 border-b border-zinc-800/80 bg-[#09090B] px-5 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+            </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setCreditsModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Coins className="h-3.5 w-3.5" />
-              Adicionar Créditos
-            </button>
-          </div>
-        </header>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCreditsModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Coins className="h-3.5 w-3.5" />
+                Adicionar Créditos
+              </button>
+            </div>
+          </header>
+        )}
 
         {/* Active View */}
-        <main className="flex-1 overflow-y-auto">
+        <main className={`flex-1 min-h-0 ${isEditorView ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {route.view === 'dashboard' && (
             <DashboardView
               projects={projects}
@@ -747,6 +755,8 @@ export default function App() {
                 }
               }}
               onClipUpdated={loadProjects}
+              onOpenMobileMenu={() => setMobileMenuOpen(true)}
+              onOpenCreditsModal={() => setCreditsModalOpen(true)}
             />
           )}
 

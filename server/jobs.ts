@@ -1861,6 +1861,21 @@ export async function renderLocalizedClipVariant(params: {
   const subRelPath = path.join('subtitles', clip.projectId, `${clip.id}-${variantTag}.ass`);
   const subAbsPath = storage.getFilePath(subRelPath);
 
+  if (fs.existsSync(outAbsPath)) {
+    try {
+      const stat = fs.statSync(outAbsPath);
+      const clipUpdatedMs = Date.parse(clip.updatedAt || clip.renderedAt || '');
+      if (
+        stat.size > 1024 &&
+        (!Number.isFinite(clipUpdatedMs) || stat.mtimeMs >= clipUpdatedMs)
+      ) {
+        return outAbsPath;
+      }
+    } catch {
+      // Proceed to render if stat fails
+    }
+  }
+
   const renderSegments = resolveClipExportTranscriptSegments({
     clip,
     baseSegments: transcript?.segments ?? [],

@@ -22,7 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { formatTimecode, getThumbnailUrl } from '../../lib/api';
+import { downloadFileFromApi, formatTimecode, getThumbnailUrl } from '../../lib/api';
 import type {
   Clip,
   FramingMode,
@@ -799,6 +799,13 @@ export function ProjectClipsGallery({
                           {clip.renderStatus === 'ready' && (
                             <a
                               href={`/api/v1/clips/${clip.id}/download`}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                void downloadFileFromApi(
+                                  `/api/v1/clips/${clip.id}/download`,
+                                  `${clip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.mp4`
+                                );
+                              }}
                               aria-label={`Baixar ${clip.title}`}
                               title="Baixar MP4"
                               className="rounded p-1 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
@@ -960,6 +967,13 @@ export function ProjectClipsGallery({
                         {clip.renderStatus === 'ready' && (
                           <a
                             href={`/api/v1/clips/${clip.id}/download`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              void downloadFileFromApi(
+                                `/api/v1/clips/${clip.id}/download`,
+                                `${clip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.mp4`
+                              );
+                            }}
                             className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
                             title="Baixar MP4"
                           >

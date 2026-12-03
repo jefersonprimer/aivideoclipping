@@ -743,8 +743,26 @@ export const api = {
   },
 
   media: {
-    getFilmstrip: (id: string) =>
-      dedupedGet<{ frames: string[] }>(`/api/v1/media/${id}/filmstrip`, 5 * 60 * 1000),
+    getFilmstrip: (
+      id: string,
+      options?: { start?: number; end?: number; count?: number }
+    ) => {
+      const params = new URLSearchParams();
+      if (typeof options?.start === 'number' && Number.isFinite(options.start)) {
+        params.set('start', options.start.toFixed(1));
+      }
+      if (typeof options?.end === 'number' && Number.isFinite(options.end)) {
+        params.set('end', options.end.toFixed(1));
+      }
+      if (typeof options?.count === 'number' && Number.isFinite(options.count)) {
+        params.set('count', String(Math.round(options.count)));
+      }
+      const qs = params.toString();
+      return dedupedGet<{ frames: string[] }>(
+        `/api/v1/media/${id}/filmstrip${qs ? `?${qs}` : ''}`,
+        5 * 60 * 1000
+      );
+    },
   },
 
   music: {
@@ -1657,7 +1675,67 @@ export const api = {
         }
       ),
   },
+
+  downloadFile: (url: string, fallbackFilename: string) =>
+    downloadFileFromApi(url, fallbackFilename),
 };
+
+export async function downloadFileFromApi(
+  url: string,
+  fallbackFilename: string
+): Promise<void> {
+  const res = await fetch(url, { credentials: 'same-origin' });
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+  if (!res.ok) {
+    let msg = `Falha ao exportar arquivo (HTTP ${res.status}).`;
+    if (contentType.includes('application/json')) {
+      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (data?.error) msg = data.error;
+    }
+    throw new Error(msg);
+  }
+
+  if (contentType.includes('text/html')) {
+    throw new Error(
+      'O servidor retornou HTML em vez do vídeo. Clique em Renderizar MP4 primeiro e tente exportar novamente.'
+    );
+  }
+
+  let filename = fallbackFilename;
+  const disposition = res.headers.get('content-disposition');
+  if (disposition) {
+    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const asciiMatch =
+      disposition.match(/filename="([^"]+)"/i) ||
+      disposition.match(/filename=([^;]+)/i);
+    const rawName = utfMatch?.[1] || asciiMatch?.[1];
+    if (rawName) {
+      try {
+        filename = decodeURIComponent(rawName.trim());
+      } catch {
+        filename = rawName.trim();
+      }
+    }
+  }
+
+  const blob = await res.blob();
+  if (blob.size === 0) {
+    throw new Error('O arquivo exportado está vazio.');
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+  }
+}
 
 export function formatTimecode(seconds: number): string {
   const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);

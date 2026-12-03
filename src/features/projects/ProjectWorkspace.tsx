@@ -63,6 +63,7 @@ import {
 } from './talkingPresets';
 import {
   api,
+  downloadFileFromApi,
   formatBytes,
   formatJobProgressWithEta,
   formatTimecode,
@@ -5473,6 +5474,13 @@ export function ProjectWorkspace({
                             {clip.renderStatus === 'ready' && (
                               <a
                                 href={`/api/v1/clips/${clip.id}/download`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  void downloadFileFromApi(
+                                    `/api/v1/clips/${clip.id}/download`,
+                                    `${clip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.mp4`
+                                  );
+                                }}
                                 className="inline-flex items-center justify-center rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
                                 aria-label={`Baixar ${clip.title}`}
                                 title="Baixar MP4"
@@ -5632,6 +5640,13 @@ export function ProjectWorkspace({
               </button>
               <a
                 href={`/api/v1/clips/${previewClip.id}/download`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  void downloadFileFromApi(
+                    `/api/v1/clips/${previewClip.id}/download`,
+                    `${previewClip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || previewClip.id}.mp4`
+                  );
+                }}
                 className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors"
               >
                 <Download className="h-3.5 w-3.5" />

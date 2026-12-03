@@ -1008,16 +1008,47 @@ async function bootstrap() {
       return;
     }
 
+    const rawCount = Number(req.query.count);
+    const frameCount =
+      Number.isFinite(rawCount) && rawCount >= 2
+        ? Math.min(16, Math.round(rawCount))
+        : 8;
+
+    const rawStart = req.query.start !== undefined ? Number(req.query.start) : 0;
+    const rawEnd = req.query.end !== undefined ? Number(req.query.end) : media.durationSec;
+    const hasCustomRange =
+      (req.query.start !== undefined || req.query.end !== undefined) &&
+      Number.isFinite(rawStart) &&
+      Number.isFinite(rawEnd);
+
+    const startSec = hasCustomRange
+      ? Math.max(0, Math.min(media.durationSec - 0.5, rawStart))
+      : 0;
+    const endSec = hasCustomRange
+      ? Math.max(startSec + 0.5, Math.min(media.durationSec, rawEnd))
+      : media.durationSec;
+
+    const isDefaultFullStrip = !hasCustomRange && frameCount === 8;
+    const filePrefix = isDefaultFullStrip
+      ? media.id
+      : `${media.id}-r${Math.round(startSec * 10)}-${Math.round(endSec * 10)}-n${frameCount}`;
+
     try {
-      let task = filmstripTasks.get(media.id);
+      let task = filmstripTasks.get(filePrefix);
       if (!task) {
         const thumbDir = storage.getFilePath(path.join('thumbnails', media.projectId));
-        task = extractFilmstrip(videoPath, thumbDir, media.id, media.durationSec, 8).finally(
-          () => {
-            filmstripTasks.delete(media.id);
-          }
-        );
-        filmstripTasks.set(media.id, task);
+        task = extractFilmstrip(
+          videoPath,
+          thumbDir,
+          filePrefix,
+          media.durationSec,
+          frameCount,
+          startSec,
+          endSec
+        ).finally(() => {
+          filmstripTasks.delete(filePrefix);
+        });
+        filmstripTasks.set(filePrefix, task);
       }
       const filenames = await task;
       const frames = filenames.map(
@@ -6925,6 +6956,34 @@ async function bootstrap() {
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '') || clip.id;
 
+    const wantsBaseOriginalOnly =
+      !rawLang &&
+      (!rawSubSource || rawSubSource === 'original' || rawSubSource === 'auto') &&
+      (!rawAudioMode || rawAudioMode === 'original' || rawAudioMode === 'auto');
+
+    const baseRenderMatchesOriginal =
+      !clip.voiceDubbing?.enabled &&
+      !clip.captionTranslation?.enabled &&
+      !clip.activeLocalizedLanguage;
+
+    if (
+      wantsBaseOriginalOnly &&
+      baseRenderMatchesOriginal &&
+      clip.renderStatus === 'ready' &&
+      clip.relativeVideoPath &&
+      storage.fileExists(clip.relativeVideoPath)
+    ) {
+      const suffix = [rawSubSource, rawAudioMode].filter(Boolean).join('-');
+      const downloadName = suffix ? `${slug}-${suffix}.mp4` : `${slug}.mp4`;
+      streamVideoWithRange(
+        req,
+        res,
+        storage.getFilePath(clip.relativeVideoPath),
+        downloadName
+      );
+      return;
+    }
+
     if (rawSubSource || rawAudioMode || rawLang) {
       const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
       if (!media) {
@@ -6957,7 +7016,30 @@ async function bootstrap() {
       return;
     }
 
-    if (!clip.relativeVideoPath) {
+    if (!clip.relativeVideoPath || !storage.fileExists(clip.relativeVideoPath)) {
+      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+      if (!media) {
+        res.status(404).json({ error: 'Mídia associada não encontrada.' });
+        return;
+      }
+      const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+      try {
+        const rendered = await renderClipAsset(clip, media, transcript);
+        if (rendered.relativeVideoPath && storage.fileExists(rendered.relativeVideoPath)) {
+          streamVideoWithRange(
+            req,
+            res,
+            storage.getFilePath(rendered.relativeVideoPath),
+            `${slug}.mp4`
+          );
+          return;
+        }
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha ao renderizar vídeo para exportação.',
+        });
+        return;
+      }
       res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
       return;
     }
