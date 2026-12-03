@@ -18,7 +18,7 @@ import {
 import { scanVideoVisualStream, type VisualScanSummary } from './VisualStreamAnalyzer.ts';
 
 export interface MultimodalGamingAnalysis {
-  version: 1;
+  version: 2;
   mediaId: string;
   startTime: number;
   endTime: number;
@@ -61,6 +61,8 @@ export async function analyzeGamingContent(params: {
   endTime: number;
   segments: TranscriptSegment[];
   useFacecamMode: GamingFacecamMode;
+  srcWidth?: number;
+  srcHeight?: number;
   forceRefresh?: boolean;
 }): Promise<MultimodalGamingAnalysis> {
   const startKey = Math.round(params.startTime);
@@ -78,7 +80,7 @@ export async function analyzeGamingContent(params: {
         fs.promises.readFile(cacheAbsPath, 'utf-8')
       );
       const cached = JSON.parse(raw) as MultimodalGamingAnalysis;
-      if (cached && cached.version === 1 && cached.audio?.events?.length) {
+      if (cached && cached.version === 2 && cached.audio?.events?.length) {
         return cached;
       }
     } catch {
@@ -105,7 +107,9 @@ export async function analyzeGamingContent(params: {
     params.startTime,
     durationSec,
     visualScan,
-    params.useFacecamMode
+    params.useFacecamMode,
+    params.srcWidth ?? 1920,
+    params.srcHeight ?? 1080
   );
 
   const [gameplay, facialReactions] = [
@@ -121,7 +125,7 @@ export async function analyzeGamingContent(params: {
   );
 
   const analysis: MultimodalGamingAnalysis = {
-    version: 1,
+    version: 2,
     mediaId: params.mediaId,
     startTime: params.startTime,
     endTime: params.endTime,

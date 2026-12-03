@@ -4,6 +4,10 @@ import {
   CANDIDATE_CAM_ZONES,
   withCandidateFrames,
 } from '../core/SceneDetectionService.ts';
+import {
+  detectExactWebcamOverlayBox,
+  type WebcamBorderBox,
+} from '../core/WebcamBorderDetector.ts';
 import { localVisionProvider } from '../providers.ts';
 import type {
   SmartLayoutDetectedParticipant,
@@ -1407,7 +1411,8 @@ function buildPipWebcamBoxFromDetectedFaces(
   samples: RawFrameMetrics[],
   pipFaces: Array<{ xmin: number; ymin: number; xmax: number; ymax: number; width: number; height: number }>,
   srcWidth: number,
-  srcHeight: number
+  srcHeight: number,
+  exactBorderBox?: WebcamBorderBox | null
 ): SmartLayoutRegionAdjustment {
   const minFaceX = Math.min(...pipFaces.map((f) => f.xmin));
   const maxFaceX = Math.max(...pipFaces.map((f) => f.xmax));
@@ -1417,6 +1422,52 @@ function buildPipWebcamBoxFromDetectedFaces(
   const avgFaceW = pipFaces.reduce((s, f) => s + f.width, 0) / pipFaces.length;
   const groupCx = (minFaceX + maxFaceX) * 0.5;
   const groupCy = (minFaceY + maxFaceY) * 0.5;
+
+  const snappedCount = exactBorderBox
+    ? Number(exactBorderBox.snappedEdges.left) +
+      Number(exactBorderBox.snappedEdges.right) +
+      Number(exactBorderBox.snappedEdges.top) +
+      Number(exactBorderBox.snappedEdges.bottom)
+    : 0;
+
+  if (exactBorderBox && snappedCount >= 2) {
+    // Preserve exact multi-frame rectangular borders (no chat/gameplay bleed), clamping only if 2-3 hosts sit near outer edges.
+    let nx0 = exactBorderBox.x;
+    let nx1 = exactBorderBox.x + exactBorderBox.width;
+    let ny0 = exactBorderBox.y;
+    let ny1 = exactBorderBox.y + exactBorderBox.height;
+
+    if (pipFaces.length >= 2) {
+      nx0 = Math.min(nx0, clamp(minFaceX - Math.max(0.015, avgFaceW * 0.25), 0, 0.88));
+      nx1 = Math.max(nx1, clamp(maxFaceX + Math.max(0.015, avgFaceW * 0.25), 0.12, 1));
+    } else {
+      nx0 = Math.min(nx0, clamp(minFaceX - 0.01, 0, 0.88));
+      nx1 = Math.max(nx1, clamp(maxFaceX + 0.01, 0.12, 1));
+    }
+    ny0 = Math.min(ny0, clamp(minFaceY - 0.01, 0, 0.88));
+    ny1 = Math.max(ny1, clamp(maxFaceY + 0.01, 0.12, 1));
+
+    const nw = clamp(nx1 - nx0, 0.12, 0.46);
+    const nh = clamp(ny1 - ny0, 0.12, 0.46);
+    const srcAspect = Math.max(0.5, srcWidth / Math.max(1, srcHeight));
+    const hasSnappedVert = exactBorderBox.snappedEdges.top && exactBorderBox.snappedEdges.bottom;
+    const targetMinH = clamp((nw * srcAspect) / 1.64, 0.14, 0.4);
+    const finalH =
+      pipFaces.length >= 2 || !hasSnappedVert ? Math.max(nh, targetMinH) : nh;
+    const finalX = clamp(nx0, 0, 1 - nw);
+    const finalY = clamp(finalH > nh ? groupCy - finalH * 0.46 : ny0, 0, 1 - finalH);
+
+    return {
+      x: Number(finalX.toFixed(3)),
+      y: Number(finalY.toFixed(3)),
+      width: Number(nw.toFixed(3)),
+      height: Number(finalH.toFixed(3)),
+      faceCx: Number(groupCx.toFixed(3)),
+      faceCy: Number(groupCy.toFixed(3)),
+      faceHeight: Number(clamp(avgFaceH, 0.06, finalH * 0.65).toFixed(3)),
+      zoom: 1,
+    };
+  }
 
   // Never allow border snapping to slice into outer host faces/shoulders inside a 1-3 host PIP webcam
   const keepBounds = {
@@ -1796,12 +1847,20 @@ export async function analyzeForSmartLayout(
     const smallCornerTrack = visionTracks.find(
       (tr) => (tr.cx < 0.36 || tr.cx > 0.64) && tr.w < 0.14
     );
+    const topZoneLooksLikeCornerPip = Boolean(
+      scoredZones[0] &&
+        scoredZones[0].score >= 0.36 &&
+        scoredZones[0].avgBorderVal >= 16 &&
+        scoredZones[0].outsideMotion >= 1.8
+    );
     const shouldScanCornerCrops =
       uniqueAbsTimestamps.length > 0 &&
-      !fullHasCenteredLargeSpeaker &&
-      (visionTracks.length === 0 ||
+      ((!fullHasCenteredLargeSpeaker &&
+        (visionTracks.length === 0 ||
+          Boolean(smallCornerTrack) ||
+          clipHasWideScreenshareContext)) ||
         Boolean(smallCornerTrack) ||
-        clipHasWideScreenshareContext);
+        topZoneLooksLikeCornerPip);
 
     if (shouldScanCornerCrops) {
       const searchQuadrants = [
@@ -2014,8 +2073,18 @@ export async function analyzeForSmartLayout(
         matchingClusterZone.outsideEdge >= 9.5)
   );
 
-  // Qualify 1..3 small faces localized inside a single corner/inset PIP box when NO studio speaker occupies the main canvas.
-  const pipClusterConfirmed = Boolean(
+  let prefetchedExactCornerBox: WebcamBorderBox | null = null;
+  const cornerOnlySmallFaces =
+    cornerClusterTracks.length >= 1 &&
+    cornerClusterTracks.length <= 3 &&
+    cornerClusterAllOnSameSide &&
+    cornerClusterTracks.every(
+      (t) => t.w <= 0.14 && t.h <= 0.22 && (t.cx < 0.34 || t.cx > 0.66)
+    );
+
+  // Qualify 1..3 small faces localized inside a single corner/inset PIP box when NO studio speaker occupies the main canvas,
+  // OR when a crisp multi-frame rectangular PIP box encloses the corner face while gameplay/content moves outside (e.g. NPC face in GTA).
+  let pipClusterConfirmed = Boolean(
     cornerClusterTracks.length >= 1 &&
       cornerClusterTracks.length <= 3 &&
       nonCornerVisionCandidates.length === 0 &&
@@ -2031,6 +2100,59 @@ export async function analyzeForSmartLayout(
         )) &&
       hasScreenshareOrMotionOutside
   );
+
+  if (
+    !pipClusterConfirmed &&
+    !isSyntheticFlatVideo &&
+    nonCornerVisionCandidates.length > 0 &&
+    cornerOnlySmallFaces &&
+    clusterSpanW <= 0.34 &&
+    clusterSpanH <= 0.32 &&
+    (clusterOutsideStats.avgMotion >= 1.8 || clipHasWideScreenshareContext)
+  ) {
+    const borderCheckTimes =
+      uniqueAbsTimestamps.length > 0
+        ? uniqueAbsTimestamps.slice(0, 4)
+        : [0.18, 0.42, 0.66, 0.86].map((frac) =>
+            Number((startTime + clamp(frac * durationSec, 0.1, Math.max(0.2, durationSec - 0.1))).toFixed(2))
+          );
+    const exactCheck = await detectExactWebcamOverlayBox({
+      mediaPath,
+      timestamps: borderCheckTimes,
+      srcWidth,
+      srcHeight,
+      faces: cornerClusterTracks.map((t) => ({
+        xmin: t.cx - t.w * 0.5,
+        ymin: t.cy - t.h * 0.5,
+        xmax: t.cx + t.w * 0.5,
+        ymax: t.cy + t.h * 0.5,
+        score: t.maxScore,
+      })),
+    }).catch(() => null);
+
+    if (exactCheck && exactCheck.width <= 0.38 && exactCheck.height <= 0.4) {
+      const snappedCount =
+        Number(exactCheck.snappedEdges.left) +
+        Number(exactCheck.snappedEdges.right) +
+        Number(exactCheck.snappedEdges.top) +
+        Number(exactCheck.snappedEdges.bottom);
+      const interiorHorizSnapped =
+        clusterCenterCx < 0.5 ? exactCheck.snappedEdges.right : exactCheck.snappedEdges.left;
+      const interiorVertSnapped =
+        clusterCenterCy < 0.5 ? exactCheck.snappedEdges.bottom : exactCheck.snappedEdges.top;
+      const nonCornerInsideBox = nonCornerVisionCandidates.some(
+        (nc) =>
+          nc.cx >= exactCheck.x - 0.02 &&
+          nc.cx <= exactCheck.x + exactCheck.width + 0.02 &&
+          nc.cy >= exactCheck.y - 0.02 &&
+          nc.cy <= exactCheck.y + exactCheck.height + 0.02
+      );
+      if (!nonCornerInsideBox && (snappedCount >= 3 || (interiorHorizSnapped && interiorVertSnapped))) {
+        pipClusterConfirmed = true;
+        prefetchedExactCornerBox = exactCheck;
+      }
+    }
+  }
 
   if (pipClusterConfirmed) {
     for (const tr of cornerClusterTracks) {
@@ -2130,18 +2252,36 @@ export async function analyzeForSmartLayout(
     const avgScore =
       visionCornerFaces.reduce((s, f) => s + f.maxScore, 0) / visionCornerFaces.length;
     webcamConfidence = Number(clamp(avgScore, 0.7, 0.98).toFixed(2));
+    const cornerFaceSeeds = visionCornerFaces.map((f) => ({
+      xmin: f.cx - f.w * 0.5,
+      xmax: f.cx + f.w * 0.5,
+      ymin: f.cy - f.h * 0.5,
+      ymax: f.cy + f.h * 0.5,
+      width: f.w,
+      height: f.h,
+      score: f.maxScore,
+    }));
+    if (!prefetchedExactCornerBox && !isSyntheticFlatVideo) {
+      const borderTimes =
+        uniqueAbsTimestamps.length > 0
+          ? uniqueAbsTimestamps.slice(0, 4)
+          : [0.18, 0.42, 0.66, 0.86].map((frac) =>
+              Number((startTime + clamp(frac * durationSec, 0.1, Math.max(0.2, durationSec - 0.1))).toFixed(2))
+            );
+      prefetchedExactCornerBox = await detectExactWebcamOverlayBox({
+        mediaPath,
+        timestamps: borderTimes,
+        srcWidth,
+        srcHeight,
+        faces: cornerFaceSeeds,
+      }).catch(() => null);
+    }
     webcamBox = buildPipWebcamBoxFromDetectedFaces(
       rawSamples,
-      visionCornerFaces.map((f) => ({
-        xmin: f.cx - f.w * 0.5,
-        xmax: f.cx + f.w * 0.5,
-        ymin: f.cy - f.h * 0.5,
-        ymax: f.cy + f.h * 0.5,
-        width: f.w,
-        height: f.h,
-      })),
+      cornerFaceSeeds,
       srcWidth,
-      srcHeight
+      srcHeight,
+      prefetchedExactCornerBox
     );
   } else if (heuristicCornerSupported && bestCornerZone) {
     hasWebcam = true;
@@ -2650,11 +2790,27 @@ export async function analyzeForSmartLayout(
               mergedQuadFaces.some((f) => f.count >= 2 || f.score >= 0.6);
             if (!validPersistent) continue;
 
+            const exactShotBorderBox = !isSyntheticFlatVideo
+              ? await detectExactWebcamOverlayBox({
+                  mediaPath,
+                  timestamps: shotPipTimestamps,
+                  srcWidth,
+                  srcHeight,
+                  faces: mergedQuadFaces.map((f) => ({
+                    xmin: f.xmin,
+                    ymin: f.ymin,
+                    xmax: f.xmax,
+                    ymax: f.ymax,
+                    score: f.score,
+                  })),
+                }).catch(() => null)
+              : null;
             shotPipWebcamBox = buildPipWebcamBoxFromDetectedFaces(
               shotSamples,
               mergedQuadFaces,
               srcWidth,
-              srcHeight
+              srcHeight,
+              exactShotBorderBox
             );
             shotPipFaceCount = mergedQuadFaces.length;
             shotHasWidePip = true;

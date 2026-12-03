@@ -496,6 +496,8 @@ async function runPipeline(
           endTime: sourceEndTime,
           segments: selectedSegments,
           useFacecamMode: gamingConfig.useFacecam,
+          srcWidth: media.width,
+          srcHeight: media.height,
         })
       );
 

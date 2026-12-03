@@ -102,6 +102,15 @@ export function buildSmartGamingLayout(params: {
       : gamingConfig.verticalLayout;
 
   const baseCamera = analysis.facecam.box;
+  const anchor = analysis.facecam.faceAnchor;
+  const validAnchor =
+    anchor &&
+    anchor.cx >= baseCamera.x &&
+    anchor.cx <= baseCamera.x + baseCamera.width &&
+    anchor.cy >= baseCamera.y &&
+    anchor.cy <= baseCamera.y + baseCamera.height
+      ? anchor
+      : null;
 
   const defaultWebcamRatio = 0.4;
   const makeRegions = (
@@ -116,9 +125,9 @@ export function buildSmartGamingLayout(params: {
       bottomRegion: { y: ratioTop, height: Number((1 - ratioTop).toFixed(3)) },
       person1: {
         ...baseCamera,
-        faceCx: baseCamera.x + baseCamera.width * 0.5,
-        faceCy: baseCamera.y + baseCamera.height * 0.42,
-        faceHeight: baseCamera.height * 0.44,
+        faceCx: validAnchor ? validAnchor.cx : baseCamera.x + baseCamera.width * 0.5,
+        faceCy: validAnchor ? validAnchor.cy : baseCamera.y + baseCamera.height * 0.42,
+        faceHeight: validAnchor ? validAnchor.height : baseCamera.height * 0.44,
       },
       contentRegion: {
         x: Number(Math.max(0, Math.min(0.38, fx - 0.31)).toFixed(3)),
