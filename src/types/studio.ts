@@ -1862,6 +1862,85 @@ export interface PipOverlayConfig {
   bottomY: number;
 }
 
+export type MediaLibraryKind = 'image' | 'video' | 'audio';
+
+export interface MediaLibraryItem {
+  id: string;
+  projectId: string;
+  kind: MediaLibraryKind;
+  originalFilename: string;
+  mimeType: string;
+  relativePath: string;
+  thumbnailRelativePath?: string;
+  sizeBytes: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  hasAudio?: boolean;
+  isPrimaryMedia?: boolean;
+  createdAt: string;
+}
+
+export type TimelineMediaOverlayMode = 'overlay' | 'fullscreen';
+export type TimelineMediaOverlayFit = 'cover' | 'contain';
+
+export interface TimelineMediaOverlayItem {
+  id: string;
+  libraryItemId?: string;
+  kind: 'image' | 'video';
+  relativePath: string;
+  originalFilename: string;
+  startSec: number;
+  endSec: number;
+  mode: TimelineMediaOverlayMode;
+  fitMode: TimelineMediaOverlayFit;
+  x: number;
+  y: number;
+  width: number;
+  aspectRatio: PipOverlayAspectRatio;
+  borderRadius: number;
+  opacity: number;
+  muted: boolean;
+  volume: number;
+  loopVideo: boolean;
+  srcWidth?: number;
+  srcHeight?: number;
+  durationSec?: number;
+  hasAudio?: boolean;
+}
+
+export interface TimelineAudioOverlayItem {
+  id: string;
+  libraryItemId?: string;
+  relativePath: string;
+  originalFilename: string;
+  startSec: number;
+  endSec: number;
+  volume: number;
+  durationSec?: number;
+}
+
+export interface TimelineSequenceItem {
+  id: string;
+  libraryItemId?: string;
+  kind: 'image' | 'video';
+  relativePath: string;
+  originalFilename: string;
+  durationSec: number;
+  sourceDurationSec?: number;
+  fitMode: TimelineMediaOverlayFit;
+  muted: boolean;
+  volume: number;
+  srcWidth?: number;
+  srcHeight?: number;
+  hasAudio?: boolean;
+}
+
+export interface TimelineMediaSequenceConfig {
+  before: TimelineSequenceItem[];
+  after: TimelineSequenceItem[];
+}
+
 export interface SubtitleStyle {
   enabled: boolean;
   presetId: SubtitlePresetId;
@@ -1964,6 +2043,9 @@ export interface Clip {
   localizedVersions?: Record<string, ClipLocalizedVersion>;
   activeLocalizedLanguage?: string;
   pipOverlay?: PipOverlayConfig;
+  mediaOverlays?: TimelineMediaOverlayItem[];
+  audioOverlays?: TimelineAudioOverlayItem[];
+  mediaSequence?: TimelineMediaSequenceConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

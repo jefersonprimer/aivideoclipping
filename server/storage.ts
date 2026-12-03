@@ -54,6 +54,7 @@ const STORAGE_CATEGORIES = [
   'audio_enhanced',
   'broll_assets',
   'pip_assets',
+  'media_library',
   'sfx_library',
   'sfx_cache',
   'zoom_cache',
@@ -150,6 +151,7 @@ function createInitialDb(): DatabaseState {
   return {
     projects: [],
     mediaFiles: [],
+    mediaLibrary: [],
     transcripts: [],
     clips: [],
     jobs: [],
@@ -192,6 +194,7 @@ class JsonDatabase {
         return {
           projects: parsed.projects ?? initial.projects,
           mediaFiles: parsed.mediaFiles ?? initial.mediaFiles,
+          mediaLibrary: parsed.mediaLibrary ?? initial.mediaLibrary,
           transcripts: parsed.transcripts ?? initial.transcripts,
           clips: (parsed.clips ?? initial.clips).map((c) =>
             c.renderStatus === 'rendering' ? { ...c, renderStatus: 'idle' as const } : c

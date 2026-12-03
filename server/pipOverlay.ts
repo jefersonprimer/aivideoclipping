@@ -320,7 +320,7 @@ function parseHexRgb(hex: string): [number, number, number] {
   ];
 }
 
-async function ensurePipOverlayPngAssets(params: {
+export async function ensurePipOverlayPngAssets(params: {
   cacheDir: string;
   width: number;
   height: number;

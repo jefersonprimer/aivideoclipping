@@ -25,6 +25,10 @@ import {
   probeVideo,
   renderClipVideo,
 } from './ffmpeg.ts';
+import {
+  applyTimelineMediaComposition,
+  clipHasTimelineMedia,
+} from './timelineMedia.ts';
 import { detectSplitScreenTracks } from './splitScreen.ts';
 import { analyzeAdaptiveFraming, type AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import { localSpeakerProvider } from './providers.ts';
@@ -1709,9 +1713,22 @@ export async function renderClipAsset(
         emojiOverlays,
       });
 
+      let finalDurationSec = renderRes.editedDurationSec;
+      if (clipHasTimelineMedia(clip)) {
+        await applyTimelineMediaComposition({
+          clip,
+          mainClipAbsPath: clipAbsPath,
+          outClipAbsPath: clipAbsPath,
+        });
+        const composedProbe = await probeVideo(clipAbsPath).catch(() => undefined);
+        if (composedProbe?.durationSec) {
+          finalDurationSec = composedProbe.durationSec;
+        }
+      }
+
       const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
       const thumbAbsPath = storage.getFilePath(thumbRelPath);
-      const midPoint = Math.max(0.2, renderRes.editedDurationSec * 0.25);
+      const midPoint = Math.max(0.2, finalDurationSec * 0.25);
       await extractThumbnail(clipAbsPath, thumbAbsPath, midPoint).catch(() => undefined);
 
       clip.relativeSubtitlePath = subRelPath;
@@ -1811,9 +1828,22 @@ export async function renderClipAsset(
       pipOverlayCacheDir,
     });
 
+    let finalDurationSec = scRemap.editedDuration;
+    if (clipHasTimelineMedia(clip)) {
+      await applyTimelineMediaComposition({
+        clip,
+        mainClipAbsPath: clipAbsPath,
+        outClipAbsPath: clipAbsPath,
+      });
+      const composedProbe = await probeVideo(clipAbsPath).catch(() => undefined);
+      if (composedProbe?.durationSec) {
+        finalDurationSec = composedProbe.durationSec;
+      }
+    }
+
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
     const thumbAbsPath = storage.getFilePath(thumbRelPath);
-    const midPoint = Math.max(0.2, scRemap.editedDuration * 0.25);
+    const midPoint = Math.max(0.2, finalDurationSec * 0.25);
     await extractThumbnail(clipAbsPath, thumbAbsPath, midPoint).catch(() => undefined);
 
     clip.relativeSubtitlePath = subRelPath;

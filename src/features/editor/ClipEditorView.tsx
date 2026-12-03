@@ -16,12 +16,17 @@ import {
   Eye,
   FileText,
   Film,
+  FolderPlus,
   Globe,
+  Image as ImageIcon,
   Languages,
+  Layers,
   Layout,
   Loader2,
+  Maximize2,
   Menu,
   Mic,
+  Minimize2,
   Music,
   Palette,
   PanelRightClose,
@@ -32,13 +37,13 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
-  RotateCw,
   Save,
   ScanFace,
   Scissors,
   Search,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -53,6 +58,9 @@ import {
   api,
   downloadFileFromApi,
   formatTimecode,
+  getMediaLibraryAssetUrl,
+  getThumbnailUrl,
+  mediaLibraryApi,
   type LocalizationLanguageOption,
   type LocalizationProviderOption,
   type LocalizationVoiceProfileOption,
@@ -61,12 +69,24 @@ import {
 import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
 import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
 import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
+import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
 import { PipOverlayPanel } from './PipOverlayPanel';
 import {
   computePipBoxLayout,
   createDefaultClientPipOverlay,
   resolvePipStreamUrl,
 } from './pipOverlayUtils';
+import {
+  MEDIA_DND_MIME,
+  computeComposedTimelineMetrics,
+  computeTimelineOverlayBoxLayout,
+  createDefaultAudioOverlayFromItem,
+  createDefaultMediaOverlayFromItem,
+  createDefaultSequenceItemFromItem,
+  createEmptyMediaSequence,
+  resolveComposedPlaybackSegment,
+  sanitizeClientMediaSequence,
+} from './timelineMediaUtils';
 import { SmartLayoutPanel } from './SmartLayoutPanel';
 import {
   computeCoverCropRect,
@@ -161,6 +181,7 @@ import {
   type FramingMode,
   type GeneratedTitleSuggestion,
   type MediaFile,
+  type MediaLibraryItem,
   type MotionGraphicsConfig,
   type MusicLibraryTrack,
   type PipOverlayConfig,
@@ -177,6 +198,11 @@ import {
   type TalkingEditClipMetadata,
   type TalkingExportCodec,
   type TalkingExportResolution,
+  type TimelineAudioOverlayItem,
+  type TimelineMediaOverlayItem,
+  type TimelineMediaOverlayMode,
+  type TimelineMediaSequenceConfig,
+  type TimelineSequenceItem,
   type TitleToneMode,
   type Transcript,
   type TranscriptSegment,
@@ -525,6 +551,30 @@ export function ClipEditorView({
   const [uploadingPip, setUploadingPip] = useState(false);
   const [pipUploadProgress, setPipUploadProgress] = useState(0);
   const [pipAnimTimeSec, setPipAnimTimeSec] = useState(0);
+  const [mediaLibraryItems, setMediaLibraryItems] = useState<MediaLibraryItem[]>([]);
+  const [loadingMediaLibrary, setLoadingMediaLibrary] = useState(false);
+  const [uploadingMediaLibrary, setUploadingMediaLibrary] = useState(false);
+  const [mediaLibraryUploadPct, setMediaLibraryUploadPct] = useState(0);
+  const [mediaOverlays, setMediaOverlays] = useState<TimelineMediaOverlayItem[]>([]);
+  const [audioOverlays, setAudioOverlays] = useState<TimelineAudioOverlayItem[]>([]);
+  const [mediaSequence, setMediaSequence] = useState<TimelineMediaSequenceConfig>(
+    createEmptyMediaSequence
+  );
+  const [selectedMediaLayer, setSelectedMediaLayer] =
+    useState<SelectedTimelineMediaLayer | null>(null);
+  const [pendingSequenceEdge, setPendingSequenceEdge] = useState<'before' | 'after' | null>(
+    null
+  );
+  const [replacingOverlayId, setReplacingOverlayId] = useState<string | null>(null);
+  const [composedTimeSec, setComposedTimeSec] = useState(0);
+  const sequenceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayVideoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
+  const audioOverlayRefs = useRef<Record<string, HTMLAudioElement | null>>({});
+  const mediaOverlayTrackRef = useRef<HTMLDivElement | null>(null);
+  const mediaAudioTrackRef = useRef<HTMLDivElement | null>(null);
+  const [mediaTrackDropEdge, setMediaTrackDropEdge] = useState<
+    'overlay' | 'before' | 'after' | 'audio' | null
+  >(null);
 
   // UI state
   const [loading, setLoading] = useState(true);
@@ -532,6 +582,7 @@ export function ClipEditorView({
   const [inspectorTab, setInspectorTab] = useState<
     | 'trim'
     | 'pip'
+    | 'media'
     | 'titles'
     | 'autohook'
     | 'motion'
@@ -549,6 +600,8 @@ export function ClipEditorView({
   >('trim');
   const [previewMode, setPreviewMode] = useState<'live' | 'rendered'>('live');
   const [showTimeline, setShowTimeline] = useState(true);
+  const [showTrimTrack, setShowTrimTrack] = useState(false);
+  const [timelineZoom, setTimelineZoom] = useState(1);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [transcriptSearchOpen, setTranscriptSearchOpen] = useState(false);
   const [transcriptSearch, setTranscriptSearch] = useState('');
@@ -734,6 +787,22 @@ export function ClipEditorView({
           });
       setCaptionTranslation(loadedCaptionTranslation);
       setPipOverlay(createDefaultClientPipOverlay(data.clip.pipOverlay));
+      const loadedOverlays = Array.isArray(data.clip.mediaOverlays)
+        ? data.clip.mediaOverlays
+        : [];
+      const loadedAudios = Array.isArray(data.clip.audioOverlays)
+        ? data.clip.audioOverlays
+        : [];
+      const loadedSeq = sanitizeClientMediaSequence(data.clip.mediaSequence);
+      setMediaOverlays(loadedOverlays);
+      setAudioOverlays(loadedAudios);
+      setMediaSequence(loadedSeq);
+      setSelectedMediaLayer(null);
+      setPendingSequenceEdge(null);
+      setReplacingOverlayId(null);
+      const loadedMetrics = computeComposedTimelineMetrics(loadedDur, loadedSeq);
+      setComposedTimeSec(loadedMetrics.beforeDuration);
+
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -744,6 +813,30 @@ export function ClipEditorView({
       setLoading(false);
     }
   }, [clipId]);
+
+  useEffect(() => {
+    const projectId = clip?.projectId;
+    if (!projectId) {
+      setMediaLibraryItems([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingMediaLibrary(true);
+    void mediaLibraryApi
+      .list(projectId)
+      .then((res) => {
+        if (!cancelled) {
+          setMediaLibraryItems(res.items ?? []);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingMediaLibrary(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clip?.projectId]);
 
   useEffect(() => {
     void loadData();
@@ -1049,15 +1142,236 @@ export function ClipEditorView({
     return () => window.clearInterval(timer);
   }, [isPlaying, previewMode, compareView, talkingEdit, speechCleanup, syncCutSkip]);
 
+  const clipDuration = Math.max(1, endTime - startTime);
+  const composedMetrics = useMemo(
+    () => computeComposedTimelineMetrics(clipDuration, mediaSequence),
+    [clipDuration, mediaSequence]
+  );
+  const hasSequenceMedia =
+    composedMetrics.beforeDuration > 0 || composedMetrics.afterDuration > 0;
+  const activeComposedSegment = useMemo(
+    () => resolveComposedPlaybackSegment(composedTimeSec, startTime, composedMetrics),
+    [composedTimeSec, startTime, composedMetrics]
+  );
+  const activeMediaOverlays = useMemo(() => {
+    if (previewMode !== 'live' || compareView !== 'after') return [];
+    return mediaOverlays.filter(
+      (ov) => composedTimeSec >= ov.startSec && composedTimeSec <= ov.endSec
+    );
+  }, [previewMode, compareView, mediaOverlays, composedTimeSec]);
+
+  const selectedOverlay = useMemo(
+    () =>
+      selectedMediaLayer?.kind === 'overlay'
+        ? mediaOverlays.find((o) => o.id === selectedMediaLayer.id) ?? null
+        : null,
+    [selectedMediaLayer, mediaOverlays]
+  );
+
+  const selectedSequenceItem = useMemo(() => {
+    if (!selectedMediaLayer) return null;
+    if (selectedMediaLayer.kind === 'sequence_before') {
+      const idx = mediaSequence.before.findIndex((i) => i.id === selectedMediaLayer.id);
+      return idx >= 0
+        ? {
+            edge: 'before' as const,
+            index: idx,
+            totalInEdge: mediaSequence.before.length,
+            item: mediaSequence.before[idx],
+          }
+        : null;
+    }
+    if (selectedMediaLayer.kind === 'sequence_after') {
+      const idx = mediaSequence.after.findIndex((i) => i.id === selectedMediaLayer.id);
+      return idx >= 0
+        ? {
+            edge: 'after' as const,
+            index: idx,
+            totalInEdge: mediaSequence.after.length,
+            item: mediaSequence.after[idx],
+          }
+        : null;
+    }
+    return null;
+  }, [selectedMediaLayer, mediaSequence]);
+
+  const selectedAudioOverlay = useMemo(
+    () =>
+      selectedMediaLayer?.kind === 'audio'
+        ? audioOverlays.find((a) => a.id === selectedMediaLayer.id) ?? null
+        : null,
+    [selectedMediaLayer, audioOverlays]
+  );
+
+  // Sync extra audio overlays & video media overlays with playback state
+  useEffect(() => {
+    const active = previewMode === 'live' && compareView === 'after';
+    for (const ao of audioOverlays) {
+      const el = audioOverlayRefs.current[ao.id];
+      if (!el) continue;
+      el.volume = Math.max(0, Math.min(1, ao.volume));
+      const inWindow = active && composedTimeSec >= ao.startSec && composedTimeSec <= ao.endSec;
+      if (inWindow) {
+        const expectedLocal = Math.max(0, composedTimeSec - ao.startSec);
+        const dur = el.duration && Number.isFinite(el.duration) ? el.duration : 0;
+        const target = dur > 0 ? expectedLocal % dur : expectedLocal;
+        if (Math.abs(el.currentTime - target) > 0.35) {
+          el.currentTime = target;
+        }
+        if (isPlaying && el.paused) {
+          void el.play().catch(() => undefined);
+        } else if (!isPlaying && !el.paused) {
+          el.pause();
+        }
+      } else if (!el.paused) {
+        el.pause();
+      }
+    }
+
+    for (const ov of mediaOverlays) {
+      if (ov.kind !== 'video') continue;
+      const vid = overlayVideoRefs.current[ov.id];
+      if (!vid) continue;
+      vid.muted = ov.muted;
+      vid.volume = Math.max(0, Math.min(1, ov.volume));
+      const inWindow = active && composedTimeSec >= ov.startSec && composedTimeSec <= ov.endSec;
+      if (inWindow) {
+        const local = Math.max(0, composedTimeSec - ov.startSec);
+        const vidDur =
+          ov.durationSec && ov.durationSec > 0 ? ov.durationSec : vid.duration || 0;
+        const target =
+          vidDur > 0 ? (ov.loopVideo ? local % vidDur : Math.min(local, vidDur)) : local;
+        if (vid.readyState >= 1 && !vid.seeking && Math.abs(vid.currentTime - target) > 0.35) {
+          vid.currentTime = target;
+        }
+        if (isPlaying && vid.paused && (ov.loopVideo || vidDur <= 0 || local < vidDur)) {
+          void vid.play().catch(() => undefined);
+        } else if (!isPlaying && !vid.paused) {
+          vid.pause();
+        }
+      } else if (!vid.paused) {
+        vid.pause();
+      }
+    }
+  }, [audioOverlays, mediaOverlays, composedTimeSec, isPlaying, previewMode, compareView]);
+
+  // Drive playback smoothly when playhead is inside a before/after sequence item
+  useEffect(() => {
+    if (!isPlaying || previewMode !== 'live' || activeComposedSegment.kind === 'main') {
+      return;
+    }
+
+    const seqVid = sequenceVideoRef.current;
+    if (activeComposedSegment.item.kind === 'video' && seqVid) {
+      seqVid.muted = activeComposedSegment.item.muted;
+      seqVid.volume = Math.max(0, Math.min(1, activeComposedSegment.item.volume));
+      if (seqVid.paused) {
+        void seqVid.play().catch(() => undefined);
+      }
+    }
+
+    let lastTs = performance.now();
+    let rafId = 0;
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      setComposedTimeSec((prev) => {
+        const next = prev + dt;
+        if (
+          activeComposedSegment.kind === 'before' &&
+          next >= composedMetrics.mainStartSec
+        ) {
+          sequenceVideoRef.current?.pause();
+          const video = videoRef.current;
+          if (video) {
+            video.currentTime = startTime;
+            if (bottomVideoRef.current && (framingMode === 'split_screen' || framingMode === 'smart_layout')) {
+              bottomVideoRef.current.currentTime = startTime;
+              void bottomVideoRef.current.play().catch(() => undefined);
+            }
+            if (rightVideoRef.current && framingMode === 'smart_layout') {
+              rightVideoRef.current.currentTime = startTime;
+              void rightVideoRef.current.play().catch(() => undefined);
+            }
+            void video.play().catch(() => undefined);
+          }
+          setCurrentTime(startTime);
+          return composedMetrics.mainStartSec;
+        }
+        if (next >= composedMetrics.totalDuration) {
+          sequenceVideoRef.current?.pause();
+          if (composedMetrics.beforeDuration > 0) {
+            setCurrentTime(startTime);
+            return 0;
+          }
+          const video = videoRef.current;
+          if (video) {
+            video.currentTime = startTime;
+            void video.play().catch(() => undefined);
+          }
+          setCurrentTime(startTime);
+          return composedMetrics.mainStartSec;
+        }
+        return next;
+      });
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    isPlaying,
+    previewMode,
+    activeComposedSegment.kind,
+    activeComposedSegment.kind === 'main' ? '' : activeComposedSegment.item.id,
+    composedMetrics.mainStartSec,
+    composedMetrics.beforeDuration,
+    composedMetrics.totalDuration,
+    startTime,
+    framingMode,
+  ]);
+
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
     if (previewMode === 'live') {
+      if (hasSequenceMedia && activeComposedSegment.kind !== 'main') {
+        return;
+      }
+
       if (syncCutSkip(video)) {
         return;
       }
 
       if (video.currentTime >= endTime) {
+        if (composedMetrics.afterDuration > 0) {
+          video.pause();
+          bottomVideoRef.current?.pause();
+          rightVideoRef.current?.pause();
+          fourthVideoRef.current?.pause();
+          beforeCompareVideoRef.current?.pause();
+          dubAudioRef.current?.pause();
+          enhancedAudioRef.current?.pause();
+          sfxMixAudioRef.current?.pause();
+          setCurrentTime(endTime);
+          setComposedTimeSec(composedMetrics.mainEndSec);
+          return;
+        }
+        if (composedMetrics.beforeDuration > 0) {
+          video.pause();
+          bottomVideoRef.current?.pause();
+          rightVideoRef.current?.pause();
+          fourthVideoRef.current?.pause();
+          beforeCompareVideoRef.current?.pause();
+          dubAudioRef.current?.pause();
+          enhancedAudioRef.current?.pause();
+          sfxMixAudioRef.current?.pause();
+          setCurrentTime(startTime);
+          setComposedTimeSec(0);
+          return;
+        }
+
         video.currentTime = startTime;
         if (bottomVideoRef.current) {
           bottomVideoRef.current.currentTime = startTime;
@@ -1167,11 +1481,15 @@ export function ClipEditorView({
       }
 
       setCurrentTime(video.currentTime);
+      setComposedTimeSec(
+        composedMetrics.beforeDuration + Math.max(0, video.currentTime - startTime)
+      );
     } else {
       dubAudioRef.current?.pause();
       enhancedAudioRef.current?.pause();
       sfxMixAudioRef.current?.pause();
-      setCurrentTime(startTime + video.currentTime);
+      setComposedTimeSec(video.currentTime);
+      setCurrentTime(startTime + Math.max(0, video.currentTime - composedMetrics.beforeDuration));
     }
   };
 
@@ -1194,6 +1512,63 @@ export function ClipEditorView({
     );
   };
 
+  const seekToComposed = (nextComposedSec: number) => {
+    const clampedComposed = Math.max(0, Math.min(composedMetrics.totalDuration, nextComposedSec));
+    setComposedTimeSec(clampedComposed);
+
+    const video = videoRef.current;
+    if (previewMode === 'rendered') {
+      if (video) {
+        video.currentTime = clampedComposed;
+      }
+      setCurrentTime(
+        startTime + Math.max(0, Math.min(clipDuration, clampedComposed - composedMetrics.beforeDuration))
+      );
+      return;
+    }
+
+    const seg = resolveComposedPlaybackSegment(
+      clampedComposed,
+      startTime,
+      composedMetrics
+    );
+    if (seg.kind === 'main') {
+      sequenceVideoRef.current?.pause();
+      setCurrentTime(seg.absSourceTimeSec);
+      if (video) {
+        video.currentTime = seg.absSourceTimeSec;
+        if (isPlaying && video.paused) {
+          void video.play().catch(() => undefined);
+        }
+      }
+      if (bottomVideoRef.current) bottomVideoRef.current.currentTime = seg.absSourceTimeSec;
+      if (rightVideoRef.current) rightVideoRef.current.currentTime = seg.absSourceTimeSec;
+      if (fourthVideoRef.current) fourthVideoRef.current.currentTime = seg.absSourceTimeSec;
+      if (beforeCompareVideoRef.current) beforeCompareVideoRef.current.currentTime = seg.absSourceTimeSec;
+      if (dubAudioRef.current) dubAudioRef.current.currentTime = seg.localTimeSec;
+      if (enhancedAudioRef.current) enhancedAudioRef.current.currentTime = seg.localTimeSec;
+      if (sfxMixAudioRef.current) sfxMixAudioRef.current.currentTime = seg.localTimeSec;
+    } else {
+      video?.pause();
+      bottomVideoRef.current?.pause();
+      rightVideoRef.current?.pause();
+      fourthVideoRef.current?.pause();
+      beforeCompareVideoRef.current?.pause();
+      dubAudioRef.current?.pause();
+      enhancedAudioRef.current?.pause();
+      sfxMixAudioRef.current?.pause();
+      setCurrentTime(seg.kind === 'before' ? startTime : endTime);
+      const seqVid = sequenceVideoRef.current;
+      if (seqVid && seg.item.kind === 'video') {
+        const srcDur = seg.item.sourceDurationSec || seqVid.duration || 0;
+        seqVid.currentTime = srcDur > 0 ? seg.localTimeSec % srcDur : seg.localTimeSec;
+        if (isPlaying && seqVid.paused) {
+          void seqVid.play().catch(() => undefined);
+        }
+      }
+    }
+  };
+
   const togglePlay = () => {
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
@@ -1202,6 +1577,41 @@ export function ClipEditorView({
     const da = dubAudioRef.current;
     const ea = enhancedAudioRef.current;
     const sm = sfxMixAudioRef.current;
+
+    if (previewMode === 'live' && hasSequenceMedia) {
+      if (isPlaying) {
+        setIsPlaying(false);
+        video?.pause();
+        bot?.pause();
+        rgt?.pause();
+        fourthVideoRef.current?.pause();
+        cmp?.pause();
+        da?.pause();
+        ea?.pause();
+        sm?.pause();
+        pipVideoRef.current?.pause();
+        sequenceVideoRef.current?.pause();
+        Object.values(overlayVideoRefs.current).forEach((v) => v?.pause());
+        Object.values(audioOverlayRefs.current).forEach((a) => a?.pause());
+        return;
+      }
+
+      const startFrom =
+        composedTimeSec >= composedMetrics.totalDuration - 0.05 ? 0 : composedTimeSec;
+      if (startFrom !== composedTimeSec) {
+        setComposedTimeSec(startFrom);
+      }
+      const seg = resolveComposedPlaybackSegment(startFrom, startTime, composedMetrics);
+      setIsPlaying(true);
+      if (seg.kind !== 'main') {
+        video?.pause();
+        if (sequenceVideoRef.current && seg.item.kind === 'video') {
+          void sequenceVideoRef.current.play().catch(() => undefined);
+        }
+        return;
+      }
+    }
+
     if (!video) return;
     if (video.paused) {
       if (
@@ -1277,6 +1687,7 @@ export function ClipEditorView({
         });
       }
     } else {
+      setIsPlaying(false);
       video.pause();
       bot?.pause();
       rgt?.pause();
@@ -1285,16 +1696,23 @@ export function ClipEditorView({
       ea?.pause();
       sm?.pause();
       pipVideoRef.current?.pause();
+      sequenceVideoRef.current?.pause();
+      Object.values(overlayVideoRefs.current).forEach((v) => v?.pause());
+      Object.values(audioOverlayRefs.current).forEach((a) => a?.pause());
     }
   };
 
   const seekToAbsolute = (absTime: number) => {
     const clamped = Math.max(startTime, Math.min(endTime, absTime));
     setCurrentTime(clamped);
+    setComposedTimeSec(composedMetrics.beforeDuration + Math.max(0, clamped - startTime));
+    sequenceVideoRef.current?.pause();
     const video = videoRef.current;
     if (!video) return;
     const target =
-      previewMode === 'live' ? clamped : Math.max(0, clamped - startTime);
+      previewMode === 'live'
+        ? clamped
+        : composedMetrics.beforeDuration + Math.max(0, clamped - startTime);
     video.currentTime = target;
     if (bottomVideoRef.current && previewMode === 'live') {
       bottomVideoRef.current.currentTime = target;
@@ -1687,12 +2105,24 @@ export function ClipEditorView({
         captionTranslation,
         talkingEdit: talkingEdit ?? undefined,
         pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
+        mediaOverlays,
+        audioOverlays,
+        mediaSequence,
       });
       setClip(updated);
       if (updated.pipOverlay) {
         setPipOverlay(createDefaultClientPipOverlay(updated.pipOverlay));
       } else if (!pipOverlay.videoRelativePath) {
         setPipOverlay(createDefaultClientPipOverlay());
+      }
+      if (Array.isArray(updated.mediaOverlays)) {
+        setMediaOverlays(updated.mediaOverlays);
+      }
+      if (Array.isArray(updated.audioOverlays)) {
+        setAudioOverlays(updated.audioOverlays);
+      }
+      if (updated.mediaSequence) {
+        setMediaSequence(sanitizeClientMediaSequence(updated.mediaSequence));
       }
       if (updated.titleGenerator) {
         setTitleGenerator(updated.titleGenerator);
@@ -3796,13 +4226,227 @@ export function ClipEditorView({
     );
   }
 
-  const clipDuration = Math.max(1, endTime - startTime);
   const relPlayhead = Math.max(
     0,
     Math.min(100, ((currentTime - startTime) / clipDuration) * 100)
   );
   const fullStartPct = (startTime / Math.max(1, media.durationSec)) * 100;
   const fullEndPct = (endTime / Math.max(1, media.durationSec)) * 100;
+
+  const handleUploadMediaLibraryFiles = async (files: FileList | File[]) => {
+    if (!clip) return;
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setUploadingMediaLibrary(true);
+    setMediaLibraryUploadPct(0);
+    setError(null);
+    try {
+      for (const file of list) {
+        const { item } = await mediaLibraryApi.upload(clip.projectId, file, (pct) => {
+          setMediaLibraryUploadPct(pct);
+        });
+        setMediaLibraryItems((prev) => [item, ...prev.filter((p) => p.id !== item.id)]);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar arquivo para a biblioteca.'
+      );
+    } finally {
+      setUploadingMediaLibrary(false);
+      setMediaLibraryUploadPct(0);
+    }
+  };
+
+  const handleDeleteMediaLibraryItem = async (item: MediaLibraryItem) => {
+    if (!clip || item.isPrimaryMedia) return;
+    setError(null);
+    try {
+      await mediaLibraryApi.delete(clip.projectId, item.id);
+      setMediaLibraryItems((prev) => prev.filter((x) => x.id !== item.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir mídia.');
+    }
+  };
+
+  const handleAddOverlayFromLibrary = (
+    item: MediaLibraryItem,
+    mode: TimelineMediaOverlayMode = 'overlay',
+    atSec?: number
+  ) => {
+    if (item.kind === 'audio') return;
+    const next = createDefaultMediaOverlayFromItem(
+      item,
+      atSec ?? composedTimeSec,
+      composedMetrics.totalDuration,
+      mode
+    );
+    setMediaOverlays((prev) => [...prev, next]);
+    setSelectedMediaLayer({ kind: 'overlay', id: next.id });
+    setPendingSequenceEdge(null);
+    setReplacingOverlayId(null);
+    setPreviewMode('live');
+    setCompareView('after');
+    setInspectorTab('media');
+    setInspectorOpen(true);
+  };
+
+  const handleReplaceOverlayFromLibrary = (
+    overlayId: string,
+    item: MediaLibraryItem
+  ) => {
+    if (item.kind === 'audio') return;
+    setMediaOverlays((prev) =>
+      prev.map((ov) =>
+        ov.id === overlayId
+          ? {
+              ...ov,
+              libraryItemId: item.id,
+              kind: item.kind === 'video' ? 'video' : 'image',
+              relativePath: item.relativePath,
+              originalFilename: item.originalFilename,
+              srcWidth: item.width,
+              srcHeight: item.height,
+              durationSec: item.durationSec,
+              hasAudio: item.hasAudio,
+            }
+          : ov
+      )
+    );
+    setReplacingOverlayId(null);
+    setSelectedMediaLayer({ kind: 'overlay', id: overlayId });
+  };
+
+  const handleAddSequenceFromLibrary = (
+    item: MediaLibraryItem,
+    edge: 'before' | 'after'
+  ) => {
+    if (item.kind === 'audio') return;
+    const nextItem = createDefaultSequenceItemFromItem(item);
+    setMediaSequence((prev) => ({
+      ...prev,
+      [edge]:
+        edge === 'before' ? [...prev.before, nextItem] : [...prev.after, nextItem],
+    }));
+    setSelectedMediaLayer({
+      kind: edge === 'before' ? 'sequence_before' : 'sequence_after',
+      id: nextItem.id,
+    });
+    setPendingSequenceEdge(null);
+    setReplacingOverlayId(null);
+    setPreviewMode('live');
+    setCompareView('after');
+    setInspectorTab('media');
+    setInspectorOpen(true);
+    if (edge === 'before') {
+      setComposedTimeSec(0);
+    }
+  };
+
+  const handleAddAudioOverlayFromLibrary = (
+    item: MediaLibraryItem,
+    atSec?: number
+  ) => {
+    if (item.kind !== 'audio') return;
+    const nextAudio = createDefaultAudioOverlayFromItem(
+      item,
+      atSec ?? composedTimeSec,
+      composedMetrics.totalDuration
+    );
+    setAudioOverlays((prev) => [...prev, nextAudio]);
+    setSelectedMediaLayer({ kind: 'audio', id: nextAudio.id });
+    setPendingSequenceEdge(null);
+    setReplacingOverlayId(null);
+    setPreviewMode('live');
+    setCompareView('after');
+    setInspectorTab('media');
+    setInspectorOpen(true);
+  };
+
+  const handleUpdateOverlay = (
+    id: string,
+    patch: Partial<TimelineMediaOverlayItem>
+  ) => {
+    setMediaOverlays((prev) =>
+      prev.map((ov) => (ov.id === id ? { ...ov, ...patch } : ov))
+    );
+  };
+
+  const handleDeleteOverlay = (id: string) => {
+    setMediaOverlays((prev) => prev.filter((ov) => ov.id !== id));
+    if (selectedMediaLayer?.kind === 'overlay' && selectedMediaLayer.id === id) {
+      setSelectedMediaLayer(null);
+    }
+    if (replacingOverlayId === id) setReplacingOverlayId(null);
+  };
+
+  const handleUpdateSequenceItem = (
+    edge: 'before' | 'after',
+    id: string,
+    patch: Partial<TimelineSequenceItem>
+  ) => {
+    setMediaSequence((prev) => ({
+      ...prev,
+      [edge]: prev[edge].map((it) => (it.id === id ? { ...it, ...patch } : it)),
+    }));
+  };
+
+  const handleMoveSequenceItem = (
+    edge: 'before' | 'after',
+    id: string,
+    direction: -1 | 1
+  ) => {
+    setMediaSequence((prev) => {
+      const list = [...prev[edge]];
+      const idx = list.findIndex((i) => i.id === id);
+      const target = idx + direction;
+      if (idx < 0 || target < 0 || target >= list.length) return prev;
+      const [removed] = list.splice(idx, 1);
+      list.splice(target, 0, removed);
+      return { ...prev, [edge]: list };
+    });
+  };
+
+  const handleDeleteSequenceItem = (edge: 'before' | 'after', id: string) => {
+    setMediaSequence((prev) => ({
+      ...prev,
+      [edge]: prev[edge].filter((i) => i.id !== id),
+    }));
+    if (
+      (selectedMediaLayer?.kind === 'sequence_before' ||
+        selectedMediaLayer?.kind === 'sequence_after') &&
+      selectedMediaLayer.id === id
+    ) {
+      setSelectedMediaLayer(null);
+    }
+  };
+
+  const handleUpdateAudioOverlay = (
+    id: string,
+    patch: Partial<TimelineAudioOverlayItem>
+  ) => {
+    setAudioOverlays((prev) =>
+      prev.map((a) => (a.id === id ? { ...a, ...patch } : a))
+    );
+  };
+
+  const handleDeleteAudioOverlay = (id: string) => {
+    setAudioOverlays((prev) => prev.filter((a) => a.id !== id));
+    if (selectedMediaLayer?.kind === 'audio' && selectedMediaLayer.id === id) {
+      setSelectedMediaLayer(null);
+    }
+  };
+
+  const parseDraggedMediaItem = (
+    dataTransfer: DataTransfer
+  ): MediaLibraryItem | null => {
+    const raw = dataTransfer.getData(MEDIA_DND_MIME);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as MediaLibraryItem;
+    } catch {
+      return null;
+    }
+  };
 
   const handleExtendClip = (edge: 'start' | 'end', deltaSec = 2) => {
     if (edge === 'start') {
@@ -3850,6 +4494,16 @@ export function ClipEditorView({
     activeIndicator?: boolean;
   }> = [
     { id: 'trim', label: 'Recorte', icon: Scissors },
+    {
+      id: 'media',
+      label: 'Mídia',
+      icon: FolderPlus,
+      activeIndicator:
+        mediaOverlays.length > 0 ||
+        audioOverlays.length > 0 ||
+        mediaSequence.before.length > 0 ||
+        mediaSequence.after.length > 0,
+    },
     {
       id: 'pip',
       label: 'Vídeo PiP',
@@ -4442,96 +5096,105 @@ export function ClipEditorView({
 
         {/* Center Video Stage */}
         <div className="flex flex-1 min-w-0 min-h-[300px] flex-col bg-[#050507] overflow-hidden">
-          {/* Quick Stage Toolbar */}
-          <div className="flex flex-wrap items-center justify-center gap-1.5 border-b border-white/[0.06] bg-[#08080A] px-4 py-2 text-xs shrink-0">
+          {/* Minimal Icon-Only Stage Toolbar */}
+          <div className="flex items-center justify-center gap-2 px-4 pt-3 pb-1 text-xs shrink-0">
             <button
               type="button"
               onClick={cycleAspectRatio}
-              title="Clique para alternar a proporção (9:16, 4:5, 1:1, 16:9)"
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={`Proporção (${aspectRatio}) — clique para alternar`}
+              className="inline-flex h-8 items-center justify-center rounded-lg px-2 font-mono text-[11px] font-medium text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer tabular-nums"
             >
-              <span className="font-mono text-[11px] font-medium text-white tabular-nums">
-                {aspectRatio}
-              </span>
+              {aspectRatio}
             </button>
-
-            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
 
             <button
               type="button"
               onClick={() => openInspectorTool('trim')}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={`Layout: ${framingLabel}`}
+              aria-label={`Layout: ${framingLabel}`}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                inspectorTab === 'trim' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
             >
-              <Layout className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Layout: {framingLabel}</span>
+              <Layout className="h-4 w-4" />
             </button>
 
-            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => openInspectorTool('media')}
+              title="Mídia e camadas"
+              aria-label="Mídia e camadas"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                inspectorTab === 'media' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : mediaOverlays.length > 0 || hasSequenceMedia
+                    ? 'text-zinc-200 hover:bg-white/[0.06] hover:text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <FolderPlus className="h-4 w-4" />
+            </button>
 
             <button
               type="button"
               onClick={() => openInspectorTool('pip')}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={`Vídeo PiP (${pipOverlay.enabled && pipOverlay.videoRelativePath ? 'Ativo' : 'Desativado'})`}
+              aria-label="Vídeo PiP"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                inspectorTab === 'pip' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : pipOverlay.enabled && pipOverlay.videoRelativePath
+                    ? 'text-white hover:bg-white/[0.06]'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
             >
-              <PictureInPicture2 className="h-3.5 w-3.5 text-zinc-400" />
-              <span>
-                PiP:{' '}
-                <span
-                  className={
-                    pipOverlay.enabled && pipOverlay.videoRelativePath
-                      ? 'text-indigo-300'
-                      : 'text-zinc-400'
-                  }
-                >
-                  {pipOverlay.enabled && pipOverlay.videoRelativePath ? 'ON' : 'OFF'}
-                </span>
-              </span>
+              <PictureInPicture2 className="h-4 w-4" />
             </button>
-
-            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
 
             <button
               type="button"
               onClick={() => openInspectorTool('autocolor')}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={`Cor automática (${autoColor.enabled ? 'Ativo' : 'Desativado'})`}
+              aria-label="Cor automática"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                inspectorTab === 'autocolor' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : autoColor.enabled
+                    ? 'text-white hover:bg-white/[0.06]'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
             >
-              <Palette className="h-3.5 w-3.5 text-zinc-400" />
-              <span>
-                Cor:{' '}
-                <span className={autoColor.enabled ? 'text-emerald-300' : 'text-zinc-400'}>
-                  {autoColor.enabled ? 'ON' : 'OFF'}
-                </span>
-              </span>
+              <Palette className="h-4 w-4" />
             </button>
-
-            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
 
             <button
               type="button"
               onClick={() => openInspectorTool('subtitles')}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={`Legendas (${subtitleStyle.enabled ? 'Ativo' : 'Desativado'})`}
+              aria-label="Legendas"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                inspectorTab === 'subtitles' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : subtitleStyle.enabled
+                    ? 'text-zinc-200 hover:bg-white/[0.06] hover:text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
             >
-              <Captions className="h-3.5 w-3.5 text-zinc-400" />
-              <span>
-                Legendas:{' '}
-                <span className={subtitleStyle.enabled ? 'text-white' : 'text-zinc-400'}>
-                  {subtitleStyle.enabled ? 'ON' : 'OFF'}
-                </span>
-              </span>
+              <Captions className="h-4 w-4" />
             </button>
 
             {voiceDubbing.enabled && (
-              <>
-                <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
-                <button
-                  type="button"
-                  onClick={() => openInspectorTool('dubbing')}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-indigo-300 hover:bg-white/[0.06] hover:text-indigo-200 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Mic className="h-3.5 w-3.5" />
-                  <span>Dublagem: {getLanguageShortTag(voiceDubbing.targetLanguage)}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => openInspectorTool('dubbing')}
+                title={`Dublagem (${getLanguageShortTag(voiceDubbing.targetLanguage)})`}
+                aria-label="Dublagem"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+              >
+                <Mic className="h-4 w-4" />
+              </button>
             )}
           </div>
 
@@ -5213,6 +5876,424 @@ export function ClipEditorView({
                   </>
                 )}
 
+              {/* Active Before / After Sequence Visual Segment */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                activeComposedSegment.kind !== 'main' && (() => {
+                  const seqItem = activeComposedSegment.item;
+                  const seqUrl = getMediaLibraryAssetUrl(seqItem.relativePath, media.id);
+                  if (!seqUrl) return null;
+                  const isContain = seqItem.fitMode === 'contain';
+                  return (
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePlay();
+                      }}
+                      className="absolute inset-0 z-[12] flex cursor-pointer items-center justify-center overflow-hidden bg-black"
+                    >
+                      {seqItem.kind === 'image' ? (
+                        <>
+                          {isContain && (
+                            <img
+                              src={seqUrl}
+                              alt=""
+                              aria-hidden="true"
+                              referrerPolicy="no-referrer"
+                              className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                            />
+                          )}
+                          <img
+                            src={seqUrl}
+                            alt={seqItem.originalFilename}
+                            referrerPolicy="no-referrer"
+                            className={`relative h-full w-full ${
+                              isContain ? 'object-contain' : 'object-cover'
+                            }`}
+                          />
+                        </>
+                      ) : (
+                        <video
+                          key={seqItem.id}
+                          ref={sequenceVideoRef}
+                          src={seqUrl}
+                          playsInline
+                          preload="auto"
+                          loop
+                          muted={seqItem.muted}
+                          onLoadedMetadata={(ev) => {
+                            const v = ev.currentTarget;
+                            v.muted = seqItem.muted;
+                            v.volume = Math.max(0, Math.min(1, seqItem.volume));
+                            const dur = v.duration || seqItem.sourceDurationSec || 0;
+                            if (dur > 0) {
+                              v.currentTime = activeComposedSegment.localTimeSec % dur;
+                            }
+                            if (isPlaying) {
+                              void v.play().catch(() => undefined);
+                            }
+                          }}
+                          className={`relative h-full w-full ${
+                            isContain ? 'object-contain' : 'object-cover'
+                          }`}
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
+
+              {/* Timeline Media Overlays (Windowed or Fullscreen B-Roll Layers) */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                activeMediaOverlays.map((ov) => {
+                  const assetUrl = getMediaLibraryAssetUrl(ov.relativePath, media.id);
+                  if (!assetUrl) return null;
+                  const isSelected =
+                    selectedMediaLayer?.kind === 'overlay' &&
+                    selectedMediaLayer.id === ov.id;
+
+                  if (ov.mode === 'fullscreen') {
+                    const isContain = ov.fitMode === 'contain';
+                    return (
+                      <div
+                        key={ov.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedMediaLayer({ kind: 'overlay', id: ov.id });
+                          setInspectorTab('media');
+                          setInspectorOpen(true);
+                        }}
+                        style={{ opacity: ov.opacity }}
+                        className={`absolute inset-0 z-[16] flex cursor-pointer items-center justify-center overflow-hidden bg-black ${
+                          isSelected ? 'ring-2 ring-inset ring-indigo-400' : ''
+                        }`}
+                      >
+                        {ov.kind === 'image' ? (
+                          <>
+                            {isContain && (
+                              <img
+                                src={assetUrl}
+                                alt=""
+                                aria-hidden="true"
+                                referrerPolicy="no-referrer"
+                                className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                              />
+                            )}
+                            <img
+                              src={assetUrl}
+                              alt={ov.originalFilename}
+                              referrerPolicy="no-referrer"
+                              className={`relative h-full w-full ${
+                                isContain ? 'object-contain' : 'object-cover'
+                              }`}
+                            />
+                          </>
+                        ) : (
+                          <video
+                            ref={(el) => {
+                              overlayVideoRefs.current[ov.id] = el;
+                            }}
+                            src={assetUrl}
+                            playsInline
+                            preload="auto"
+                            loop={ov.loopVideo}
+                            muted={ov.muted}
+                            className={`relative h-full w-full ${
+                              isContain ? 'object-contain' : 'object-cover'
+                            }`}
+                          />
+                        )}
+
+                        {isSelected && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-white/15 bg-zinc-950/95 p-1 shadow-2xl"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateOverlay(ov.id, { mode: 'overlay' })
+                              }
+                              title="Mudar para janela sobreposta"
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                            >
+                              <Minimize2 className="h-3 w-3" />
+                              Janela
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateOverlay(ov.id, {
+                                  fitMode: ov.fitMode === 'cover' ? 'contain' : 'cover',
+                                })
+                              }
+                              title="Alternar Preencher / Ajustar"
+                              className="rounded px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                            >
+                              {ov.fitMode === 'cover' ? 'Ajustar' : 'Preencher'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplacingOverlayId(ov.id);
+                                setInspectorTab('media');
+                                setInspectorOpen(true);
+                              }}
+                              title="Substituir mídia"
+                              className="rounded p-1 text-zinc-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteOverlay(ov.id)}
+                              title="Remover camada"
+                              className="rounded p-1 text-red-400 hover:bg-red-500/15 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const box = computeTimelineOverlayBoxLayout({
+                    overlay: ov,
+                    aspectRatio,
+                    fallbackSrcWidth: media.width,
+                    fallbackSrcHeight: media.height,
+                  });
+
+                  const startOverlayDragMove = (
+                    e: React.PointerEvent<HTMLDivElement>
+                  ) => {
+                    e.stopPropagation();
+                    setSelectedMediaLayer({ kind: 'overlay', id: ov.id });
+                    setInspectorTab('media');
+                    setInspectorOpen(true);
+                    const parentEl = pipPreviewContainerRef.current;
+                    if (!parentEl) return;
+                    const targetEl = e.currentTarget;
+                    targetEl.setPointerCapture?.(e.pointerId);
+                    const rect = parentEl.getBoundingClientRect();
+                    const startX = e.clientX;
+                    const startY = e.clientY;
+                    const initialX = box.clampedX;
+                    const initialY = box.clampedY;
+
+                    const onMove = (moveEvt: PointerEvent) => {
+                      const dxNorm =
+                        (moveEvt.clientX - startX) / Math.max(1, rect.width);
+                      const dyNorm =
+                        (moveEvt.clientY - startY) / Math.max(1, rect.height);
+                      const nextX = Number(
+                        Math.max(0, Math.min(box.maxX, initialX + dxNorm)).toFixed(3)
+                      );
+                      const nextY = Number(
+                        Math.max(0, Math.min(box.maxY, initialY + dyNorm)).toFixed(3)
+                      );
+                      handleUpdateOverlay(ov.id, { x: nextX, y: nextY });
+                    };
+                    const onUp = (upEvt: PointerEvent) => {
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
+                      try {
+                        if (targetEl.hasPointerCapture(upEvt.pointerId)) {
+                          targetEl.releasePointerCapture(upEvt.pointerId);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
+                  };
+
+                  const startOverlayCornerResize = (
+                    corner: 'nw' | 'ne' | 'sw' | 'se',
+                    e: React.PointerEvent<HTMLDivElement>
+                  ) => {
+                    e.stopPropagation();
+                    const parentEl = pipPreviewContainerRef.current;
+                    if (!parentEl) return;
+                    const handleEl = e.currentTarget;
+                    handleEl.setPointerCapture?.(e.pointerId);
+                    const rect = parentEl.getBoundingClientRect();
+                    const startClientX = e.clientX;
+                    const initialWidth = ov.width;
+                    const initialX = box.clampedX;
+
+                    const onMove = (moveEvt: PointerEvent) => {
+                      const dxNorm =
+                        (moveEvt.clientX - startClientX) / Math.max(1, rect.width);
+                      if (corner === 'ne' || corner === 'se') {
+                        const nextWidth = Number(
+                          Math.max(0.14, Math.min(0.96, initialWidth + dxNorm)).toFixed(3)
+                        );
+                        handleUpdateOverlay(ov.id, { width: nextWidth });
+                      } else {
+                        const rawWidth = initialWidth - dxNorm;
+                        const clampedW = Number(
+                          Math.max(0.14, Math.min(0.96, rawWidth)).toFixed(3)
+                        );
+                        const deltaW = clampedW - initialWidth;
+                        const nextX = Number(
+                          Math.max(0, Math.min(0.86, initialX - deltaW)).toFixed(3)
+                        );
+                        handleUpdateOverlay(ov.id, { width: clampedW, x: nextX });
+                      }
+                    };
+                    const onUp = (upEvt: PointerEvent) => {
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', onUp);
+                      window.removeEventListener('pointercancel', onUp);
+                      try {
+                        if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+                          handleEl.releasePointerCapture(upEvt.pointerId);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', onUp);
+                    window.addEventListener('pointercancel', onUp);
+                  };
+
+                  return (
+                    <div
+                      key={ov.id}
+                      style={{
+                        left: `${box.leftPct}%`,
+                        top: `${box.topPct}%`,
+                        width: `${box.widthPct}%`,
+                        height: `${box.heightPct}%`,
+                        opacity: ov.opacity,
+                      }}
+                      className="absolute z-[16]"
+                    >
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={startOverlayDragMove}
+                        style={{
+                          borderRadius: `${Math.max(
+                            0,
+                            Math.round(ov.borderRadius * 0.38)
+                          )}px`,
+                        }}
+                        className={`h-full w-full cursor-grab active:cursor-grabbing overflow-hidden bg-black shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
+                          isSelected
+                            ? 'ring-2 ring-white'
+                            : 'ring-1 ring-white/25 hover:ring-white/60'
+                        }`}
+                      >
+                        {ov.kind === 'image' ? (
+                          <img
+                            src={assetUrl}
+                            alt={ov.originalFilename}
+                            draggable={false}
+                            referrerPolicy="no-referrer"
+                            className={`pointer-events-none h-full w-full ${
+                              ov.fitMode === 'contain' ? 'object-contain' : 'object-cover'
+                            }`}
+                          />
+                        ) : (
+                          <video
+                            ref={(el) => {
+                              overlayVideoRefs.current[ov.id] = el;
+                            }}
+                            src={assetUrl}
+                            playsInline
+                            preload="auto"
+                            loop={ov.loopVideo}
+                            muted={ov.muted}
+                            className={`pointer-events-none h-full w-full ${
+                              ov.fitMode === 'contain' ? 'object-contain' : 'object-cover'
+                            }`}
+                          />
+                        )}
+                      </div>
+
+                      {isSelected && (
+                        <>
+                          {(
+                            [
+                              { key: 'nw', cls: '-top-1.5 -left-1.5 cursor-nwse-resize' },
+                              { key: 'ne', cls: '-top-1.5 -right-1.5 cursor-nesw-resize' },
+                              { key: 'sw', cls: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+                              { key: 'se', cls: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
+                            ] as const
+                          ).map((handle) => (
+                            <div
+                              key={handle.key}
+                              onPointerDown={(e) =>
+                                startOverlayCornerResize(handle.key, e)
+                              }
+                              className={`absolute ${handle.cls} h-2.5 w-2.5 rounded-full border-[1.5px] border-white bg-[#18181B] shadow`}
+                            />
+                          ))}
+
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute left-1/2 top-full mt-2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-white/10 bg-[#1C1C20]/95 p-1 shadow-2xl"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateOverlay(ov.id, { mode: 'fullscreen' })
+                              }
+                              title="Expandir para tela cheia"
+                              className="rounded p-1.5 text-zinc-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              <Maximize2 className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateOverlay(ov.id, {
+                                  fitMode: ov.fitMode === 'cover' ? 'contain' : 'cover',
+                                })
+                              }
+                              title={
+                                ov.fitMode === 'cover'
+                                  ? 'Mudar para Ajustar'
+                                  : 'Mudar para Preencher'
+                              }
+                              className="rounded px-2 py-1 text-[10px] font-medium text-zinc-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+                            >
+                              {ov.fitMode === 'cover' ? 'Fit' : 'Fill'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplacingOverlayId(ov.id);
+                                setInspectorTab('media');
+                                setInspectorOpen(true);
+                              }}
+                              title="Substituir mídia"
+                              className="rounded p-1.5 text-zinc-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteOverlay(ov.id)}
+                              title="Remover camada"
+                              className="rounded p-1.5 text-zinc-300 hover:bg-red-500/15 hover:text-red-400 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+
               {/* Picture-in-Picture (PiP) Overlay Live Preview */}
               {!selectingCamera &&
                 previewMode === 'live' &&
@@ -5725,6 +6806,22 @@ export function ClipEditorView({
               className="hidden"
             />
           )}
+          {audioOverlays.map((ao) => {
+            const url = getMediaLibraryAssetUrl(ao.relativePath, media.id);
+            if (!url) return null;
+            return (
+              <audio
+                key={ao.id}
+                ref={(el) => {
+                  audioOverlayRefs.current[ao.id] = el;
+                }}
+                src={url}
+                preload="auto"
+                loop
+                className="hidden"
+              />
+            );
+          })}
 
           {inspectorOpen && (
             <div className="flex w-full flex-col border-r border-white/[0.08] bg-[#0E0E11] lg:w-[360px] min-h-0">
@@ -5875,6 +6972,47 @@ export function ClipEditorView({
                 onGenerate={(mode) => void handleGenerateTitles(mode)}
                 onSelectSuggestion={(item) => void handleSelectTitleSuggestion(item)}
                 onSaveTitle={() => void handleSaveTitleOnly()}
+              />
+            )}
+
+            {inspectorTab === 'media' && (
+              <MediaLibraryPanel
+                projectId={clip.projectId}
+                primaryMediaId={media.id}
+                items={mediaLibraryItems}
+                loading={loadingMediaLibrary}
+                uploading={uploadingMediaLibrary}
+                uploadProgress={mediaLibraryUploadPct}
+                aspectRatio={aspectRatio}
+                totalDurationSec={composedMetrics.totalDuration}
+                selectedLayer={selectedMediaLayer}
+                selectedOverlay={selectedOverlay}
+                selectedSequenceItem={selectedSequenceItem}
+                selectedAudioOverlay={selectedAudioOverlay}
+                pendingSequenceEdge={pendingSequenceEdge}
+                replacingOverlayId={replacingOverlayId}
+                onCancelTargetMode={() => {
+                  setPendingSequenceEdge(null);
+                  setReplacingOverlayId(null);
+                }}
+                onUploadFiles={(files) => void handleUploadMediaLibraryFiles(files)}
+                onDeleteLibraryItem={(item) => void handleDeleteMediaLibraryItem(item)}
+                onAddOverlay={(item, mode) => handleAddOverlayFromLibrary(item, mode)}
+                onReplaceOverlay={handleReplaceOverlayFromLibrary}
+                onAddSequenceItem={handleAddSequenceFromLibrary}
+                onAddAudioOverlay={(item) => handleAddAudioOverlayFromLibrary(item)}
+                onUpdateOverlay={handleUpdateOverlay}
+                onDeleteOverlay={handleDeleteOverlay}
+                onUpdateSequenceItem={handleUpdateSequenceItem}
+                onMoveSequenceItem={handleMoveSequenceItem}
+                onDeleteSequenceItem={handleDeleteSequenceItem}
+                onUpdateAudioOverlay={handleUpdateAudioOverlay}
+                onDeleteAudioOverlay={handleDeleteAudioOverlay}
+                onClearSelection={() => {
+                  setSelectedMediaLayer(null);
+                  setPendingSequenceEdge(null);
+                  setReplacingOverlayId(null);
+                }}
               />
             )}
 
@@ -8251,7 +9389,7 @@ export function ClipEditorView({
           {/* Rightmost Vertical Studio Tool Rail */}
           <nav
             aria-label="Ferramentas do editor"
-            className="flex w-full overflow-x-auto lg:w-[76px] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden items-center gap-1 bg-[#0B0B0D] px-2 py-2.5 shrink-0"
+            className="flex w-full overflow-x-auto lg:w-[70px] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden items-center gap-1 bg-[#0B0B0D] px-1.5 py-2.5 shrink-0"
           >
             {!inspectorOpen && (
               <button
@@ -8259,7 +9397,7 @@ export function ClipEditorView({
                 onClick={() => setInspectorOpen(true)}
                 title="Abrir painel da ferramenta"
                 aria-label="Abrir painel da ferramenta"
-                className="mb-1 hidden lg:flex h-8 w-12 items-center justify-center rounded-lg border border-white/[0.08] text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+                className="mb-1 hidden lg:flex h-8 w-11 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
               >
                 <PanelRightOpen className="h-4 w-4" />
               </button>
@@ -8274,10 +9412,10 @@ export function ClipEditorView({
                   type="button"
                   onClick={() => openInspectorTool(tool.id)}
                   title={tool.label}
-                  className={`relative flex min-w-[60px] lg:w-full flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2.5 text-center transition-colors shrink-0 cursor-pointer ${
+                  className={`relative flex min-w-[58px] lg:w-full flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 text-center transition-colors shrink-0 cursor-pointer ${
                     isSelected
-                      ? 'bg-white/[0.1] text-white'
-                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100'
+                      ? 'bg-white/[0.08] text-white'
+                      : 'text-zinc-500 hover:bg-white/[0.04] hover:text-zinc-200'
                   }`}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
@@ -8287,7 +9425,7 @@ export function ClipEditorView({
                   {tool.activeIndicator && (
                     <span
                       aria-hidden="true"
-                      className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-indigo-400"
+                      className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-white"
                     />
                   )}
                 </button>
@@ -8297,30 +9435,87 @@ export function ClipEditorView({
         </aside>
       </div>
 
-      {/* Bottom Full-Width Transport & Collapsible Timeline Dock */}
+      {/* Bottom Full-Width Transport & Clean Multi-Track Timeline Dock */}
       <div className="border-t border-white/[0.08] bg-[#0B0B0D] shrink-0">
-        {/* Transport Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-white/[0.06]">
-          <div className="flex items-center gap-2.5">
+        {/* Clean Minimalist Transport Bar */}
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-4 py-2 border-b border-white/[0.06]">
+          {/* Left Icon Controls */}
+          <div className="flex items-center gap-1 min-w-0">
             <button
               type="button"
               onClick={() => setShowTimeline((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#141417] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+              title={showTimeline ? 'Ocultar timeline' : 'Mostrar timeline'}
+              aria-label={showTimeline ? 'Ocultar timeline' : 'Mostrar timeline'}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer shrink-0"
             >
               {showTimeline ? (
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-4 w-4" />
               ) : (
-                <ChevronUp className="h-3.5 w-3.5" />
+                <ChevronUp className="h-4 w-4" />
               )}
-            
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowTrimTrack((prev) => !prev)}
+              title="Mostrar/ocultar barra de recorte no vídeo original"
+              aria-label="Alternar barra de recorte"
+              className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer shrink-0 ${
+                showTrimTrack
+                  ? 'bg-white/[0.1] text-white'
+                  : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <Scissors className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPendingSequenceEdge(null);
+                setReplacingOverlayId(null);
+                setInspectorTab('media');
+                setInspectorOpen(true);
+              }}
+              title="Abrir biblioteca de mídia e camadas"
+              aria-label="Abrir biblioteca de mídia"
+              className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer shrink-0 ${
+                inspectorTab === 'media' && inspectorOpen
+                  ? 'bg-white/[0.1] text-white'
+                  : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              disabled={!selectedMediaLayer}
+              onClick={() => {
+                if (!selectedMediaLayer) return;
+                if (selectedMediaLayer.kind === 'overlay') {
+                  handleDeleteOverlay(selectedMediaLayer.id);
+                } else if (selectedMediaLayer.kind === 'sequence_before') {
+                  handleDeleteSequenceItem('before', selectedMediaLayer.id);
+                } else if (selectedMediaLayer.kind === 'sequence_after') {
+                  handleDeleteSequenceItem('after', selectedMediaLayer.id);
+                } else if (selectedMediaLayer.kind === 'audio') {
+                  handleDeleteAudioOverlay(selectedMediaLayer.id);
+                }
+              }}
+              title="Excluir camada selecionada"
+              aria-label="Excluir camada selecionada"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-red-400 disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
 
             {previewMode === 'live' && hasCachedDubbedAudio && (
-              <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#050507] p-0.5 text-[11px]">
+              <div className="ml-2 hidden sm:flex items-center rounded-md bg-[#16161A] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setDubAbMode('original')}
-                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     dubAbMode === 'original'
                       ? 'bg-zinc-800 text-zinc-100'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -8331,9 +9526,9 @@ export function ClipEditorView({
                 <button
                   type="button"
                   onClick={() => setDubAbMode('dubbed')}
-                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     dubAbMode === 'dubbed'
-                      ? 'bg-indigo-600/40 text-indigo-200'
+                      ? 'bg-white text-zinc-950'
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
@@ -8343,11 +9538,11 @@ export function ClipEditorView({
             )}
 
             {previewMode === 'live' && hasCachedEnhancedAudio && !usingDubbedAudioTrack && (
-              <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#050507] p-0.5 text-[11px]">
+              <div className="ml-2 hidden sm:flex items-center rounded-md bg-[#16161A] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setAbAudioMode('original')}
-                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     abAudioMode === 'original'
                       ? 'bg-zinc-800 text-zinc-100'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -8358,9 +9553,9 @@ export function ClipEditorView({
                 <button
                   type="button"
                   onClick={() => setAbAudioMode('enhanced')}
-                  className={`rounded px-2 py-1 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     abAudioMode === 'enhanced'
-                      ? 'bg-emerald-500/20 text-emerald-200'
+                      ? 'bg-white text-zinc-950'
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
@@ -8370,193 +9565,795 @@ export function ClipEditorView({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => seekToAbsolute(currentTime - 5)}
-              className="rounded-lg border border-white/[0.08] p-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
-              title="Voltar 5s"
-              aria-label="Voltar 5 segundos"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={togglePlay}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer"
-            >
-              {isPlaying ? (
-                <>
-                  <Pause className="h-3.5 w-3.5" />    
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5" />
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => seekToAbsolute(currentTime + 5)}
-              className="rounded-lg border border-white/[0.08] p-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
-              title="Avançar 5s"
-              aria-label="Avançar 5 segundos"
-            >
-              <RotateCw className="h-3.5 w-3.5" />
-            </button>
+          {/* Center Playback Transport & Timecode */}
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => seekToComposed(composedTimeSec - 5)}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+                title="Voltar 5s"
+                aria-label="Voltar 5 segundos"
+              >
+                <SkipBack className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={togglePlay}
+                title={isPlaying ? 'Pausar' : 'Reproduzir'}
+                aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+              >
+                {isPlaying ? (
+                  <Pause className="h-4 w-4 fill-current" />
+                ) : (
+                  <Play className="h-4 w-4 fill-current" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => seekToComposed(composedTimeSec + 5)}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+                title="Avançar 5s"
+                aria-label="Avançar 5 segundos"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            <div className="ml-2 font-mono text-xs text-zinc-200 tabular-nums">
-              {formatTimecode(Math.max(0, currentTime - startTime))}{' '}
-              <span className="text-zinc-500">/ {formatTimecode(clipDuration)}</span>
+            <div className="font-mono text-xs text-zinc-100 tabular-nums select-none">
+              {formatTimecode(composedTimeSec)}{' '}
+              <span className="text-zinc-500">
+                / {formatTimecode(composedMetrics.totalDuration)}
+              </span>
             </div>
           </div>
 
-          <div className="hidden md:block font-mono text-[11px] text-zinc-500 tabular-nums">
-            Janela: {formatTimecode(startTime)} – {formatTimecode(endTime)} / {formatTimecode(media.durationSec)}
+          {/* Right Timeline Zoom Slider */}
+          <div className="flex items-center justify-end gap-2">
+            <input
+              type="range"
+              min={1}
+              max={2.5}
+              step={0.1}
+              value={timelineZoom}
+              onChange={(e) => setTimelineZoom(Number(e.target.value))}
+              aria-label="Zoom da timeline"
+              title={`Zoom da timeline (${timelineZoom.toFixed(1)}x)`}
+              className="w-24 h-1 cursor-pointer accent-white bg-zinc-700 rounded-full"
+            />
           </div>
         </div>
 
-        {/* Collapsible Timeline Tracks Area */}
+        {/* Clean Minimalist Multi-Track Timeline Canvas */}
         {showTimeline && (
-          <div className="max-h-[215px] overflow-y-auto bg-[#08080A] px-4 py-3 space-y-2.5">
-            <div
-              ref={timelineRef}
-              onClick={(e) => {
-                if (!timelineRef.current || draggingHandle) return;
-                const rect = timelineRef.current.getBoundingClientRect();
-                const ratio = Math.max(
-                  0,
-                  Math.min(1, (e.clientX - rect.left) / rect.width)
-                );
-                seekToAbsolute(ratio * media.durationSec);
-              }}
-              className="relative h-12 w-full cursor-pointer select-none rounded-lg border border-white/[0.1] bg-[#0D0D10]"
-            >
-              {/* Full-video Filmstrip Frames */}
-              <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
-                {filmstripFrames.length > 0 ? (
-                  <div className="flex h-full w-full divide-x divide-black/30">
-                    {filmstripFrames.map((frameUrl, idx) => (
-                      <img
-                        key={frameUrl}
-                        src={frameUrl}
-                        alt={`Frame ${idx + 1}`}
-                        draggable={false}
-                        className="h-full min-w-0 flex-1 object-cover"
-                      />
-                    ))}
+          <div className="max-h-[260px] overflow-y-auto overflow-x-auto bg-[#08080A] px-5 pt-2.5 pb-4 space-y-2.5">
+            {(() => {
+              const totalDur = Math.max(0.5, composedMetrics.totalDuration);
+              const playheadPct = Math.max(
+                0,
+                Math.min(100, (composedTimeSec / totalDur) * 100)
+              );
+              const rulerStep =
+                totalDur > 90 ? 30 : totalDur > 40 ? 15 : totalDur > 16 ? 10 : 5;
+              const rulerMajorMarks: number[] = [];
+              for (let t = 0; t <= totalDur; t += rulerStep) {
+                rulerMajorMarks.push(t);
+              }
+              const subStep = Math.max(1, rulerStep / 5);
+              const rulerMinorMarks: number[] = [];
+              for (let t = subStep; t < totalDur; t += subStep) {
+                if (Math.abs(t % rulerStep) > 0.01) {
+                  rulerMinorMarks.push(t);
+                }
+              }
+
+              return (
+                <div
+                  style={{ width: `${Math.round(timelineZoom * 100)}%`, minWidth: '100%' }}
+                  className="mx-auto space-y-1.5"
+                >
+                  {/* Aligned 3-Column Frame: [Before +] | [Ruler + Overlays + Layout + Filmstrip + Playhead] | [After +] */}
+                  <div className="flex items-stretch gap-2">
+                    {/* Left [+] Column (aligned cleanly to bottom filmstrip) */}
+                    <div className="flex w-11 shrink-0 flex-col justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplacingOverlayId(null);
+                          setPendingSequenceEdge('before');
+                          setInspectorTab('media');
+                          setInspectorOpen(true);
+                        }}
+                        onDragOver={(e) => {
+                          if (e.dataTransfer.types.includes(MEDIA_DND_MIME)) {
+                            e.preventDefault();
+                            setMediaTrackDropEdge('before');
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (mediaTrackDropEdge === 'before') setMediaTrackDropEdge(null);
+                        }}
+                        onDrop={(e) => {
+                          setMediaTrackDropEdge(null);
+                          const dropped = parseDraggedMediaItem(e.dataTransfer);
+                          if (!dropped || dropped.kind === 'audio') return;
+                          e.preventDefault();
+                          handleAddSequenceFromLibrary(dropped, 'before');
+                        }}
+                        title="Adicionar mídia antes do corte"
+                        aria-label="Adicionar mídia antes do corte"
+                        className={`flex h-16 w-full items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                          mediaTrackDropEdge === 'before' || pendingSequenceEdge === 'before'
+                            ? 'bg-white/20 text-white ring-1 ring-white/50'
+                            : 'bg-[#1A1A1D] text-zinc-400 hover:bg-[#242429] hover:text-white'
+                        }`}
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {/* Center Synchronized Multi-Track Container + Single Unified Playhead */}
+                    <div className="relative flex-1 min-w-0 space-y-1.5">
+                      {/* Time Ruler (0 · 15 · 30 · 45 ...) */}
+                      <div
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.max(
+                            0,
+                            Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                          );
+                          seekToComposed(ratio * totalDur);
+                        }}
+                        className="relative h-6 w-full cursor-pointer select-none"
+                      >
+                        {rulerMajorMarks.map((sec) => {
+                          const pct = (sec / totalDur) * 100;
+                          return (
+                            <span
+                              key={`maj-${sec}`}
+                              style={{ left: `${pct}%` }}
+                              className={`absolute top-0 font-mono text-[10px] leading-none text-zinc-500 tabular-nums ${
+                                sec === 0 ? 'translate-x-0' : '-translate-x-1/2'
+                              }`}
+                            >
+                              {Math.round(sec)}
+                            </span>
+                          );
+                        })}
+                        {rulerMinorMarks.map((sec) => (
+                          <span
+                            key={`min-${sec}`}
+                            style={{ left: `${(sec / totalDur) * 100}%` }}
+                            className="absolute top-[15px] h-0.5 w-0.5 -translate-x-1/2 rounded-full bg-zinc-700"
+                          />
+                        ))}
+                      </div>
+
+                      {/* Media Overlays Strip (sleek when populated; slim transparent dropzone when empty) */}
+                      <div
+                        ref={mediaOverlayTrackRef}
+                        onDragOver={(e) => {
+                          if (e.dataTransfer.types.includes(MEDIA_DND_MIME)) {
+                            e.preventDefault();
+                            setMediaTrackDropEdge('overlay');
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (mediaTrackDropEdge === 'overlay') setMediaTrackDropEdge(null);
+                        }}
+                        onDrop={(e) => {
+                          setMediaTrackDropEdge(null);
+                          const dropped = parseDraggedMediaItem(e.dataTransfer);
+                          if (!dropped) return;
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.max(
+                            0,
+                            Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                          );
+                          if (dropped.kind === 'audio') {
+                            handleAddAudioOverlayFromLibrary(dropped, ratio * totalDur);
+                            return;
+                          }
+                          handleAddOverlayFromLibrary(dropped, 'overlay', ratio * totalDur);
+                        }}
+                        className={`relative w-full select-none transition-all ${
+                          mediaOverlays.length > 0
+                            ? 'h-9'
+                            : mediaTrackDropEdge === 'overlay'
+                              ? 'h-9 rounded-lg border border-dashed border-white/40 bg-white/[0.04]'
+                              : 'h-2'
+                        }`}
+                      >
+                        {mediaOverlays.map((ov) => {
+                          const leftPct = Math.max(0, Math.min(99, (ov.startSec / totalDur) * 100));
+                          const widthPct = Math.max(
+                            3,
+                            Math.min(100 - leftPct, ((ov.endSec - ov.startSec) / totalDur) * 100)
+                          );
+                          const isSel =
+                            selectedMediaLayer?.kind === 'overlay' &&
+                            selectedMediaLayer.id === ov.id;
+                          const libItem = mediaLibraryItems.find(
+                            (it) => it.id === ov.libraryItemId || it.relativePath === ov.relativePath
+                          );
+                          const thumb =
+                            ov.kind === 'image'
+                              ? getMediaLibraryAssetUrl(ov.relativePath, media.id)
+                              : getThumbnailUrl(libItem?.thumbnailRelativePath);
+
+                          const startDragOverlaySegment = (
+                            mode: 'move' | 'start' | 'end',
+                            e: React.PointerEvent<HTMLElement>
+                          ) => {
+                            e.stopPropagation();
+                            setSelectedMediaLayer({ kind: 'overlay', id: ov.id });
+                            setInspectorTab('media');
+                            setInspectorOpen(true);
+                            const trackEl = mediaOverlayTrackRef.current;
+                            if (!trackEl) return;
+                            const rect = trackEl.getBoundingClientRect();
+                            const originX = e.clientX;
+                            const origStart = ov.startSec;
+                            const origEnd = ov.endSec;
+                            const span = Math.max(0.4, origEnd - origStart);
+
+                            const onMove = (mv: PointerEvent) => {
+                              const dSec =
+                                ((mv.clientX - originX) / Math.max(1, rect.width)) * totalDur;
+                              if (mode === 'move') {
+                                const nextStart = Math.max(
+                                  0,
+                                  Math.min(totalDur - span, origStart + dSec)
+                                );
+                                handleUpdateOverlay(ov.id, {
+                                  startSec: Number(nextStart.toFixed(2)),
+                                  endSec: Number((nextStart + span).toFixed(2)),
+                                });
+                              } else if (mode === 'start') {
+                                const nextStart = Math.max(
+                                  0,
+                                  Math.min(origEnd - 0.4, origStart + dSec)
+                                );
+                                handleUpdateOverlay(ov.id, {
+                                  startSec: Number(nextStart.toFixed(2)),
+                                });
+                              } else {
+                                const nextEnd = Math.max(
+                                  origStart + 0.4,
+                                  Math.min(totalDur, origEnd + dSec)
+                                );
+                                handleUpdateOverlay(ov.id, {
+                                  endSec: Number(nextEnd.toFixed(2)),
+                                });
+                              }
+                            };
+                            const onUp = () => {
+                              window.removeEventListener('pointermove', onMove);
+                              window.removeEventListener('pointerup', onUp);
+                              window.removeEventListener('pointercancel', onUp);
+                            };
+                            window.addEventListener('pointermove', onMove);
+                            window.addEventListener('pointerup', onUp);
+                            window.addEventListener('pointercancel', onUp);
+                          };
+
+                          return (
+                            <div
+                              key={ov.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedMediaLayer({ kind: 'overlay', id: ov.id });
+                                setInspectorTab('media');
+                                setInspectorOpen(true);
+                                seekToComposed(ov.startSec);
+                              }}
+                              onPointerDown={(e) => startDragOverlaySegment('move', e)}
+                              style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                              title={`${ov.originalFilename} (${ov.startSec.toFixed(1)}s–${ov.endSec.toFixed(1)}s)`}
+                              className={`group absolute inset-y-0 overflow-hidden rounded-md bg-[#18181C] cursor-grab active:cursor-grabbing ${
+                                isSel
+                                  ? 'ring-2 ring-white'
+                                  : 'ring-1 ring-white/15 hover:ring-white/45'
+                              }`}
+                            >
+                              {thumb ? (
+                                <div
+                                  className="h-full w-full bg-repeat-x bg-center pointer-events-none"
+                                  style={{
+                                    backgroundImage: `url(${thumb})`,
+                                    backgroundSize: 'auto 100%',
+                                  }}
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center">
+                                  <ImageIcon className="h-3.5 w-3.5 text-zinc-400" />
+                                </div>
+                              )}
+                              <div
+                                onPointerDown={(e) => startDragOverlaySegment('start', e)}
+                                className="absolute inset-y-0 left-0 w-1.5 cursor-ew-resize bg-white/50 opacity-0 group-hover:opacity-100"
+                              />
+                              <div
+                                onPointerDown={(e) => startDragOverlaySegment('end', e)}
+                                className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize bg-white/50 opacity-0 group-hover:opacity-100"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Optional Extra Audio Strip (visible only when audio overlays exist or dragging audio) */}
+                      {(audioOverlays.length > 0 || mediaTrackDropEdge === 'audio') && (
+                        <div
+                          ref={mediaAudioTrackRef}
+                          onDragOver={(e) => {
+                            if (e.dataTransfer.types.includes(MEDIA_DND_MIME)) {
+                              e.preventDefault();
+                              setMediaTrackDropEdge('audio');
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (mediaTrackDropEdge === 'audio') setMediaTrackDropEdge(null);
+                          }}
+                          onDrop={(e) => {
+                            setMediaTrackDropEdge(null);
+                            const dropped = parseDraggedMediaItem(e.dataTransfer);
+                            if (!dropped || dropped.kind !== 'audio') return;
+                            e.preventDefault();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const ratio = Math.max(
+                              0,
+                              Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                            );
+                            handleAddAudioOverlayFromLibrary(dropped, ratio * totalDur);
+                          }}
+                          className={`relative h-6 w-full select-none overflow-hidden rounded-md ${
+                            mediaTrackDropEdge === 'audio'
+                              ? 'bg-emerald-500/15 ring-1 ring-emerald-400/50'
+                              : 'bg-[#141418]'
+                          }`}
+                        >
+                          {audioOverlays.map((ao) => {
+                            const leftPct = Math.max(0, Math.min(99, (ao.startSec / totalDur) * 100));
+                            const widthPct = Math.max(
+                              3,
+                              Math.min(100 - leftPct, ((ao.endSec - ao.startSec) / totalDur) * 100)
+                            );
+                            const isSel =
+                              selectedMediaLayer?.kind === 'audio' &&
+                              selectedMediaLayer.id === ao.id;
+                            return (
+                              <div
+                                key={ao.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedMediaLayer({ kind: 'audio', id: ao.id });
+                                  setInspectorTab('media');
+                                  setInspectorOpen(true);
+                                  seekToComposed(ao.startSec);
+                                }}
+                                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                className={`absolute inset-y-0.5 flex items-center gap-1 overflow-hidden rounded px-2 cursor-pointer ${
+                                  isSel
+                                    ? 'bg-emerald-600/40 ring-1 ring-white'
+                                    : 'bg-emerald-950/65 hover:bg-emerald-900/60'
+                                }`}
+                              >
+                                <Music className="h-3 w-3 text-emerald-300 shrink-0" />
+                                <span className="truncate text-[10px] text-emerald-100">
+                                  {ao.originalFilename}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Layout Strip (flat matte pills directly above main filmstrip) */}
+                      <div className="flex items-center gap-1">
+                        {composedMetrics.beforeSegments.map((seg) => (
+                          <button
+                            key={seg.item.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedMediaLayer({
+                                kind: 'sequence_before',
+                                id: seg.item.id,
+                              });
+                              setInspectorTab('media');
+                              setInspectorOpen(true);
+                            }}
+                            style={{
+                              width: `${(seg.durationSec / totalDur) * 100}%`,
+                            }}
+                            className="h-[18px] truncate rounded-[4px] bg-[#1E1E22] px-2 text-left text-[10px] font-medium text-zinc-400 hover:bg-[#27272D] hover:text-zinc-200 transition-colors cursor-pointer"
+                          >
+                            {seg.item.fitMode === 'contain' ? 'Ajustar' : 'Preencher'}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => openInspectorTool('trim')}
+                          style={{
+                            width: `${(clipDuration / totalDur) * 100}%`,
+                          }}
+                          title="Clique para ajustar o Layout"
+                          className="h-[18px] truncate rounded-[4px] bg-[#1E1E22] px-2 text-left text-[10px] font-medium text-zinc-400 hover:bg-[#27272D] hover:text-zinc-200 transition-colors cursor-pointer"
+                        >
+                          {framingMode === 'smart_layout'
+                            ? 'Smart Layout'
+                            : framingMode === 'split_screen'
+                              ? 'Tela Dividida'
+                              : 'Preencher'}
+                        </button>
+                        {composedMetrics.afterSegments.map((seg) => (
+                          <button
+                            key={seg.item.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedMediaLayer({
+                                kind: 'sequence_after',
+                                id: seg.item.id,
+                              });
+                              setInspectorTab('media');
+                              setInspectorOpen(true);
+                            }}
+                            style={{
+                              width: `${(seg.durationSec / totalDur) * 100}%`,
+                            }}
+                            className="h-[18px] truncate rounded-[4px] bg-[#1E1E22] px-2 text-left text-[10px] font-medium text-zinc-400 hover:bg-[#27272D] hover:text-zinc-200 transition-colors cursor-pointer"
+                          >
+                            {seg.item.fitMode === 'contain' ? 'Ajustar' : 'Preencher'}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Main Filmstrip Sequence Track (Before + Main Clip + After) */}
+                      <div
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.max(
+                            0,
+                            Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                          );
+                          seekToComposed(ratio * totalDur);
+                        }}
+                        className="relative flex h-16 w-full cursor-pointer select-none items-stretch gap-1"
+                      >
+                        {composedMetrics.beforeSegments.map((seg) => {
+                          const widthPct = (seg.durationSec / totalDur) * 100;
+                          const isSel =
+                            selectedMediaLayer?.kind === 'sequence_before' &&
+                            selectedMediaLayer.id === seg.item.id;
+                          const libItem = mediaLibraryItems.find(
+                            (it) =>
+                              it.id === seg.item.libraryItemId ||
+                              it.relativePath === seg.item.relativePath
+                          );
+                          const thumb =
+                            seg.item.kind === 'image'
+                              ? getMediaLibraryAssetUrl(seg.item.relativePath, media.id)
+                              : getThumbnailUrl(libItem?.thumbnailRelativePath);
+                          return (
+                            <div
+                              key={seg.item.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedMediaLayer({
+                                  kind: 'sequence_before',
+                                  id: seg.item.id,
+                                });
+                                setInspectorTab('media');
+                                setInspectorOpen(true);
+                                seekToComposed(seg.startSec);
+                              }}
+                              style={{ width: `${widthPct}%` }}
+                              title={`${seg.item.originalFilename} (${seg.durationSec.toFixed(1)}s)`}
+                              className={`relative h-full shrink-0 overflow-hidden rounded-lg bg-[#18181C] ${
+                                isSel
+                                  ? 'ring-2 ring-white'
+                                  : 'ring-1 ring-white/[0.12] hover:ring-white/40'
+                              }`}
+                            >
+                              {thumb ? (
+                                <div
+                                  className="h-full w-full bg-repeat-x bg-center pointer-events-none"
+                                  style={{
+                                    backgroundImage: `url(${thumb})`,
+                                    backgroundSize: 'auto 100%',
+                                  }}
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-zinc-400">
+                                  <Film className="h-4 w-4" />
+                                </div>
+                              )}
+                              {seg.item.kind === 'video' && (
+                                <div
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute inset-x-0 bottom-0 h-3 bg-black/55"
+                                  style={{
+                                    backgroundImage:
+                                      'repeating-linear-gradient(90deg, rgba(255,255,255,0.45) 0 1.5px, transparent 1.5px 4px)',
+                                    maskImage:
+                                      'linear-gradient(to top, rgba(0,0,0,0.85), rgba(0,0,0,0.15))',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {/* Primary Clip Filmstrip Segment */}
+                        <div
+                          style={{
+                            width: `${(clipDuration / totalDur) * 100}%`,
+                          }}
+                          className="relative h-full min-w-[20%] flex-1 overflow-hidden rounded-lg bg-[#141417] ring-1 ring-white/[0.14]"
+                        >
+                          {(clipFilmstripFrames.length > 0 ? clipFilmstripFrames : filmstripFrames)
+                            .length > 0 ? (
+                            <div className="flex h-full w-full">
+                              {(clipFilmstripFrames.length > 0
+                                ? clipFilmstripFrames
+                                : filmstripFrames
+                              ).map((frameUrl, idx) => (
+                                <img
+                                  key={`${frameUrl}-${idx}`}
+                                  src={frameUrl}
+                                  alt={`Frame ${idx + 1}`}
+                                  draggable={false}
+                                  className="h-full min-w-0 flex-1 object-cover pointer-events-none"
+                                />
+                              ))}
+                            </div>
+                          ) : media.thumbnailRelativePath ? (
+                            <div
+                              className="h-full w-full bg-repeat-x bg-center opacity-75"
+                              style={{
+                                backgroundImage: `url(/api/v1/thumbnails/${media.projectId}/${media.thumbnailRelativePath.split('/').pop()})`,
+                                backgroundSize: 'auto 100%',
+                              }}
+                            />
+                          ) : (
+                            <div className="h-full w-full bg-zinc-900" />
+                          )}
+                          {/* Subtle Audio Waveform Strip Along Bottom */}
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-x-0 bottom-0 h-3.5 bg-black/50"
+                            style={{
+                              backgroundImage:
+                                'repeating-linear-gradient(90deg, rgba(255,255,255,0.45) 0 1.5px, transparent 1.5px 4px)',
+                              maskImage:
+                                'linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0.2))',
+                            }}
+                          />
+                        </div>
+
+                        {composedMetrics.afterSegments.map((seg) => {
+                          const widthPct = (seg.durationSec / totalDur) * 100;
+                          const isSel =
+                            selectedMediaLayer?.kind === 'sequence_after' &&
+                            selectedMediaLayer.id === seg.item.id;
+                          const libItem = mediaLibraryItems.find(
+                            (it) =>
+                              it.id === seg.item.libraryItemId ||
+                              it.relativePath === seg.item.relativePath
+                          );
+                          const thumb =
+                            seg.item.kind === 'image'
+                              ? getMediaLibraryAssetUrl(seg.item.relativePath, media.id)
+                              : getThumbnailUrl(libItem?.thumbnailRelativePath);
+                          return (
+                            <div
+                              key={seg.item.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedMediaLayer({
+                                  kind: 'sequence_after',
+                                  id: seg.item.id,
+                                });
+                                setInspectorTab('media');
+                                setInspectorOpen(true);
+                                seekToComposed(seg.startSec);
+                              }}
+                              style={{ width: `${widthPct}%` }}
+                              title={`${seg.item.originalFilename} (${seg.durationSec.toFixed(1)}s)`}
+                              className={`relative h-full shrink-0 overflow-hidden rounded-lg bg-[#18181C] ${
+                                isSel
+                                  ? 'ring-2 ring-white'
+                                  : 'ring-1 ring-white/[0.12] hover:ring-white/40'
+                              }`}
+                            >
+                              {thumb ? (
+                                <div
+                                  className="h-full w-full bg-repeat-x bg-center pointer-events-none"
+                                  style={{
+                                    backgroundImage: `url(${thumb})`,
+                                    backgroundSize: 'auto 100%',
+                                  }}
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-zinc-400">
+                                  <Film className="h-4 w-4" />
+                                </div>
+                              )}
+                              {seg.item.kind === 'video' && (
+                                <div
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute inset-x-0 bottom-0 h-3 bg-black/55"
+                                  style={{
+                                    backgroundImage:
+                                      'repeating-linear-gradient(90deg, rgba(255,255,255,0.45) 0 1.5px, transparent 1.5px 4px)',
+                                    maskImage:
+                                      'linear-gradient(to top, rgba(0,0,0,0.85), rgba(0,0,0,0.15))',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Single Continuous Unified Playhead Across Ruler & All Tracks */}
+                      <div
+                        className="pointer-events-none absolute top-4 bottom-0 z-20 w-[1.5px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
+                        style={{ left: `${playheadPct}%` }}
+                      >
+                        <span className="absolute -top-1 left-1/2 -translate-x-1/2 h-2.5 w-2.5 rounded-full bg-white shadow" />
+                      </div>
+                    </div>
+
+                    {/* Right [+] Column (aligned cleanly to bottom filmstrip) */}
+                    <div className="flex w-11 shrink-0 flex-col justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplacingOverlayId(null);
+                          setPendingSequenceEdge('after');
+                          setInspectorTab('media');
+                          setInspectorOpen(true);
+                        }}
+                        onDragOver={(e) => {
+                          if (e.dataTransfer.types.includes(MEDIA_DND_MIME)) {
+                            e.preventDefault();
+                            setMediaTrackDropEdge('after');
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (mediaTrackDropEdge === 'after') setMediaTrackDropEdge(null);
+                        }}
+                        onDrop={(e) => {
+                          setMediaTrackDropEdge(null);
+                          const dropped = parseDraggedMediaItem(e.dataTransfer);
+                          if (!dropped || dropped.kind === 'audio') return;
+                          e.preventDefault();
+                          handleAddSequenceFromLibrary(dropped, 'after');
+                        }}
+                        title="Adicionar mídia ao final do corte"
+                        aria-label="Adicionar mídia ao final do corte"
+                        className={`flex h-16 w-full items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                          mediaTrackDropEdge === 'after' || pendingSequenceEdge === 'after'
+                            ? 'bg-white/20 text-white ring-1 ring-white/50'
+                            : 'bg-[#1A1A1D] text-zinc-400 hover:bg-[#242429] hover:text-white'
+                        }`}
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
-                ) : media.thumbnailRelativePath ? (
-                  <div
-                    className="h-full w-full bg-repeat-x bg-center opacity-50"
-                    style={{
-                      backgroundImage: `url(/api/v1/thumbnails/${media.projectId}/${media.thumbnailRelativePath.split('/').pop()})`,
-                      backgroundSize: 'auto 100%',
-                    }}
-                  />
-                ) : (
-                  <div className="h-full w-full bg-gradient-to-r from-zinc-900 via-zinc-800/50 to-zinc-900" />
-                )}
-
-                {/* Dimmed regions outside active clip window */}
-                <div
-                  className="absolute inset-y-0 left-0 bg-black/70"
-                  style={{ width: `${fullStartPct}%` }}
-                />
-                <div
-                  className="absolute inset-y-0 right-0 bg-black/70"
-                  style={{ width: `${Math.max(0, 100 - fullEndPct)}%` }}
-                />
-              </div>
-
-              {/* Selected clip window */}
-              <div
-                className="absolute top-0 bottom-0 bg-indigo-500/10 border-y-2 border-indigo-400/90"
-                style={{
-                  left: `${fullStartPct}%`,
-                  width: `${Math.max(1, fullEndPct - fullStartPct)}%`,
-                }}
-              >
-                <div
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    setDraggingHandle('start');
-                  }}
-                  className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-indigo-400 flex items-center justify-center shadow"
-                  title="Arrastar início do corte"
-                >
-                  <span className="h-5 w-0.5 bg-zinc-950 rounded" />
                 </div>
+              );
+            })()}
 
-                <div
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    setDraggingHandle('end');
-                  }}
-                  className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-indigo-400 flex items-center justify-center shadow"
-                  title="Arrastar fim do corte"
-                >
-                  <span className="h-5 w-0.5 bg-zinc-950 rounded" />
-                </div>
-              </div>
-
-              {/* Playhead */}
-              <div
-                className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
-                style={{
-                  left: `${
-                    fullStartPct +
-                    (relPlayhead / 100) * Math.max(0.5, fullEndPct - fullStartPct)
-                  }%`,
-                }}
-              >
-                <span className="absolute -top-1 left-1/2 -translate-x-1/2 h-2 w-2 rotate-45 bg-white" />
-              </div>
-            </div>
-
-            {!isFullVideoWindow && (
-              <div className="space-y-1">
+            {/* Source Video Trim Bar (toggled via Scissors icon in transport bar) */}
+            {showTrimTrack && (
+              <div className="space-y-1 border-t border-white/[0.06] pt-2">
                 <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                  <span className="font-medium text-zinc-300">Frames do corte</span>
+                  <span className="font-medium text-zinc-400">
+                    Recorte no vídeo original
+                  </span>
                   <span className="font-mono tabular-nums text-zinc-500">
-                    {formatTimecode(startTime)} – {formatTimecode(endTime)}
+                    {formatTimecode(startTime)} – {formatTimecode(endTime)} / {formatTimecode(media.durationSec)}
                   </span>
                 </div>
                 <div
+                  ref={timelineRef}
                   onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (!timelineRef.current || draggingHandle) return;
+                    const rect = timelineRef.current.getBoundingClientRect();
                     const ratio = Math.max(
                       0,
-                      Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                      Math.min(1, (e.clientX - rect.left) / rect.width)
                     );
-                    seekToAbsolute(startTime + ratio * clipDuration);
+                    seekToAbsolute(ratio * media.durationSec);
                   }}
-                  className="relative h-10 w-full cursor-pointer select-none overflow-hidden rounded-lg border border-white/[0.08] bg-[#0D0D10]"
+                  className="relative h-9 w-full cursor-pointer select-none rounded-lg border border-white/[0.1] bg-[#0D0D10]"
                 >
-                  {clipFilmstripFrames.length > 0 ? (
-                    <div className="flex h-full w-full divide-x divide-black/30">
-                      {clipFilmstripFrames.map((frameUrl, idx) => (
-                        <img
-                          key={frameUrl}
-                          src={frameUrl}
-                          alt={`Frame do corte ${idx + 1}`}
-                          draggable={false}
-                          className="h-full min-w-0 flex-1 object-cover pointer-events-none"
-                        />
-                      ))}
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+                    {filmstripFrames.length > 0 ? (
+                      <div className="flex h-full w-full divide-x divide-black/30">
+                        {filmstripFrames.map((frameUrl, idx) => (
+                          <img
+                            key={frameUrl}
+                            src={frameUrl}
+                            alt={`Frame ${idx + 1}`}
+                            draggable={false}
+                            className="h-full min-w-0 flex-1 object-cover"
+                          />
+                        ))}
+                      </div>
+                    ) : media.thumbnailRelativePath ? (
+                      <div
+                        className="h-full w-full bg-repeat-x bg-center opacity-50"
+                        style={{
+                          backgroundImage: `url(/api/v1/thumbnails/${media.projectId}/${media.thumbnailRelativePath.split('/').pop()})`,
+                          backgroundSize: 'auto 100%',
+                        }}
+                      />
+                    ) : (
+                      <div className="h-full w-full bg-gradient-to-r from-zinc-900 via-zinc-800/50 to-zinc-900" />
+                    )}
+
+                    <div
+                      className="absolute inset-y-0 left-0 bg-black/70"
+                      style={{ width: `${fullStartPct}%` }}
+                    />
+                    <div
+                      className="absolute inset-y-0 right-0 bg-black/70"
+                      style={{ width: `${Math.max(0, 100 - fullEndPct)}%` }}
+                    />
+                  </div>
+
+                  <div
+                    className="absolute top-0 bottom-0 bg-white/10 border-y-2 border-white/80"
+                    style={{
+                      left: `${fullStartPct}%`,
+                      width: `${Math.max(1, fullEndPct - fullStartPct)}%`,
+                    }}
+                  >
+                    <div
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        setDraggingHandle('start');
+                      }}
+                      className="absolute -left-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-l bg-white flex items-center justify-center shadow"
+                      title="Arrastar início do corte"
+                    >
+                      <span className="h-4 w-0.5 bg-zinc-950 rounded" />
                     </div>
-                  ) : (
-                    <div className="h-full w-full animate-pulse bg-zinc-900/70" />
-                  )}
+
+                    <div
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        setDraggingHandle('end');
+                      }}
+                      className="absolute -right-1.5 top-0 bottom-0 w-3 cursor-ew-resize rounded-r bg-white flex items-center justify-center shadow"
+                      title="Arrastar fim do corte"
+                    >
+                      <span className="h-4 w-0.5 bg-zinc-950 rounded" />
+                    </div>
+                  </div>
+
                   <div
                     className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
-                    style={{ left: `${relPlayhead}%` }}
-                  />
+                    style={{
+                      left: `${
+                        fullStartPct +
+                        (relPlayhead / 100) * Math.max(0.5, fullEndPct - fullStartPct)
+                      }%`,
+                    }}
+                  >
+                    <span className="absolute -top-1 left-1/2 -translate-x-1/2 h-2 w-2 rotate-45 bg-white" />
+                  </div>
                 </div>
               </div>
             )}
 
-            {talkingEdit && (
+            {talkingEdit && inspectorTab === 'talking' && (
               <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <span className="font-medium text-zinc-300">
@@ -8593,7 +10390,7 @@ export function ClipEditorView({
                               ? seg.approved
                                 ? 'bg-red-500/75 border border-red-400/60'
                                 : 'bg-amber-500/45 border border-amber-400/50'
-                              : 'bg-indigo-500/40'
+                              : 'bg-zinc-500/40'
                           }`}
                         />
                       );
@@ -8734,7 +10531,7 @@ export function ClipEditorView({
                     }}
                     className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
                   >
-                    <AudioLines className="h-3.5 w-3.5 text-indigo-400" />
+                    <AudioLines className="h-3.5 w-3.5 text-zinc-300" />
                     <span>Speech Cleanup</span>
                   </button>
                   <span className="font-mono tabular-nums text-zinc-500">
@@ -8914,28 +10711,32 @@ export function ClipEditorView({
               }
             />
 
-            <ColorTimelineTrack
-              config={autoColor}
-              clipDuration={clipDuration}
-              relPlayheadSec={relPlayheadSec}
-              selectedSegmentId={selectedColorSegmentId}
-              onSelectSegment={(id) => setSelectedColorSegmentId(id)}
-              onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
-              onSplitAtPlayhead={() =>
-                void handleAutoColorAction({
-                  action: 'split_segment',
-                  atSec: relPlayheadSec,
-                  clipDurationSec: clipDuration,
-                })
-              }
-              onReset={() => void handleAutoColorAction({ action: 'reset' })}
-              onUndo={() => void handleAutoColorAction({ action: 'undo' })}
-              onRedo={() => void handleAutoColorAction({ action: 'redo' })}
-              onOpenColorTab={() => {
-                setInspectorTab('autocolor');
-                setInspectorOpen(true);
-              }}
-            />
+            {(autoColor.enabled ||
+              autoColor.segments.length > 1 ||
+              inspectorTab === 'autocolor') && (
+              <ColorTimelineTrack
+                config={autoColor}
+                clipDuration={clipDuration}
+                relPlayheadSec={relPlayheadSec}
+                selectedSegmentId={selectedColorSegmentId}
+                onSelectSegment={(id) => setSelectedColorSegmentId(id)}
+                onSeekTo={(relSec) => seekToAbsolute(startTime + relSec)}
+                onSplitAtPlayhead={() =>
+                  void handleAutoColorAction({
+                    action: 'split_segment',
+                    atSec: relPlayheadSec,
+                    clipDurationSec: clipDuration,
+                  })
+                }
+                onReset={() => void handleAutoColorAction({ action: 'reset' })}
+                onUndo={() => void handleAutoColorAction({ action: 'undo' })}
+                onRedo={() => void handleAutoColorAction({ action: 'redo' })}
+                onOpenColorTab={() => {
+                  setInspectorTab('autocolor');
+                  setInspectorOpen(true);
+                }}
+              />
+            )}
           </div>
         )}
       </div>

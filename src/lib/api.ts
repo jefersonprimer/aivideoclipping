@@ -40,10 +40,14 @@ import type {
   GamingConfig,
   LongVideoConfig,
   MediaFile,
+  MediaLibraryItem,
   MotionGraphicsConfig,
   MotionTemplateId,
   MusicLibraryTrack,
   PipOverlayConfig,
+  TimelineAudioOverlayItem,
+  TimelineMediaOverlayItem,
+  TimelineMediaSequenceConfig,
   ProcessingJob,
   Project,
   SfxCategory,
@@ -547,6 +551,9 @@ export const api = {
         captionTranslation?: Partial<CaptionTranslationConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
         pipOverlay?: Partial<PipOverlayConfig> | null;
+        mediaOverlays?: TimelineMediaOverlayItem[];
+        audioOverlays?: TimelineAudioOverlayItem[];
+        mediaSequence?: TimelineMediaSequenceConfig;
       }
     ) =>
       request<{ clip: Clip }>(`/api/v1/clips/${id}`, {
@@ -1780,9 +1787,98 @@ export function formatJobProgressWithEta(job: Pick<ProcessingJob, 'progress' | '
 
 export function getThumbnailUrl(relativePath?: string): string | undefined {
   if (!relativePath) return undefined;
-  const parts = relativePath.split('/');
+  const parts = relativePath.replace(/\\/g, '/').split('/');
   if (parts.length >= 3 && parts[0] === 'thumbnails') {
     return `/api/v1/thumbnails/${parts[1]}/${parts[2]}`;
   }
   return undefined;
 }
+
+export function getMediaLibraryAssetUrl(
+  relativePath?: string,
+  primaryMediaId?: string
+): string | undefined {
+  if (!relativePath) return undefined;
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = normalized.split('/');
+  if (parts.length >= 3 && parts[0] === 'media_library') {
+    return `/api/v1/media-library/${parts[1]}/${parts[2]}`;
+  }
+  if (parts.length >= 3 && parts[0] === 'broll_assets') {
+    return `/api/v1/broll/${parts[1]}/${parts[2]}`;
+  }
+  if (parts.length >= 3 && parts[0] === 'pip_assets') {
+    return `/api/v1/pip/${parts[1]}/${parts[2]}`;
+  }
+  if (parts.length >= 3 && parts[0] === 'originals' && primaryMediaId) {
+    return `/api/v1/media/${primaryMediaId}/stream`;
+  }
+  return undefined;
+}
+
+export const mediaLibraryApi = {
+  list: (projectId: string) =>
+    request<{ items: MediaLibraryItem[] }>(
+      `/api/v1/projects/${projectId}/media-library`
+    ),
+  upload: async (
+    projectId: string,
+    file: File,
+    onProgress?: (percent: number) => void
+  ): Promise<{ item: MediaLibraryItem }> => {
+    const CHUNK_SIZE = 4 * 1024 * 1024;
+    const { uploadId } = await request<{ uploadId: string }>(
+      `/api/v1/projects/${projectId}/media-library/upload/init`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+        }),
+      }
+    );
+
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + CHUNK_SIZE);
+      const blob = file.slice(offset, end);
+      const res = await fetchWithRetry(
+        `/api/v1/projects/${projectId}/media-library/upload/chunk?uploadId=${encodeURIComponent(uploadId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: blob,
+        },
+        5
+      );
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(
+          errData.error || `Erro ao enviar bloco de mídia (HTTP ${res.status}).`
+        );
+      }
+      offset = end;
+      if (onProgress) {
+        onProgress(Math.min(96, Math.round((offset / Math.max(1, file.size)) * 96)));
+      }
+    }
+
+    const result = await request<{ item: MediaLibraryItem }>(
+      `/api/v1/projects/${projectId}/media-library/upload/complete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId }),
+      }
+    );
+    if (onProgress) onProgress(100);
+    return result;
+  },
+  delete: (projectId: string, itemId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/projects/${projectId}/media-library/${itemId}`,
+      { method: 'DELETE' }
+    ),
+};

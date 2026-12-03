@@ -1,0 +1,678 @@
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { promisify } from 'util';
+import {
+  ensurePipOverlayPngAssets,
+  resolvePipRenderPixels,
+} from './pipOverlay.ts';
+import { storage } from './storage.ts';
+import type {
+  Clip,
+  MediaLibraryKind,
+  PipOverlayAspectRatio,
+  TimelineAudioOverlayItem,
+  TimelineMediaOverlayFit,
+  TimelineMediaOverlayItem,
+  TimelineMediaSequenceConfig,
+  TimelineSequenceItem,
+} from './types.ts';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
+const FFPROBE_PATH = process.env.FFPROBE_PATH || '/usr/bin/ffprobe';
+
+const ALLOWED_RATIOS = new Set<PipOverlayAspectRatio>([
+  'original',
+  '16:9',
+  '9:16',
+  '1:1',
+  '4:5',
+]);
+
+function clamp(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+export interface MediaAssetProbeResult {
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  hasAudio: boolean;
+}
+
+export async function probeMediaLibraryAsset(
+  absPath: string,
+  kind: MediaLibraryKind
+): Promise<MediaAssetProbeResult> {
+  const { stdout } = await execFileAsync(FFPROBE_PATH, [
+    '-v',
+    'quiet',
+    '-print_format',
+    'json',
+    '-show_format',
+    '-show_streams',
+    absPath,
+  ]);
+
+  const data = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{
+      codec_type?: string;
+      width?: number;
+      height?: number;
+      avg_frame_rate?: string;
+      r_frame_rate?: string;
+      duration?: string;
+    }>;
+  };
+
+  const videoStream = data.streams?.find((s) => s.codec_type === 'video');
+  const audioStream = data.streams?.find((s) => s.codec_type === 'audio');
+
+  if (kind === 'video' && (!videoStream || !videoStream.width || !videoStream.height)) {
+    throw new Error('O arquivo de vídeo enviado não contém um stream de vídeo válido.');
+  }
+  if (kind === 'image' && (!videoStream || !videoStream.width || !videoStream.height)) {
+    throw new Error('O arquivo de imagem enviado não é válido.');
+  }
+  if (kind === 'audio' && !audioStream) {
+    throw new Error('O arquivo de áudio enviado não contém um stream de áudio válido.');
+  }
+
+  const rawDur =
+    Number(data.format?.duration) ||
+    Number(videoStream?.duration) ||
+    Number(audioStream?.duration) ||
+    0;
+
+  let fps = 30;
+  const rateStr = videoStream?.avg_frame_rate || videoStream?.r_frame_rate;
+  if (rateStr) {
+    const parts = rateStr.split('/');
+    if (parts.length === 2 && Number(parts[1]) > 0) {
+      fps = Math.round((Number(parts[0]) / Number(parts[1])) * 100) / 100;
+    } else if (Number(rateStr) > 0) {
+      fps = Math.round(Number(rateStr) * 100) / 100;
+    }
+  }
+
+  return {
+    durationSec:
+      kind === 'image'
+        ? undefined
+        : Math.max(0.1, Math.round(rawDur * 100) / 100),
+    width: videoStream?.width,
+    height: videoStream?.height,
+    fps,
+    hasAudio: Boolean(audioStream),
+  };
+}
+
+export function sanitizeAllowedClipAssetPath(
+  rawPath: unknown,
+  projectId: string
+): string | undefined {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return undefined;
+  const normalized = rawPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('..') || normalized.includes('\0')) {
+    return undefined;
+  }
+  const allowedPrefixes = [
+    `media_library/${projectId}/`,
+    `originals/${projectId}/`,
+    `broll_assets/${projectId}/`,
+    `pip_assets/${projectId}/`,
+    `music_library/${projectId}/`,
+  ];
+  if (!allowedPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+    return undefined;
+  }
+  const osPath = normalized.split('/').join(path.sep);
+  if (!storage.fileExists(osPath)) {
+    return undefined;
+  }
+  return osPath;
+}
+
+export function sanitizeMediaOverlays(
+  rawList: unknown,
+  projectId: string,
+  maxTimelineSec: number
+): TimelineMediaOverlayItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const safeMax = Math.max(10, maxTimelineSec + 120);
+  const out: TimelineMediaOverlayItem[] = [];
+
+  for (const raw of rawList.slice(0, 20)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<TimelineMediaOverlayItem>;
+    const cleanRel = sanitizeAllowedClipAssetPath(item.relativePath, projectId);
+    if (!cleanRel) continue;
+
+    const kind = item.kind === 'video' ? 'video' : 'image';
+    const startSec = Number(clamp(Number(item.startSec ?? 0), 0, safeMax - 0.3, 0).toFixed(2));
+    const endSec = Number(
+      clamp(Number(item.endSec ?? startSec + 3), startSec + 0.3, safeMax, startSec + 3).toFixed(2)
+    );
+
+    const mode = item.mode === 'fullscreen' ? 'fullscreen' : 'overlay';
+    const fitMode: TimelineMediaOverlayFit =
+      item.fitMode === 'contain' ? 'contain' : 'cover';
+
+    out.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `mov-${crypto.randomUUID().slice(0, 8)}`,
+      libraryItemId: typeof item.libraryItemId === 'string' ? item.libraryItemId.slice(0, 64) : undefined,
+      kind,
+      relativePath: cleanRel,
+      originalFilename: String(item.originalFilename || path.basename(cleanRel)).slice(0, 140),
+      startSec,
+      endSec,
+      mode,
+      fitMode,
+      x: Number(clamp(Number(item.x ?? 0.56), 0, 0.92, 0.56).toFixed(3)),
+      y: Number(clamp(Number(item.y ?? 0.08), 0, 0.92, 0.08).toFixed(3)),
+      width: Number(clamp(Number(item.width ?? 0.36), 0.14, 1, 0.36).toFixed(3)),
+      aspectRatio:
+        item.aspectRatio && ALLOWED_RATIOS.has(item.aspectRatio)
+          ? item.aspectRatio
+          : 'original',
+      borderRadius: Math.round(clamp(Number(item.borderRadius ?? 14), 0, 64, 14)),
+      opacity: Number(clamp(Number(item.opacity ?? 1), 0.15, 1, 1).toFixed(2)),
+      muted: item.muted !== false,
+      volume: Number(clamp(Number(item.volume ?? 0.8), 0, 1, 0.8).toFixed(2)),
+      loopVideo: item.loopVideo !== false,
+      srcWidth:
+        typeof item.srcWidth === 'number' && Number.isFinite(item.srcWidth)
+          ? item.srcWidth
+          : undefined,
+      srcHeight:
+        typeof item.srcHeight === 'number' && Number.isFinite(item.srcHeight)
+          ? item.srcHeight
+          : undefined,
+      durationSec:
+        typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
+          ? item.durationSec
+          : undefined,
+      hasAudio: typeof item.hasAudio === 'boolean' ? item.hasAudio : undefined,
+    });
+  }
+
+  return out;
+}
+
+export function sanitizeAudioOverlays(
+  rawList: unknown,
+  projectId: string,
+  maxTimelineSec: number
+): TimelineAudioOverlayItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const safeMax = Math.max(10, maxTimelineSec + 120);
+  const out: TimelineAudioOverlayItem[] = [];
+
+  for (const raw of rawList.slice(0, 12)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<TimelineAudioOverlayItem>;
+    const cleanRel = sanitizeAllowedClipAssetPath(item.relativePath, projectId);
+    if (!cleanRel) continue;
+
+    const startSec = Number(clamp(Number(item.startSec ?? 0), 0, safeMax - 0.3, 0).toFixed(2));
+    const endSec = Number(
+      clamp(Number(item.endSec ?? startSec + 5), startSec + 0.3, safeMax, startSec + 5).toFixed(2)
+    );
+
+    out.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `aov-${crypto.randomUUID().slice(0, 8)}`,
+      libraryItemId: typeof item.libraryItemId === 'string' ? item.libraryItemId.slice(0, 64) : undefined,
+      relativePath: cleanRel,
+      originalFilename: String(item.originalFilename || path.basename(cleanRel)).slice(0, 140),
+      startSec,
+      endSec,
+      volume: Number(clamp(Number(item.volume ?? 0.75), 0, 1, 0.75).toFixed(2)),
+      durationSec:
+        typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
+          ? item.durationSec
+          : undefined,
+    });
+  }
+
+  return out;
+}
+
+function sanitizeSequenceItems(
+  rawItems: unknown,
+  projectId: string
+): TimelineSequenceItem[] {
+  if (!Array.isArray(rawItems)) return [];
+  const out: TimelineSequenceItem[] = [];
+  for (const raw of rawItems.slice(0, 10)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<TimelineSequenceItem>;
+    const cleanRel = sanitizeAllowedClipAssetPath(item.relativePath, projectId);
+    if (!cleanRel) continue;
+    const kind = item.kind === 'video' ? 'video' : 'image';
+    const durationSec = Number(
+      clamp(Number(item.durationSec ?? (kind === 'image' ? 3 : 5)), 0.4, 120, 3).toFixed(2)
+    );
+    out.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `seq-${crypto.randomUUID().slice(0, 8)}`,
+      libraryItemId: typeof item.libraryItemId === 'string' ? item.libraryItemId.slice(0, 64) : undefined,
+      kind,
+      relativePath: cleanRel,
+      originalFilename: String(item.originalFilename || path.basename(cleanRel)).slice(0, 140),
+      durationSec,
+      sourceDurationSec:
+        typeof item.sourceDurationSec === 'number' && Number.isFinite(item.sourceDurationSec)
+          ? item.sourceDurationSec
+          : undefined,
+      fitMode: item.fitMode === 'contain' ? 'contain' : 'cover',
+      muted: Boolean(item.muted),
+      volume: Number(clamp(Number(item.volume ?? 1), 0, 1, 1).toFixed(2)),
+      srcWidth:
+        typeof item.srcWidth === 'number' && Number.isFinite(item.srcWidth)
+          ? item.srcWidth
+          : undefined,
+      srcHeight:
+        typeof item.srcHeight === 'number' && Number.isFinite(item.srcHeight)
+          ? item.srcHeight
+          : undefined,
+      hasAudio: typeof item.hasAudio === 'boolean' ? item.hasAudio : undefined,
+    });
+  }
+  return out;
+}
+
+export function sanitizeMediaSequence(
+  rawSeq: unknown,
+  projectId: string
+): TimelineMediaSequenceConfig {
+  if (!rawSeq || typeof rawSeq !== 'object') {
+    return { before: [], after: [] };
+  }
+  const obj = rawSeq as Partial<TimelineMediaSequenceConfig>;
+  return {
+    before: sanitizeSequenceItems(obj.before, projectId),
+    after: sanitizeSequenceItems(obj.after, projectId),
+  };
+}
+
+export function clipHasTimelineMedia(clip: Clip): boolean {
+  const overlays = clip.mediaOverlays?.length ?? 0;
+  const audios = clip.audioOverlays?.length ?? 0;
+  const before = clip.mediaSequence?.before?.length ?? 0;
+  const after = clip.mediaSequence?.after?.length ?? 0;
+  return overlays > 0 || audios > 0 || before > 0 || after > 0;
+}
+
+export async function applyTimelineMediaComposition(params: {
+  clip: Clip;
+  mainClipAbsPath: string;
+  outClipAbsPath: string;
+}): Promise<void> {
+  const { clip, mainClipAbsPath, outClipAbsPath } = params;
+
+  const beforeItems = (clip.mediaSequence?.before ?? []).filter((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const afterItems = (clip.mediaSequence?.after ?? []).filter((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const overlayItems = (clip.mediaOverlays ?? []).filter((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const audioItems = (clip.audioOverlays ?? []).filter((item) =>
+    storage.fileExists(item.relativePath)
+  );
+
+  if (
+    beforeItems.length === 0 &&
+    afterItems.length === 0 &&
+    overlayItems.length === 0 &&
+    audioItems.length === 0
+  ) {
+    return;
+  }
+
+  const mainProbe = await probeMediaLibraryAsset(mainClipAbsPath, 'video');
+  const outW = Math.max(240, (mainProbe.width ?? 1080) - ((mainProbe.width ?? 1080) % 2));
+  const outH = Math.max(240, (mainProbe.height ?? 1920) - ((mainProbe.height ?? 1920) % 2));
+  const fps = Math.max(24, Math.min(60, Math.round(mainProbe.fps ?? 30)));
+  const mainDur = Math.max(0.3, mainProbe.durationSec ?? 5);
+
+  const beforeDur = beforeItems.reduce((sum, item) => sum + item.durationSec, 0);
+  const afterDur = afterItems.reduce((sum, item) => sum + item.durationSec, 0);
+  const totalDur = beforeDur + mainDur + afterDur;
+
+  const hasSequence = beforeItems.length > 0 || afterItems.length > 0;
+  const hasAnyVideoOverlayAudio = overlayItems.some(
+    (ov) => ov.kind === 'video' && !ov.muted && ov.hasAudio
+  );
+  const hasAnySequenceAudio = [...beforeItems, ...afterItems].some(
+    (seq) => seq.kind === 'video' && !seq.muted && seq.hasAudio
+  );
+  const hasAnyAudio =
+    mainProbe.hasAudio ||
+    hasAnySequenceAudio ||
+    hasAnyVideoOverlayAudio ||
+    audioItems.length > 0;
+
+  const inputArgs: string[] = ['-y'];
+  const filters: string[] = [];
+  let nextInputIdx = 0;
+
+  const mainIdx = nextInputIdx++;
+  inputArgs.push('-i', mainClipAbsPath);
+
+  const buildSequenceSegment = async (
+    item: TimelineSequenceItem,
+    tag: string
+  ): Promise<{ vLabel: string; aLabel: string }> => {
+    const abs = storage.getFilePath(item.relativePath);
+    const probe = await probeMediaLibraryAsset(abs, item.kind).catch(() => ({
+      durationSec: item.sourceDurationSec,
+      width: item.srcWidth,
+      height: item.srcHeight,
+      hasAudio: Boolean(item.hasAudio),
+    }));
+    const dur = Math.max(0.4, item.durationSec);
+    const idx = nextInputIdx++;
+
+    if (item.kind === 'image') {
+      inputArgs.push('-loop', '1', '-t', dur.toFixed(3), '-i', abs);
+    } else {
+      const srcDur = probe.durationSec ?? item.sourceDurationSec ?? dur;
+      if (dur > srcDur + 0.05) {
+        inputArgs.push('-stream_loop', '-1');
+      }
+      inputArgs.push('-t', dur.toFixed(3), '-i', abs);
+    }
+
+    const vLabel = `[v_${tag}]`;
+    const aLabel = `[a_${tag}]`;
+
+    if (item.fitMode === 'contain') {
+      filters.push(
+        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,split=2[bg_${tag}][fg_${tag}]`,
+        `[bg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[bgs_${tag}]`,
+        `[fg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fgs_${tag}]`,
+        `[bgs_${tag}][fgs_${tag}]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,setsar=1${vLabel}`
+      );
+    } else {
+      filters.push(
+        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},fps=${fps},format=yuv420p,setsar=1${vLabel}`
+      );
+    }
+
+    if (hasAnyAudio) {
+      if (item.kind === 'video' && !item.muted && probe.hasAudio) {
+        const vol = clamp(item.volume, 0, 1, 1).toFixed(2);
+        filters.push(
+          `[${idx}:a]atrim=duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol}${aLabel}`
+        );
+      } else {
+        const nullIdx = nextInputIdx++;
+        inputArgs.push(
+          '-f',
+          'lavfi',
+          '-i',
+          `anullsrc=r=44100:cl=stereo:d=${dur.toFixed(3)}`
+        );
+        filters.push(`[${nullIdx}:a]asetpts=PTS-STARTPTS${aLabel}`);
+      }
+    }
+
+    return { vLabel, aLabel };
+  };
+
+  let currentVLabel = `[${mainIdx}:v]`;
+  let currentALabel = mainProbe.hasAudio ? `[${mainIdx}:a]` : '';
+
+  if (hasSequence) {
+    const seqParts: Array<{ vLabel: string; aLabel: string }> = [];
+
+    for (let i = 0; i < beforeItems.length; i++) {
+      seqParts.push(await buildSequenceSegment(beforeItems[i], `b${i}`));
+    }
+
+    const mainV = '[v_seq_main]';
+    filters.push(`[${mainIdx}:v]fps=${fps},format=yuv420p,setsar=1${mainV}`);
+    let mainA = '[a_seq_main]';
+    if (hasAnyAudio) {
+      if (mainProbe.hasAudio) {
+        filters.push(
+          `[${mainIdx}:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS${mainA}`
+        );
+      } else {
+        const nullIdx = nextInputIdx++;
+        inputArgs.push(
+          '-f',
+          'lavfi',
+          '-i',
+          `anullsrc=r=44100:cl=stereo:d=${mainDur.toFixed(3)}`
+        );
+        filters.push(`[${nullIdx}:a]asetpts=PTS-STARTPTS${mainA}`);
+      }
+    }
+    seqParts.push({ vLabel: mainV, aLabel: mainA });
+
+    for (let i = 0; i < afterItems.length; i++) {
+      seqParts.push(await buildSequenceSegment(afterItems[i], `a${i}`));
+    }
+
+    if (hasAnyAudio) {
+      const concatInputs = seqParts.map((p) => `${p.vLabel}${p.aLabel}`).join('');
+      filters.push(`${concatInputs}concat=n=${seqParts.length}:v=1:a=1[v_seq_out][a_seq_out]`);
+      currentVLabel = '[v_seq_out]';
+      currentALabel = '[a_seq_out]';
+    } else {
+      const concatInputs = seqParts.map((p) => p.vLabel).join('');
+      filters.push(`${concatInputs}concat=n=${seqParts.length}:v=1:a=0[v_seq_out]`);
+      currentVLabel = '[v_seq_out]';
+    }
+  } else {
+    filters.push(`[${mainIdx}:v]format=yuv420p,setsar=1[v_main_norm]`);
+    currentVLabel = '[v_main_norm]';
+    if (hasAnyAudio) {
+      if (mainProbe.hasAudio) {
+        filters.push(
+          `[${mainIdx}:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a_main_norm]`
+        );
+      } else {
+        const nullIdx = nextInputIdx++;
+        inputArgs.push(
+          '-f',
+          'lavfi',
+          '-i',
+          `anullsrc=r=44100:cl=stereo:d=${mainDur.toFixed(3)}`
+        );
+        filters.push(`[${nullIdx}:a]asetpts=PTS-STARTPTS[a_main_norm]`);
+      }
+      currentALabel = '[a_main_norm]';
+    }
+  }
+
+  const extraAudioLabels: string[] = [];
+  const cacheDir = storage.getFilePath(path.join('media_library', clip.projectId, '.cache'));
+
+  for (let i = 0; i < overlayItems.length; i++) {
+    const ov = overlayItems[i];
+    const start = clamp(ov.startSec, 0, Math.max(0.1, totalDur - 0.3), 0);
+    const end = clamp(ov.endSec, start + 0.3, totalDur, Math.min(totalDur, start + 3));
+    const dur = Math.max(0.3, end - start);
+    const abs = storage.getFilePath(ov.relativePath);
+    const probe = await probeMediaLibraryAsset(abs, ov.kind).catch(() => ({
+      width: ov.srcWidth,
+      height: ov.srcHeight,
+      durationSec: ov.durationSec,
+      hasAudio: Boolean(ov.hasAudio),
+    }));
+
+    const ovIdx = nextInputIdx++;
+    if (ov.kind === 'image') {
+      inputArgs.push('-loop', '1', '-t', dur.toFixed(3), '-i', abs);
+    } else {
+      if (ov.loopVideo !== false) {
+        inputArgs.push('-stream_loop', '-1');
+      }
+      inputArgs.push('-t', dur.toFixed(3), '-i', abs);
+    }
+
+    const nextVLabel = `[v_ov_${i}]`;
+
+    if (ov.mode === 'fullscreen') {
+      const scaledLabel = `[ov_fs_${i}]`;
+      if (ov.fitMode === 'contain') {
+        filters.push(
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,split=2[ov_bg_${i}][ov_fg_${i}]`,
+          `[ov_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[ov_bgs_${i}]`,
+          `[ov_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ov_fgs_${i}]`,
+          `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+        );
+      } else {
+        filters.push(
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+        );
+      }
+      filters.push(
+        `${currentVLabel}${scaledLabel}overlay=x=0:y=0:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
+      );
+    } else {
+      const dims = resolvePipRenderPixels({
+        pip: {
+          enabled: true,
+          x: ov.x,
+          y: ov.y,
+          width: clamp(ov.width, 0.14, 0.96, 0.36),
+          aspectRatio: ov.aspectRatio,
+          borderRadius: ov.borderRadius,
+          borderWidth: 0,
+          borderColor: '#FFFFFF',
+          opacity: ov.opacity,
+          loopVideo: ov.loopVideo,
+          muted: ov.muted,
+          volume: ov.volume,
+          animationEnabled: false,
+          cycleDurationSec: 10,
+          topY: ov.y,
+          bottomY: ov.y,
+          srcWidth: probe.width ?? ov.srcWidth,
+          srcHeight: probe.height ?? ov.srcHeight,
+        },
+        outW,
+        outH,
+        pipSrcW: probe.width ?? ov.srcWidth,
+        pipSrcH: probe.height ?? ov.srcHeight,
+      });
+
+      const { maskPngPath } = await ensurePipOverlayPngAssets({
+        cacheDir,
+        width: dims.pipW,
+        height: dims.pipH,
+        radiusPx: dims.radiusPx,
+        borderPx: 0,
+        borderColor: '#FFFFFF',
+        opacity: ov.opacity,
+      });
+
+      const scaledBase = `[ov_win_${i}]`;
+      if (ov.fitMode === 'contain') {
+        filters.push(
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
+        );
+      } else {
+        filters.push(
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba${scaledBase}`
+        );
+      }
+
+      let readyOvLabel = scaledBase;
+      if (maskPngPath) {
+        const maskIdx = nextInputIdx++;
+        inputArgs.push('-i', maskPngPath);
+        const maskLbl = `[ov_mask_${i}]`;
+        const maskedLbl = `[ov_masked_${i}]`;
+        filters.push(`[${maskIdx}:v]format=gray${maskLbl}`);
+        filters.push(`${readyOvLabel}${maskLbl}alphamerge${maskedLbl}`);
+        readyOvLabel = maskedLbl;
+      }
+
+      const shiftedLbl = `[ov_shift_${i}]`;
+      filters.push(`${readyOvLabel}setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${shiftedLbl}`);
+      filters.push(
+        `${currentVLabel}${shiftedLbl}overlay=x=${dims.xPx}:y=${dims.yPx}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
+      );
+    }
+
+    currentVLabel = nextVLabel;
+
+    if (ov.kind === 'video' && !ov.muted && probe.hasAudio) {
+      const vol = clamp(ov.volume, 0, 1, 0.8).toFixed(2);
+      const delayMs = Math.max(0, Math.round(start * 1000));
+      const aLbl = `[a_ov_${i}]`;
+      filters.push(
+        `[${ovIdx}:a]atrim=duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol},adelay=${delayMs}|${delayMs}${aLbl}`
+      );
+      extraAudioLabels.push(aLbl);
+    }
+  }
+
+  for (let i = 0; i < audioItems.length; i++) {
+    const ao = audioItems[i];
+    const start = clamp(ao.startSec, 0, Math.max(0.1, totalDur - 0.3), 0);
+    const end = clamp(ao.endSec, start + 0.3, totalDur, Math.min(totalDur, start + 5));
+    const dur = Math.max(0.3, end - start);
+    const abs = storage.getFilePath(ao.relativePath);
+    const aIdx = nextInputIdx++;
+    inputArgs.push('-stream_loop', '-1', '-t', dur.toFixed(3), '-i', abs);
+    const vol = clamp(ao.volume, 0, 1, 0.75).toFixed(2);
+    const delayMs = Math.max(0, Math.round(start * 1000));
+    const aLbl = `[a_ext_${i}]`;
+    filters.push(
+      `[${aIdx}:a]atrim=duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol},adelay=${delayMs}|${delayMs}${aLbl}`
+    );
+    extraAudioLabels.push(aLbl);
+  }
+
+  let finalAudioMapArgs: string[] = ['-an'];
+  if (hasAnyAudio && currentALabel) {
+    if (extraAudioLabels.length > 0) {
+      const allAudio = [currentALabel, ...extraAudioLabels].join('');
+      filters.push(
+        `${allAudio}amix=inputs=${1 + extraAudioLabels.length}:duration=first:normalize=0[a_final_comp]`
+      );
+      finalAudioMapArgs = ['-map', '[a_final_comp]', '-c:a', 'aac', '-b:a', '128k', '-shortest'];
+    } else {
+      finalAudioMapArgs = ['-map', currentALabel, '-c:a', 'aac', '-b:a', '128k', '-shortest'];
+    }
+  }
+
+  const tmpOutPath = `${outClipAbsPath}.tmpmix.mp4`;
+  const args = [
+    ...inputArgs,
+    '-filter_complex',
+    filters.join(';'),
+    '-map',
+    currentVLabel,
+    ...finalAudioMapArgs,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '22',
+    '-pix_fmt',
+    'yuv420p',
+    '-movflags',
+    '+faststart',
+    tmpOutPath,
+  ];
+
+  try {
+    await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+    await fs.promises.rename(tmpOutPath, outClipAbsPath);
+  } finally {
+    await fs.promises.unlink(tmpOutPath).catch(() => undefined);
+  }
+}

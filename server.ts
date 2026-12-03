@@ -64,6 +64,13 @@ import type {
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayout.ts';
 import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
+import {
+  probeMediaLibraryAsset,
+  sanitizeAudioOverlays,
+  sanitizeMediaOverlays,
+  sanitizeMediaSequence,
+} from './server/timelineMedia.ts';
+import type { MediaLibraryItem, MediaLibraryKind } from './server/types.ts';
 import { resolveDurationWindow } from './server/gaming/GamingClipGenerator.ts';
 import { buildZipBuffer } from './server/gaming/ZipArchive.ts';
 import { resyncSegmentWords } from './server/core/CaptionGenerationService.ts';
@@ -266,6 +273,7 @@ const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 const ALLOWED_AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg']);
 const ALLOWED_BROLL_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+const ALLOWED_MEDIA_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 const ALLOWED_BROLL_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
 const MAX_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -636,6 +644,7 @@ async function bootstrap() {
     }
     const [removed] = state.projects.splice(idx, 1);
     state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== removed.id);
+    state.mediaLibrary = (state.mediaLibrary ?? []).filter((m) => m.projectId !== removed.id);
     state.transcripts = state.transcripts.filter((t) => t.projectId !== removed.id);
     state.clips = state.clips.filter((c) => c.projectId !== removed.id);
     state.jobs = state.jobs.filter((j) => j.projectId !== removed.id);
@@ -1444,6 +1453,276 @@ async function bootstrap() {
       undefined,
       'private, max-age=3600, no-transform'
     );
+  });
+
+  // Project Media Library (All / Images / Videos / Audio for timeline layers & sequence)
+  const mediaLibraryChunkSessions = new Map<
+    string,
+    {
+      projectId: string;
+      kind: MediaLibraryKind;
+      absPath: string;
+      originalFilename: string;
+      mimeType: string;
+      expectedSize: number;
+      writtenBytes: number;
+    }
+  >();
+
+  app.get('/api/v1/projects/:id/media-library', (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const uploadedItems = (state.mediaLibrary ?? [])
+      .filter((item) => item.projectId === project.id && storage.fileExists(item.relativePath))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const primaryMedia = state.mediaFiles.find((m) => m.id === project.mediaId);
+    const items: MediaLibraryItem[] = [...uploadedItems];
+    if (primaryMedia && storage.fileExists(primaryMedia.relativePath)) {
+      items.push({
+        id: `primary-${primaryMedia.id}`,
+        projectId: project.id,
+        kind: 'video',
+        originalFilename: primaryMedia.originalFilename,
+        mimeType: primaryMedia.mimeType,
+        relativePath: primaryMedia.relativePath,
+        thumbnailRelativePath: primaryMedia.thumbnailRelativePath,
+        sizeBytes: primaryMedia.sizeBytes,
+        durationSec: primaryMedia.durationSec,
+        width: primaryMedia.width,
+        height: primaryMedia.height,
+        hasAudio: primaryMedia.hasAudio,
+        isPrimaryMedia: true,
+        createdAt: primaryMedia.createdAt,
+      });
+    }
+
+    res.json({ items });
+  });
+
+  app.post('/api/v1/projects/:id/media-library/upload/init', (req, res) => {
+    const project = db.get().projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const { filename, mimeType, sizeBytes } = req.body as {
+      filename?: string;
+      mimeType?: string;
+      sizeBytes?: number;
+    };
+
+    const originalFilename = (filename || 'media').trim();
+    const ext = path.extname(originalFilename).toLowerCase();
+    const mime = (mimeType || '').toLowerCase();
+
+    let kind: MediaLibraryKind | null = null;
+    if (ALLOWED_MEDIA_IMAGE_EXTENSIONS.has(ext) || mime.startsWith('image/')) {
+      kind = 'image';
+    } else if (ALLOWED_VIDEO_EXTENSIONS.has(ext) || mime.startsWith('video/')) {
+      kind = 'video';
+    } else if (ALLOWED_AUDIO_EXTENSIONS.has(ext) || mime.startsWith('audio/')) {
+      kind = 'audio';
+    }
+
+    if (!kind) {
+      res.status(400).json({
+        error:
+          'Formato não suportado. Envie imagens (JPG, PNG, WebP, GIF), vídeos (MP4, MOV, WebM, MKV) ou áudios (MP3, WAV, M4A, AAC, OGG).',
+      });
+      return;
+    }
+
+    const size = Number(sizeBytes) || 0;
+    if (size <= 0 || size > 1024 * 1024 * 250) {
+      res.status(400).json({
+        error: 'Tamanho de arquivo inválido para biblioteca (limite máximo de 250 MB).',
+      });
+      return;
+    }
+
+    storage.ensureProjectDirs(project.id);
+    const defaultExt = kind === 'image' ? '.png' : kind === 'audio' ? '.mp3' : '.mp4';
+    const safeExt =
+      ALLOWED_MEDIA_IMAGE_EXTENSIONS.has(ext) ||
+      ALLOWED_VIDEO_EXTENSIONS.has(ext) ||
+      ALLOWED_AUDIO_EXTENSIONS.has(ext)
+        ? ext
+        : defaultExt;
+
+    const uploadId = `mlup-${crypto.randomUUID().slice(0, 12)}`;
+    const absPath = storage.getFilePath(
+      path.join('media_library', project.id, `asset-${Date.now()}-${crypto.randomUUID().slice(0, 6)}${safeExt}`)
+    );
+    fs.writeFileSync(absPath, Buffer.alloc(0));
+
+    mediaLibraryChunkSessions.set(uploadId, {
+      projectId: project.id,
+      kind,
+      absPath,
+      originalFilename,
+      mimeType: mimeType || (kind === 'image' ? 'image/png' : kind === 'audio' ? 'audio/mpeg' : 'video/mp4'),
+      expectedSize: size,
+      writtenBytes: 0,
+    });
+
+    res.status(201).json({ uploadId, kind });
+  });
+
+  app.post(
+    '/api/v1/projects/:id/media-library/upload/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    async (req, res) => {
+      const uploadId = String(req.query.uploadId || '');
+      const session = mediaLibraryChunkSessions.get(uploadId);
+      if (!session || session.projectId !== req.params.id) {
+        res.status(404).json({ error: 'Sessão de upload da biblioteca não encontrada.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Bloco binário inválido.' });
+        return;
+      }
+
+      if (session.writtenBytes + req.body.length > 1024 * 1024 * 250) {
+        mediaLibraryChunkSessions.delete(uploadId);
+        fs.unlink(session.absPath, () => undefined);
+        res.status(413).json({ error: 'Arquivo excede o limite máximo de 250 MB.' });
+        return;
+      }
+
+      try {
+        await fs.promises.appendFile(session.absPath, req.body);
+        session.writtenBytes += req.body.length;
+        res.json({ receivedBytes: req.body.length });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao gravar bloco de mídia.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post('/api/v1/projects/:id/media-library/upload/complete', async (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const { uploadId } = req.body as { uploadId?: string };
+    const session = uploadId ? mediaLibraryChunkSessions.get(uploadId) : undefined;
+    if (!session || session.projectId !== project.id) {
+      res.status(404).json({ error: 'Sessão de upload da biblioteca não encontrada.' });
+      return;
+    }
+    mediaLibraryChunkSessions.delete(uploadId!);
+
+    try {
+      const probe = await probeMediaLibraryAsset(session.absPath, session.kind);
+      const stat = fs.statSync(session.absPath);
+      const itemId = `ml-${crypto.randomUUID().slice(0, 8)}`;
+      const filename = path.basename(session.absPath);
+      const relativePath = path.join('media_library', project.id, filename);
+
+      let thumbnailRelativePath: string | undefined;
+      if (session.kind === 'video') {
+        const thumbRel = path.join('thumbnails', project.id, `${itemId}.jpg`);
+        const thumbAbs = storage.getFilePath(thumbRel);
+        const ts = Math.min(1, Math.max(0.1, (probe.durationSec ?? 1) * 0.25));
+        await extractThumbnail(session.absPath, thumbAbs, ts).catch(() => undefined);
+        if (fs.existsSync(thumbAbs)) {
+          thumbnailRelativePath = thumbRel;
+        }
+      }
+
+      const item: MediaLibraryItem = {
+        id: itemId,
+        projectId: project.id,
+        kind: session.kind,
+        originalFilename: session.originalFilename,
+        mimeType: session.mimeType,
+        relativePath,
+        thumbnailRelativePath,
+        sizeBytes: stat.size,
+        durationSec: probe.durationSec,
+        width: probe.width,
+        height: probe.height,
+        hasAudio: probe.hasAudio,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (!state.mediaLibrary) {
+        state.mediaLibrary = [];
+      }
+      state.mediaLibrary.unshift(item);
+      db.commit();
+
+      res.status(201).json({ item });
+    } catch (err) {
+      fs.unlink(session.absPath, () => undefined);
+      const msg =
+        err instanceof Error ? err.message : 'O arquivo enviado não é uma mídia válida.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/v1/projects/:id/media-library/:itemId', (req, res) => {
+    const state = db.get();
+    const list = state.mediaLibrary ?? [];
+    const idx = list.findIndex(
+      (item) => item.id === req.params.itemId && item.projectId === req.params.id
+    );
+    if (idx === -1) {
+      res.status(404).json({ error: 'Item da biblioteca não encontrado.' });
+      return;
+    }
+    const [removed] = list.splice(idx, 1);
+    state.mediaLibrary = list;
+    db.commit();
+
+    const stillReferenced = state.clips.some(
+      (c) =>
+        (c.mediaOverlays ?? []).some((m) => m.relativePath === removed.relativePath) ||
+        (c.audioOverlays ?? []).some((a) => a.relativePath === removed.relativePath) ||
+        (c.mediaSequence?.before ?? []).some((s) => s.relativePath === removed.relativePath) ||
+        (c.mediaSequence?.after ?? []).some((s) => s.relativePath === removed.relativePath)
+    );
+    if (!stillReferenced && removed.relativePath.startsWith(`media_library${path.sep}`)) {
+      storage.deleteFile(removed.relativePath);
+      if (removed.thumbnailRelativePath) {
+        storage.deleteFile(removed.thumbnailRelativePath);
+      }
+    }
+
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/v1/media-library/:projectId/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const relPath = path.join('media_library', projectId, filename);
+    if (!storage.fileExists(relPath)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const absPath = storage.getFilePath(relPath);
+    if (ALLOWED_MEDIA_IMAGE_EXTENSIONS.has(ext)) {
+      res.sendFile(absPath);
+      return;
+    }
+    streamVideoWithRange(req, res, absPath, undefined, 'private, max-age=3600, no-transform');
   });
 
   // Start processing pipeline
@@ -2363,6 +2642,9 @@ async function bootstrap() {
       captionTranslation?: Partial<CaptionTranslationConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
       pipOverlay?: Partial<PipOverlayConfig> | null;
+      mediaOverlays?: unknown;
+      audioOverlays?: unknown;
+      mediaSequence?: unknown;
     };
 
     const prevStart = clip.startTime;
@@ -2751,6 +3033,37 @@ async function bootstrap() {
         }
       }
       clip.pipOverlay = sanitizePipOverlayPatch(incoming, clip.pipOverlay);
+    }
+
+    const baseClipDur = Math.max(1, clip.endTime - clip.startTime);
+    if (body.mediaSequence !== undefined) {
+      const sanitizedSeq = sanitizeMediaSequence(body.mediaSequence, clip.projectId);
+      clip.mediaSequence =
+        sanitizedSeq.before.length > 0 || sanitizedSeq.after.length > 0
+          ? sanitizedSeq
+          : undefined;
+    }
+    const seqDur =
+      (clip.mediaSequence?.before ?? []).reduce((s, item) => s + item.durationSec, 0) +
+      (clip.mediaSequence?.after ?? []).reduce((s, item) => s + item.durationSec, 0);
+    const maxComposedDur = baseClipDur + seqDur;
+
+    if (body.mediaOverlays !== undefined) {
+      const sanitizedOverlays = sanitizeMediaOverlays(
+        body.mediaOverlays,
+        clip.projectId,
+        maxComposedDur
+      );
+      clip.mediaOverlays = sanitizedOverlays.length > 0 ? sanitizedOverlays : undefined;
+    }
+
+    if (body.audioOverlays !== undefined) {
+      const sanitizedAudios = sanitizeAudioOverlays(
+        body.audioOverlays,
+        clip.projectId,
+        maxComposedDur
+      );
+      clip.audioOverlays = sanitizedAudios.length > 0 ? sanitizedAudios : undefined;
     }
 
     if (body.talkingEdit && typeof body.talkingEdit === 'object' && clip.talkingEdit) {
