@@ -211,17 +211,17 @@ function buildFallbackCandidatesForAllowed(params: {
       0.94
     );
   }
-  if (allowed.includes('screenshare') && visibleFacesInWin >= 1) {
+  if (allowed.includes('screenshare') && (visibleFacesInWin >= 1 || analysis.hasWebcam)) {
     const scMode: SmartLayoutIntervalMode =
-      visibleFacesInWin >= 2 ? 'two_speakers_content' : 'speaker_content';
+      visibleFacesInWin >= 2 && !analysis.hasWebcam ? 'two_speakers_content' : 'speaker_content';
     pushCandidate(
       scMode,
-      visibleFacesInWin >= 2 ? 'Split + Screenshare' : 'Falante + Screenshare',
-      !win.requiresWideFit,
-      0.92,
-      0.9,
-      win.hasDemonstration ? 0.95 : 0.55,
-      0.86
+      visibleFacesInWin >= 2 && !analysis.hasWebcam ? 'Split + Screenshare' : 'Webcam / Falante + Screenshare',
+      !win.requiresWideFit || Boolean(win.hasWideScreenshare || win.contentFitContain),
+      0.94,
+      0.94,
+      win.hasDemonstration || win.hasWideScreenshare ? 0.96 : 0.55,
+      0.88
     );
   }
   if (allowed.includes('split') && visibleFacesInWin >= 2) {
@@ -405,10 +405,51 @@ function scoreWindowModes(params: {
     return finalize([makeCandidate('webcam_gameplay', 'Webcam + Gameplay', 0.95, 1, 1, 0.92, true)]);
   }
 
-  // Smart Gaming Switch (also active in auto mode when genuine corner PIP webcam is confirmed).
+  const isPipWideScreenshare = Boolean(
+    win.hasWideScreenshare ||
+      win.contentFitContain ||
+      (analysis.hasWebcam &&
+        (win.sceneClass === 'E_speaker_screenshare' || analysis.hasWideScreenshare))
+  );
+
+  // PIP Webcam over Wide Screenshare (article, webpage, slide, code) -> always stack Webcam Top + Full-Width Screenshare Bottom!
+  if (requestedPreset === 'auto' && isPipWideScreenshare) {
+    return finalize([
+      makeCandidate(
+        'speaker_content',
+        win.geminiReason || 'Webcam no topo + compartilhamento de tela embaixo (Fit)',
+        0.98,
+        1.0,
+        0.98,
+        0.94,
+        true
+      ),
+      makeCandidate(
+        'webcam_gameplay',
+        'Webcam + tela compartilhada',
+        0.95,
+        0.94,
+        0.84,
+        0.88,
+        true
+      ),
+      makeCandidate(
+        'fit',
+        'Quadro completo (Fit 16:9)',
+        1.0,
+        0.55,
+        0.45,
+        0.72,
+        true
+      ),
+    ]);
+  }
+
+  // Smart Gaming Switch (also active in auto mode when genuine corner PIP webcam over active gameplay is confirmed).
   if (
-    effectivePreset === 'smart_gaming_switch' ||
-    (requestedPreset === 'auto' && analysis.hasWebcam)
+    (effectivePreset === 'smart_gaming_switch' ||
+      (requestedPreset === 'auto' && analysis.hasWebcam)) &&
+    !isPipWideScreenshare
   ) {
     if (!analysis.hasWebcam) {
       return finalize([makeCandidate('gameplay_full', 'Gameplay em destaque', 0.95, 0.85, 0.95, 0.9, true)]);
@@ -942,6 +983,13 @@ export function composeSmartLayout(
     if (a.mode !== 'fit' && b.windows.some((w) => w.requiresWideFit)) {
       return false;
     }
+    if (
+      a.mode !== b.mode &&
+      a.windows.some((w) => w.hasWideScreenshare || w.contentFitContain) !==
+        b.windows.some((w) => w.hasWideScreenshare || w.contentFitContain)
+    ) {
+      return false;
+    }
     return true;
   };
 
@@ -1192,15 +1240,20 @@ export function composeSmartLayout(
           ? 0.42
           : webcamRatio);
 
+    const hasWidePipScreenshare = seg.windows.some((w) =>
+      Boolean(w.hasWideScreenshare || w.contentFitContain)
+    );
     const adaptiveScreenshareTop =
       options.speakerTopRatio ??
-      (avgWideScore >= 0.45 || avgContentActivity >= 45
-        ? 0.3
-        : primaryFocus === 'speaker'
-          ? 0.4
-          : primaryFocus === 'content'
-            ? 0.25
-            : 0.35);
+      (hasWidePipScreenshare
+        ? 0.34
+        : avgWideScore >= 0.45 || avgContentActivity >= 45
+          ? 0.3
+          : primaryFocus === 'speaker'
+            ? 0.4
+            : primaryFocus === 'content'
+              ? 0.25
+              : 0.35);
 
     const topRatio =
       seg.mode === 'single_speaker' || seg.mode === 'camera_full' || seg.mode === 'fit'
@@ -1249,6 +1302,11 @@ export function composeSmartLayout(
         Math.max(1, seg.windows.length)
     );
     const fitsVerticalSafe = !seg.windows.some((w) => w.requiresWideFit);
+    const contentFitContain =
+      (seg.mode === 'speaker_content' ||
+        seg.mode === 'two_speakers_content' ||
+        seg.mode === 'webcam_gameplay') &&
+      seg.windows.some((w) => Boolean(w.contentFitContain));
 
     // Aggregate detected participants & visual elements for interval explanation
     const partMap = new Map<string, SmartLayoutDetectedParticipant>();
@@ -1313,6 +1371,7 @@ export function composeSmartLayout(
       visibleFaceCount: segVisibleFaces,
       activeSpeakerCount,
       fitsVerticalSafe,
+      ...(contentFitContain ? { contentFitContain: true } : {}),
       decisionStatus: 'suggested',
       confidence: Number(clamp(seg.confidence, 0.5, 0.99).toFixed(2)),
       focus: {

@@ -13,8 +13,15 @@ import type {
   SmartLayoutVisualElement,
   TranscriptSegment,
 } from '../types.ts';
-import { analyzeKeyframesWithGeminiVision, type GeminiShotVisionInsight } from './GeminiSceneVisionService.ts';
-import { detectNeuralFacesOnVideoFrames } from './LocalNeuralFaceDetector.ts';
+import {
+  analyzeKeyframesWithGeminiVision,
+  type GeminiShotVisionInsight,
+  type GeminiWebcamQuadrant,
+} from './GeminiSceneVisionService.ts';
+import {
+  detectNeuralFacesInRegionOnVideoFrames,
+  detectNeuralFacesOnVideoFrames,
+} from './LocalNeuralFaceDetector.ts';
 import {
   deduplicateCrossRegionParticipants,
   extractFaceAppearanceSignature,
@@ -70,6 +77,8 @@ export interface SmartLayoutAnalysisWindow {
   contentImportanceScore: number;
   wideTextScore?: number;
   requiresWideFit?: boolean;
+  hasWideScreenshare?: boolean;
+  contentFitContain?: boolean;
   isObjectDemo?: boolean;
   hasDemonstration: boolean;
   isSceneCut: boolean;
@@ -95,6 +104,7 @@ export interface SmartLayoutAnalysisTimeline {
   faces: AnalyzedFaceCluster[];
   speakerCount: number;
   hasContentRegion: boolean;
+  hasWideScreenshare?: boolean;
   contentRegion: SmartLayoutRegionAdjustment;
   usedVisionWorker: boolean;
   geminiVisionUsed?: boolean;
@@ -1259,6 +1269,202 @@ function buildPersonRoiFromCluster(
   };
 }
 
+/**
+ * Refines an inset/corner PIP webcam bounding box by snapping to crisp rectangular borders
+ * near the seed bounds so surrounding webpage headlines or browser chrome never bleed into the webcam cell.
+ */
+function refinePipWebcamBoxFromSamples(
+  samples: RawFrameMetrics[],
+  seed: { x: number; y: number; width: number; height: number },
+  keepBounds?: { minX: number; maxX: number; minY: number; maxY: number }
+): { x: number; y: number; width: number; height: number } {
+  const frame = samples.find((s) => Boolean(s.rgbFrame))?.rgbFrame;
+  if (!frame) return seed;
+
+  const findVerticalBorder = (
+    targetNormX: number,
+    y0Norm: number,
+    y1Norm: number,
+    minNormX = 0.01,
+    maxNormX = 0.99
+  ): number | null => {
+    const xCenter = Math.round(clamp(targetNormX, 0.02, 0.98) * SAMPLE_W);
+    const xMin = Math.max(2, Math.max(Math.round(minNormX * SAMPLE_W), xCenter - 10));
+    const xMax = Math.min(SAMPLE_W - 3, Math.min(Math.round(maxNormX * SAMPLE_W), xCenter + 10));
+    if (xMax < xMin) return null;
+    const yStart = Math.max(2, Math.floor(clamp(y0Norm + 0.02, 0.02, 0.94) * SAMPLE_H));
+    const yEnd = Math.min(SAMPLE_H - 3, Math.ceil(clamp(y1Norm - 0.02, 0.06, 0.98) * SAMPLE_H));
+    if (yEnd - yStart < 8) return null;
+
+    let bestX = -1;
+    let bestScore = 0;
+    for (let x = xMin; x <= xMax; x++) {
+      let stepSum = 0;
+      let hits = 0;
+      let checks = 0;
+      for (let y = yStart; y <= yEnd; y += 2) {
+        const lIdx = (y * SAMPLE_W + Math.max(0, x - 2)) * 3;
+        const rIdx = (y * SAMPLE_W + Math.min(SAMPLE_W - 1, x + 2)) * 3;
+        const diff =
+          (Math.abs(frame[lIdx] - frame[rIdx]) +
+            Math.abs(frame[lIdx + 1] - frame[rIdx + 1]) +
+            Math.abs(frame[lIdx + 2] - frame[rIdx + 2])) /
+          3;
+        stepSum += diff;
+        if (diff >= 11) hits++;
+        checks++;
+      }
+      const avg = checks > 0 ? stepSum / checks : 0;
+      const hitRatio = checks > 0 ? hits / checks : 0;
+      if (hitRatio >= 0.52 && avg >= 11 && avg > bestScore) {
+        bestScore = avg;
+        bestX = x;
+      }
+    }
+    return bestX >= 0 ? bestX / SAMPLE_W : null;
+  };
+
+  const findHorizontalBorder = (
+    targetNormY: number,
+    x0Norm: number,
+    x1Norm: number,
+    minNormY = 0.01,
+    maxNormY = 0.99
+  ): number | null => {
+    const yCenter = Math.round(clamp(targetNormY, 0.02, 0.98) * SAMPLE_H);
+    const yMin = Math.max(2, Math.max(Math.round(minNormY * SAMPLE_H), yCenter - 8));
+    const yMax = Math.min(SAMPLE_H - 3, Math.min(Math.round(maxNormY * SAMPLE_H), yCenter + 8));
+    if (yMax < yMin) return null;
+    const xStart = Math.max(2, Math.floor(clamp(x0Norm + 0.02, 0.02, 0.94) * SAMPLE_W));
+    const xEnd = Math.min(SAMPLE_W - 3, Math.ceil(clamp(x1Norm - 0.02, 0.06, 0.98) * SAMPLE_W));
+    if (xEnd - xStart < 10) return null;
+
+    let bestY = -1;
+    let bestScore = 0;
+    for (let y = yMin; y <= yMax; y++) {
+      let stepSum = 0;
+      let hits = 0;
+      let checks = 0;
+      for (let x = xStart; x <= xEnd; x += 2) {
+        const tIdx = (Math.max(0, y - 2) * SAMPLE_W + x) * 3;
+        const bIdx = (Math.min(SAMPLE_H - 1, y + 2) * SAMPLE_W + x) * 3;
+        const diff =
+          (Math.abs(frame[tIdx] - frame[bIdx]) +
+            Math.abs(frame[tIdx + 1] - frame[bIdx + 1]) +
+            Math.abs(frame[tIdx + 2] - frame[bIdx + 2])) /
+          3;
+        stepSum += diff;
+        if (diff >= 11) hits++;
+        checks++;
+      }
+      const avg = checks > 0 ? stepSum / checks : 0;
+      const hitRatio = checks > 0 ? hits / checks : 0;
+      if (hitRatio >= 0.52 && avg >= 11 && avg > bestScore) {
+        bestScore = avg;
+        bestY = y;
+      }
+    }
+    return bestY >= 0 ? bestY / SAMPLE_H : null;
+  };
+
+  const sx0 = keepBounds ? Math.min(clamp(seed.x, 0, 0.85), keepBounds.minX) : clamp(seed.x, 0, 0.85);
+  const sy0 = keepBounds ? Math.min(clamp(seed.y, 0, 0.85), keepBounds.minY) : clamp(seed.y, 0, 0.85);
+  const sx1 = keepBounds
+    ? Math.max(clamp(seed.x + seed.width, sx0 + 0.12, 1), keepBounds.maxX)
+    : clamp(seed.x + seed.width, sx0 + 0.12, 1);
+  const sy1 = keepBounds
+    ? Math.max(clamp(seed.y + seed.height, sy0 + 0.12, 1), keepBounds.maxY)
+    : clamp(seed.y + seed.height, sy0 + 0.12, 1);
+
+  const leftEdge = findVerticalBorder(sx0, sy0, sy1, 0.01, keepBounds ? keepBounds.minX : 0.99);
+  const rightEdge = findVerticalBorder(sx1, sy0, sy1, keepBounds ? keepBounds.maxX : 0.01, 0.99);
+  const topEdge = findHorizontalBorder(sy0, sx0, sx1, 0.01, keepBounds ? keepBounds.minY : 0.99);
+  const botEdge = findHorizontalBorder(sy1, sx0, sx1, keepBounds ? keepBounds.maxY : 0.01, 0.99);
+
+  let nx0 = leftEdge !== null && leftEdge < sx1 - 0.12 ? leftEdge : sx0;
+  let nx1 = rightEdge !== null && rightEdge > nx0 + 0.12 ? rightEdge : sx1;
+  let ny0 = topEdge !== null && topEdge < sy1 - 0.12 ? topEdge : sy0;
+  let ny1 = botEdge !== null && botEdge > ny0 + 0.12 ? botEdge : sy1;
+
+  if (keepBounds) {
+    nx0 = Math.min(nx0, keepBounds.minX);
+    nx1 = Math.max(nx1, keepBounds.maxX);
+    ny0 = Math.min(ny0, keepBounds.minY);
+    ny1 = Math.max(ny1, keepBounds.maxY);
+  }
+
+  const nw = clamp(nx1 - nx0, 0.14, 0.42);
+  const nh = clamp(ny1 - ny0, 0.14, 0.44);
+  return {
+    x: Number(clamp(nx0, 0, 1 - nw).toFixed(3)),
+    y: Number(clamp(ny0, 0, 1 - nh).toFixed(3)),
+    width: Number(nw.toFixed(3)),
+    height: Number(nh.toFixed(3)),
+  };
+}
+
+function buildPipWebcamBoxFromDetectedFaces(
+  samples: RawFrameMetrics[],
+  pipFaces: Array<{ xmin: number; ymin: number; xmax: number; ymax: number; width: number; height: number }>,
+  srcWidth: number,
+  srcHeight: number
+): SmartLayoutRegionAdjustment {
+  const minFaceX = Math.min(...pipFaces.map((f) => f.xmin));
+  const maxFaceX = Math.max(...pipFaces.map((f) => f.xmax));
+  const minFaceY = Math.min(...pipFaces.map((f) => f.ymin));
+  const maxFaceY = Math.max(...pipFaces.map((f) => f.ymax));
+  const avgFaceH = pipFaces.reduce((s, f) => s + f.height, 0) / pipFaces.length;
+  const avgFaceW = pipFaces.reduce((s, f) => s + f.width, 0) / pipFaces.length;
+  const groupCx = (minFaceX + maxFaceX) * 0.5;
+  const groupCy = (minFaceY + maxFaceY) * 0.5;
+
+  // Never allow border snapping to slice into outer host faces/shoulders inside a 1-3 host PIP webcam
+  const keepBounds = {
+    minX: clamp(minFaceX - Math.max(0.032, avgFaceW * 0.78), 0, 0.84),
+    maxX: clamp(maxFaceX + Math.max(0.025, avgFaceW * 0.65), 0.16, 1),
+    minY: clamp(minFaceY - Math.max(0.028, avgFaceH * 0.58), 0, 0.84),
+    maxY: clamp(maxFaceY + Math.max(0.038, avgFaceH * 0.85), 0.16, 1),
+  };
+
+  const srcAspect = Math.max(0.5, srcWidth / Math.max(1, srcHeight));
+  const rawBoxW = clamp(
+    Math.max(keepBounds.maxX - keepBounds.minX, maxFaceX - minFaceX + avgFaceW * 1.65, 0.18),
+    0.18,
+    0.38
+  );
+  // Keep PIP ROI aspect compatible with the stacked top webcam panel (~1.62:1) so keepWithinRoi never clips hosts horizontally
+  const minBoxHForNoHorizCrop = clamp((rawBoxW * srcAspect) / 1.62, 0.16, 0.38);
+  const rawBoxH = clamp(
+    Math.max(keepBounds.maxY - keepBounds.minY, avgFaceH * 2.45, minBoxHForNoHorizCrop),
+    0.16,
+    0.38
+  );
+  const seedBox = {
+    x: clamp(groupCx - rawBoxW / 2, 0, 1 - rawBoxW),
+    y: clamp(groupCy - rawBoxH * 0.44, 0, 1 - rawBoxH),
+    width: rawBoxW,
+    height: rawBoxH,
+  };
+  const refined = refinePipWebcamBoxFromSamples(samples, seedBox, keepBounds);
+  const targetMinH = clamp((refined.width * srcAspect) / 1.64, 0.16, 0.4);
+  const finalH = Math.max(refined.height, targetMinH);
+  const finalY = clamp(
+    finalH > refined.height ? groupCy - finalH * 0.46 : refined.y,
+    0,
+    1 - finalH
+  );
+  return {
+    x: refined.x,
+    y: Number(finalY.toFixed(3)),
+    width: refined.width,
+    height: Number(finalH.toFixed(3)),
+    faceCx: Number(groupCx.toFixed(3)),
+    faceCy: Number(groupCy.toFixed(3)),
+    faceHeight: Number(clamp(avgFaceH, 0.06, finalH * 0.65).toFixed(3)),
+    zoom: 1,
+  };
+}
+
 export async function analyzeForSmartLayout(
   params: SmartLayoutAnalyzeParams
 ): Promise<SmartLayoutAnalysisTimeline> {
@@ -1312,7 +1518,86 @@ export async function analyzeForSmartLayout(
     rawSamples.length > 0
       ? rawSamples.reduce((acc, s) => acc + s.zeroEdgeRatio, 0) / rawSamples.length
       : 0;
-  const isSyntheticFlatVideo = rawSamples.length > 0 && avgZeroEdgeRatio >= 0.72;
+  const clipAvgDocScore =
+    rawSamples.length > 0
+      ? rawSamples.reduce((acc, s) => acc + s.wideText.documentScore, 0) / rawSamples.length
+      : 0;
+  const clipWideExceedsRatio =
+    rawSamples.length > 0
+      ? rawSamples.filter((s) => s.wideText.wideContentExceedsVertical).length / rawSamples.length
+      : 0;
+  const clipHasWideScreenshareContext =
+    clipWideExceedsRatio >= 0.25 || clipAvgDocScore >= 0.45;
+  const isSyntheticFlatVideo = rawSamples.length > 0 && avgZeroEdgeRatio >= 0.85;
+
+  // Score candidate corner PIP zones early so zoomed neural face passes target promising corners first.
+  const scoreCornerCamZones = (samplesSlice: RawFrameMetrics[]) => {
+    const count = Math.max(1, samplesSlice.length);
+    return CANDIDATE_CAM_ZONES.map((zone, idx) => {
+      let skinHits = 0;
+      let steadyMotionHits = 0;
+      let avgBorder = 0;
+      let avgLBorder = 0;
+      let avgSkin = 0;
+      let skinCxSum = 0;
+      let skinCySum = 0;
+      let skinH = 0;
+      let skinValid = 0;
+
+      for (const s of samplesSlice) {
+        const z = s.zoneStats[idx];
+        if (!z) continue;
+        if (z.skinRatio >= 0.03) {
+          skinHits++;
+          skinCxSum += z.skinCx;
+          skinCySum += z.skinCy;
+          skinH += z.skinSpanH;
+          skinValid++;
+        }
+        if (z.motion >= 0.45 && z.motion <= 26) steadyMotionHits++;
+        avgBorder += z.borderStrength;
+        avgLBorder += z.lBorderRatio;
+        avgSkin += z.skinRatio;
+      }
+
+      const skinPersistence = skinHits / count;
+      const motionPersistence = steadyMotionHits / count;
+      const avgBorderVal = avgBorder / count;
+      const avgLBorderRatio = avgLBorder / count;
+      const borderScore = Math.min(1, avgBorderVal / 38);
+      avgSkin /= count;
+
+      const outsideStats = measureBoxInSamples(samplesSlice, {
+        x: zone.x < 0.5 ? 0.35 : 0.05,
+        y: 0.05,
+        width: 0.6,
+        height: 0.9,
+      });
+
+      const score =
+        skinPersistence * 0.4 +
+        Math.min(1, avgSkin * 5.0) * 0.22 +
+        motionPersistence * 0.16 +
+        borderScore * 0.14 +
+        avgLBorderRatio * 0.08;
+
+      return {
+        zone,
+        score,
+        avgSkin,
+        skinPersistence,
+        avgBorderVal,
+        avgLBorderRatio,
+        outsideMotion: outsideStats.avgMotion,
+        outsideEdge: outsideStats.avgEdge,
+        skinCx: skinValid > 0 ? skinCxSum / skinValid : zone.x + zone.width * 0.5,
+        skinCy: skinValid > 0 ? skinCySum / skinValid : zone.y + zone.height * 0.42,
+        skinHeight: skinValid > 0 ? skinH / skinValid : zone.height * 0.44,
+      };
+    }).sort((a, b) => b.score - a.score);
+  };
+
+  const scoredZones = scoreCornerCamZones(rawSamples);
 
   // 1. Face Detection: external Vision Worker if configured, else local BlazeFace neural detector on real video.
   let usedVisionWorker = false;
@@ -1328,8 +1613,68 @@ export async function analyzeForSmartLayout(
     maxScore: number;
     avgActivity: number;
     isCorner: boolean;
+    fromCornerCrop?: boolean;
     samples: Array<{ t: number; cx: number; cy: number; w: number; h: number; activity: number; score: number }>;
   }> = [];
+
+  const mergeNeuralDetectionIntoTracks = (
+    relT: number,
+    face: { cx: number; cy: number; width: number; height: number; score: number },
+    fromCornerCrop = false
+  ) => {
+    const existing = visionTracks.find((tr) => {
+      const dist = Math.hypot(tr.cx - face.cx, tr.cy - face.cy);
+      const mergeThresh =
+        fromCornerCrop || tr.fromCornerCrop
+          ? Math.max(0.045, Math.min(0.14, Math.max(face.width, tr.w) * 1.15))
+          : 0.17;
+      return dist < mergeThresh;
+    });
+    if (existing) {
+      existing.cx = (existing.cx * existing.hits + face.cx) / (existing.hits + 1);
+      existing.cy = (existing.cy * existing.hits + face.cy) / (existing.hits + 1);
+      existing.w = Math.max(existing.w, face.width);
+      existing.h = Math.max(existing.h, face.height);
+      existing.maxScore = Math.max(existing.maxScore, face.score);
+      existing.hits++;
+      if (fromCornerCrop) existing.fromCornerCrop = true;
+      existing.samples.push({
+        t: relT,
+        cx: face.cx,
+        cy: face.cy,
+        w: face.width,
+        h: face.height,
+        activity: 0.5,
+        score: face.score,
+      });
+    } else {
+      visionTracks.push({
+        id: `person-${visionTracks.length + 1}`,
+        cx: face.cx,
+        cy: face.cy,
+        w: face.width,
+        h: face.height,
+        hits: 1,
+        maxScore: face.score,
+        avgActivity: 0.5,
+        isCorner: false,
+        fromCornerCrop,
+        samples: [
+          {
+            t: relT,
+            cx: face.cx,
+            cy: face.cy,
+            w: face.width,
+            h: face.height,
+            activity: 0.5,
+            score: face.score,
+          },
+        ],
+      });
+    }
+  };
+
+  let uniqueAbsTimestamps: number[] = [];
 
   if (process.env.AI_WORKER_URL) {
     const frameCount = Math.min(18, Math.max(4, Math.floor(durationSec / 2.5) + 3));
@@ -1407,7 +1752,7 @@ export async function analyzeForSmartLayout(
         relTimestamps.push(Number((t0 + span * 0.5).toFixed(2)));
       }
     }
-    const uniqueAbsTimestamps = [
+    uniqueAbsTimestamps = [
       ...new Set(
         relTimestamps
           .slice(0, 24)
@@ -1435,152 +1780,262 @@ export async function analyzeForSmartLayout(
           const consolidated = consolidateShotFaceDetections(frame.faces, hasSplitSeamClip);
           for (const face of consolidated) {
             if (face.score < 0.55) continue;
-            const existing = visionTracks.find(
-              (tr) => Math.hypot(tr.cx - face.cx, tr.cy - face.cy) < 0.17
-            );
-            if (existing) {
-              existing.cx = (existing.cx * existing.hits + face.cx) / (existing.hits + 1);
-              existing.cy = (existing.cy * existing.hits + face.cy) / (existing.hits + 1);
-              existing.w = Math.max(existing.w, face.width);
-              existing.h = Math.max(existing.h, face.height);
-              existing.maxScore = Math.max(existing.maxScore, face.score);
-              existing.hits++;
-              existing.samples.push({
-                t: relT,
-                cx: face.cx,
-                cy: face.cy,
-                w: face.width,
-                h: face.height,
-                activity: 0.5,
-                score: face.score,
-              });
-            } else {
-              visionTracks.push({
-                id: `person-${visionTracks.length + 1}`,
-                cx: face.cx,
-                cy: face.cy,
-                w: face.width,
-                h: face.height,
-                hits: 1,
-                maxScore: face.score,
-                avgActivity: 0.5,
-                isCorner: false,
-                samples: [
-                  {
-                    t: relT,
-                    cx: face.cx,
-                    cy: face.cy,
-                    w: face.width,
-                    h: face.height,
-                    activity: 0.5,
-                    score: face.score,
-                  },
-                ],
-              });
-            }
+            mergeNeuralDetectionIntoTracks(relT, face, false);
           }
         }
       }
     } catch {
       usedNeuralFaceDetector = false;
     }
+
+    // 1b. Zoomed Corner-Crop Neural Pass: resolves tiny 1-2 host faces inside inset/corner PIP webcams
+    // on screenshares/articles/gameplay where full-frame 256px scaling shrinks PIP faces below BlazeFace limits.
+    const fullHasCenteredLargeSpeaker = visionTracks.some(
+      (tr) => tr.cx >= 0.34 && tr.cx <= 0.66 && tr.w >= 0.12
+    );
+    const smallCornerTrack = visionTracks.find(
+      (tr) => (tr.cx < 0.36 || tr.cx > 0.64) && tr.w < 0.14
+    );
+    const shouldScanCornerCrops =
+      uniqueAbsTimestamps.length > 0 &&
+      !fullHasCenteredLargeSpeaker &&
+      (visionTracks.length === 0 ||
+        Boolean(smallCornerTrack) ||
+        clipHasWideScreenshareContext);
+
+    if (shouldScanCornerCrops) {
+      const searchQuadrants = [
+        { id: 'top-left', region: { x: 0.0, y: 0.0, width: 0.38, height: 0.48 } },
+        { id: 'top-right', region: { x: 0.62, y: 0.0, width: 0.38, height: 0.48 } },
+        { id: 'bottom-left', region: { x: 0.0, y: 0.52, width: 0.38, height: 0.48 } },
+        { id: 'bottom-right', region: { x: 0.62, y: 0.52, width: 0.38, height: 0.48 } },
+      ];
+
+      const scoredQuadrants = searchQuadrants
+        .map((q) => {
+          const matchingZones = scoredZones.filter((sz) => {
+            const zcx = sz.zone.x + sz.zone.width * 0.5;
+            const zcy = sz.zone.y + sz.zone.height * 0.5;
+            const inX = zcx >= q.region.x && zcx <= q.region.x + q.region.width;
+            const inY =
+              zcy >= q.region.y - 0.06 && zcy <= q.region.y + q.region.height + 0.06;
+            return inX && inY;
+          });
+          const maxZoneScore = matchingZones.reduce((mx, sz) => Math.max(mx, sz.score), 0);
+          const hasSmallFaceInside = visionTracks.some(
+            (tr) =>
+              tr.cx >= q.region.x &&
+              tr.cx <= q.region.x + q.region.width &&
+              tr.cy >= q.region.y &&
+              tr.cy <= q.region.y + q.region.height
+          );
+          return {
+            ...q,
+            rank: maxZoneScore + (hasSmallFaceInside ? 1.5 : 0),
+          };
+        })
+        .sort((a, b) => b.rank - a.rank)
+        .slice(0, clipHasWideScreenshareContext && visionTracks.length === 0 ? 4 : 2);
+
+      const pipTimestamps = uniqueAbsTimestamps.slice(0, 2);
+      for (const quad of scoredQuadrants) {
+        try {
+          const pipFrames = await detectNeuralFacesInRegionOnVideoFrames({
+            mediaPath,
+            timestamps: pipTimestamps,
+            region: quad.region,
+            srcWidth,
+            srcHeight,
+          });
+          if (pipFrames.length > 0) {
+            const persistentPipFaces = pipFrames.some((pf) =>
+              pf.faces.some((f) => f.score >= 0.48 && f.width < 0.16 && f.height < 0.28)
+            );
+            if (persistentPipFaces) usedNeuralFaceDetector = true;
+          }
+          for (const pf of pipFrames) {
+            const relT = pf.t - startTime;
+            for (const face of pf.faces) {
+              if (face.score < 0.48) continue;
+              // Skip if face fills almost the entire quadrant (likely a normal studio half-frame speaker, not PIP)
+              if (face.width >= 0.16 || face.height >= 0.28) continue;
+              mergeNeuralDetectionIntoTracks(relT, face, true);
+            }
+          }
+          // Stop early once we confirm at least one persistent face inside the highest-ranked PIP quadrant
+          const foundInQuad = visionTracks.some(
+            (tr) =>
+              tr.fromCornerCrop &&
+              (tr.hits >= 2 || tr.maxScore >= 0.68) &&
+              tr.cx >= quad.region.x &&
+              tr.cx <= quad.region.x + quad.region.width &&
+              tr.cy >= quad.region.y &&
+              tr.cy <= quad.region.y + quad.region.height
+          );
+          if (foundInQuad) break;
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+    }
+  } else if (
+    isSyntheticFlatVideo &&
+    (clipHasWideScreenshareContext ||
+      scoredZones.some((sz) => sz.skinPersistence >= 0.45 && sz.avgSkin >= 0.03))
+  ) {
+    // Minimal synthetic backdrop with photographic PIP corner (e.g., clean webpage mockup + real photo faces):
+    // scan ONLY the top corner skin quadrants without suppressing full-frame heuristics if 0 neural faces appear.
+    const synthTimestamps = [0.25, 0.72].map((frac) =>
+      Number((startTime + clamp(frac * durationSec, 0.1, Math.max(0.2, durationSec - 0.1))).toFixed(2))
+    );
+    const searchQuadrants = [
+      { id: 'top-left', region: { x: 0.0, y: 0.0, width: 0.38, height: 0.48 } },
+      { id: 'top-right', region: { x: 0.62, y: 0.0, width: 0.38, height: 0.48 } },
+      { id: 'bottom-left', region: { x: 0.0, y: 0.52, width: 0.38, height: 0.48 } },
+      { id: 'bottom-right', region: { x: 0.62, y: 0.52, width: 0.38, height: 0.48 } },
+    ];
+    for (const quad of searchQuadrants.slice(0, 2)) {
+      const szMatch = scoredZones.find((sz) => {
+        const zcx = sz.zone.x + sz.zone.width * 0.5;
+        const zcy = sz.zone.y + sz.zone.height * 0.5;
+        return (
+          zcx >= quad.region.x &&
+          zcx <= quad.region.x + quad.region.width &&
+          zcy >= quad.region.y - 0.06 &&
+          zcy <= quad.region.y + quad.region.height + 0.06
+        );
+      });
+      if (!szMatch && !clipHasWideScreenshareContext) continue;
+      try {
+        const pipFrames = await detectNeuralFacesInRegionOnVideoFrames({
+          mediaPath,
+          timestamps: synthTimestamps,
+          region: quad.region,
+          srcWidth,
+          srcHeight,
+        });
+        for (const pf of pipFrames) {
+          const relT = pf.t - startTime;
+          for (const face of pf.faces) {
+            if (face.score < 0.5) continue;
+            if (face.width >= 0.16 || face.height >= 0.28) continue;
+            mergeNeuralDetectionIntoTracks(relT, face, true);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (visionTracks.some((tr) => tr.hits >= 2 || tr.maxScore >= 0.68)) {
+      usedNeuralFaceDetector = true;
+    } else {
+      visionTracks.length = 0;
+    }
   }
 
-  // 2. Corner PIP Zone Scoring & Disambiguation (distinguish true corner gaming PIP from podcast/2x2 grids).
-  const sampleCount = Math.max(1, rawSamples.length);
-  const scoredZones = CANDIDATE_CAM_ZONES.map((zone, idx) => {
-    let skinHits = 0;
-    let steadyMotionHits = 0;
-    let avgBorder = 0;
-    let avgLBorder = 0;
-    let avgSkin = 0;
-    let skinCxSum = 0;
-    let skinCySum = 0;
-    let skinH = 0;
-    let skinValid = 0;
-
-    for (const s of rawSamples) {
-      const z = s.zoneStats[idx];
-      if (!z) continue;
-      if (z.skinRatio >= 0.04) {
-        skinHits++;
-        skinCxSum += z.skinCx;
-        skinCySum += z.skinCy;
-        skinH += z.skinSpanH;
-        skinValid++;
-      }
-      if (z.motion >= 0.45 && z.motion <= 26) steadyMotionHits++;
-      avgBorder += z.borderStrength;
-      avgLBorder += z.lBorderRatio;
-      avgSkin += z.skinRatio;
-    }
-
-    const skinPersistence = skinHits / sampleCount;
-    const motionPersistence = steadyMotionHits / sampleCount;
-    const avgBorderVal = avgBorder / sampleCount;
-    const avgLBorderRatio = avgLBorder / sampleCount;
-    const borderScore = Math.min(1, avgBorderVal / 38);
-    avgSkin /= sampleCount;
-
-    const outsideStats = measureBoxInSamples(rawSamples, {
-      x: zone.x < 0.5 ? 0.35 : 0.05,
-      y: 0.05,
-      width: 0.6,
-      height: 0.9,
-    });
-
-    const score =
-      skinPersistence * 0.4 +
-      Math.min(1, avgSkin * 5.0) * 0.22 +
-      motionPersistence * 0.16 +
-      borderScore * 0.14 +
-      avgLBorderRatio * 0.08;
-
-    return {
-      zone,
-      score,
-      avgSkin,
-      skinPersistence,
-      avgBorderVal,
-      avgLBorderRatio,
-      outsideMotion: outsideStats.avgMotion,
-      outsideEdge: outsideStats.avgEdge,
-      skinCx: skinValid > 0 ? skinCxSum / skinValid : zone.x + zone.width * 0.5,
-      skinCy: skinValid > 0 ? skinCySum / skinValid : zone.y + zone.height * 0.42,
-      skinHeight: skinValid > 0 ? skinH / skinValid : zone.height * 0.44,
-    };
-  }).sort((a, b) => b.score - a.score);
-
+  // 2. Corner PIP Zone Scoring & Disambiguation (distinguish 1 or 2+ faces inside corner/inset PIP from podcast/2x2 grids).
   const hasNeuralData = usedVisionWorker || usedNeuralFaceDetector;
-  const reliableVisionTracks = visionTracks.filter((tr) =>
-    usedVisionWorker ? tr.hits >= 2 : tr.hits >= 2 || tr.maxScore >= 0.55
-  );
+  const reliableVisionTracks = visionTracks.filter((tr) => {
+    if (usedVisionWorker) return tr.hits >= 2;
+    if (tr.fromCornerCrop) {
+      if (tr.hits < 2 && tr.maxScore < 0.72) return false;
+      const trackSkin = measureBoxInSamples(rawSamples, {
+        x: clamp(tr.cx - tr.w * 0.6, 0, 0.9),
+        y: clamp(tr.cy - tr.h * 0.6, 0, 0.9),
+        width: clamp(tr.w * 1.2, 0.05, 0.3),
+        height: clamp(tr.h * 1.2, 0.05, 0.3),
+      }).avgSkin;
+      return trackSkin >= 0.035 || tr.maxScore >= 0.76;
+    }
+    return tr.hits >= 2 || tr.maxScore >= 0.55;
+  });
 
-  // Only classify a vision track as corner PIP webcam if there is a single corner candidate matching a bordered PIP zone with outside gameplay motion.
+  const isSmallCornerOrInsetFace = (tr: (typeof reliableVisionTracks)[number]): boolean =>
+    (tr.cx < 0.36 || tr.cx > 0.64) &&
+    ((tr.cy < 0.44 || tr.cy > 0.56) || Boolean(tr.fromCornerCrop)) &&
+    tr.w < 0.24 &&
+    tr.h < 0.34;
+
+  const cornerClusterTracks = reliableVisionTracks.filter(isSmallCornerOrInsetFace);
+  const nonCornerVisionCandidates = reliableVisionTracks.filter((tr) => !isSmallCornerOrInsetFace(tr));
+
+  const cornerClusterAllOnSameSide =
+    cornerClusterTracks.length >= 1 &&
+    (cornerClusterTracks.every((tr) => tr.cx < 0.42) ||
+      cornerClusterTracks.every((tr) => tr.cx > 0.58));
+
+  const clusterSpanW =
+    cornerClusterTracks.length > 0
+      ? Math.max(...cornerClusterTracks.map((t) => t.cx + t.w * 0.5)) -
+        Math.min(...cornerClusterTracks.map((t) => t.cx - t.w * 0.5))
+      : 0;
+  const clusterSpanH =
+    cornerClusterTracks.length > 0
+      ? Math.max(...cornerClusterTracks.map((t) => t.cy + t.h * 0.5)) -
+        Math.min(...cornerClusterTracks.map((t) => t.cy - t.h * 0.5))
+      : 0;
+
+  const clusterCenterCx =
+    cornerClusterTracks.length > 0
+      ? (Math.min(...cornerClusterTracks.map((t) => t.cx)) +
+          Math.max(...cornerClusterTracks.map((t) => t.cx))) *
+        0.5
+      : 0.5;
+  const clusterCenterCy =
+    cornerClusterTracks.length > 0
+      ? cornerClusterTracks.reduce((s, t) => s + t.cy, 0) / cornerClusterTracks.length
+      : 0.5;
+
   const bestCornerZone = scoredZones[0];
-  const matchingCornerZone =
-    reliableVisionTracks.length === 1
+  const matchingClusterZone =
+    cornerClusterTracks.length >= 1
       ? scoredZones.find(
           (sz) =>
-            reliableVisionTracks[0].cx >= sz.zone.x - 0.04 &&
-            reliableVisionTracks[0].cx <= sz.zone.x + sz.zone.width + 0.04 &&
-            reliableVisionTracks[0].cy >= sz.zone.y - 0.04 &&
-            reliableVisionTracks[0].cy <= sz.zone.y + sz.zone.height + 0.04
-        )
+            clusterCenterCx >= sz.zone.x - 0.08 &&
+            clusterCenterCx <= sz.zone.x + sz.zone.width + 0.08 &&
+            clusterCenterCy >= sz.zone.y - 0.08 &&
+            clusterCenterCy <= sz.zone.y + sz.zone.height + 0.08
+        ) ?? bestCornerZone
       : undefined;
-  const singleVisionInCorner =
-    reliableVisionTracks.length === 1 &&
-    (reliableVisionTracks[0].cx < 0.34 || reliableVisionTracks[0].cx > 0.66) &&
-    (reliableVisionTracks[0].cy < 0.38 || reliableVisionTracks[0].cy > 0.62) &&
-    reliableVisionTracks[0].w < 0.28 &&
-    Boolean(
-      matchingCornerZone &&
-        matchingCornerZone.avgBorderVal >= 16 &&
-        matchingCornerZone.avgLBorderRatio >= 0.26 &&
-        matchingCornerZone.outsideMotion >= 1.5
-    );
-  if (singleVisionInCorner) {
-    reliableVisionTracks[0].isCorner = true;
+
+  const clusterOutsideStats = measureBoxInSamples(rawSamples, {
+    x: clusterCenterCx < 0.5 ? 0.35 : 0.05,
+    y: 0.05,
+    width: 0.6,
+    height: 0.9,
+  });
+
+  const hasScreenshareOrMotionOutside = Boolean(
+    clusterOutsideStats.avgMotion >= 1.5 ||
+      clipHasWideScreenshareContext ||
+      clusterOutsideStats.avgEdge >= 4.0 ||
+      (matchingClusterZone &&
+        matchingClusterZone.avgBorderVal >= 14 &&
+        matchingClusterZone.outsideEdge >= 9.5)
+  );
+
+  // Qualify 1..3 small faces localized inside a single corner/inset PIP box when NO studio speaker occupies the main canvas.
+  const pipClusterConfirmed = Boolean(
+    cornerClusterTracks.length >= 1 &&
+      cornerClusterTracks.length <= 3 &&
+      nonCornerVisionCandidates.length === 0 &&
+      cornerClusterAllOnSameSide &&
+      clusterSpanW <= 0.34 &&
+      clusterSpanH <= 0.32 &&
+      (cornerClusterTracks.some((t) => Boolean(t.fromCornerCrop) || t.w <= 0.14) ||
+        Boolean(
+          matchingClusterZone &&
+            ((matchingClusterZone.avgBorderVal >= 14 &&
+              matchingClusterZone.avgLBorderRatio >= 0.24) ||
+              clipHasWideScreenshareContext)
+        )) &&
+      hasScreenshareOrMotionOutside
+  );
+
+  if (pipClusterConfirmed) {
+    for (const tr of cornerClusterTracks) {
+      tr.isCorner = true;
+    }
   }
 
   const fullFrameVision = reliableVisionTracks
@@ -1606,9 +2061,10 @@ export async function analyzeForSmartLayout(
     height: 0.65,
   });
 
-  const visionCornerFace = reliableVisionTracks
+  const visionCornerFaces = reliableVisionTracks
     .filter((t) => t.isCorner)
-    .sort((a, b) => b.hits - a.hits)[0];
+    .sort((a, b) => b.hits - a.hits);
+  const visionCornerFace = visionCornerFaces[0];
 
   const isMidZone =
     bestCornerZone?.zone.id === 'mid-left' || bestCornerZone?.zone.id === 'mid-right';
@@ -1623,13 +2079,19 @@ export async function analyzeForSmartLayout(
       heuristicFullFrameFaces[0].cx >= 0.28 &&
       heuristicFullFrameFaces[0].cx <= 0.72);
 
+  const heuristicOutsideActive = Boolean(
+    bestCornerZone &&
+      (bestCornerZone.outsideMotion >= (isMidZone ? 2.5 : 1.5) ||
+        (clipHasWideScreenshareContext && bestCornerZone.outsideEdge >= 9.5))
+  );
+
   const heuristicCornerSupported = Boolean(
     bestCornerZone &&
       bestCornerZone.score >= 0.46 &&
       bestCornerZone.skinPersistence >= 0.4 &&
       bestCornerZone.avgBorderVal >= (isMidZone ? 24 : 18) &&
       bestCornerZone.avgLBorderRatio >= 0.28 &&
-      bestCornerZone.outsideMotion >= (isMidZone ? 2.5 : 1.5) &&
+      heuristicOutsideActive &&
       !centerHasStrongSpeaker &&
       !(hasNeuralData && fullFrameVision.length >= 1) &&
       (!twoSymmetricSpeakersLikely ||
@@ -1665,31 +2127,34 @@ export async function analyzeForSmartLayout(
     };
   } else if (visionCornerFace && !twoSymmetricSpeakersLikely) {
     hasWebcam = true;
-    webcamConfidence = Number(clamp(visionCornerFace.maxScore, 0.68, 0.98).toFixed(2));
-    const boxW = clamp(visionCornerFace.w * 2.4, 0.22, 0.38);
-    const boxH = clamp(visionCornerFace.h * 2.4, 0.25, 0.44);
-    const bx = clamp(visionCornerFace.cx - boxW / 2, 0, 1 - boxW);
-    const by = clamp(visionCornerFace.cy - boxH * 0.44, 0, 1 - boxH);
-    webcamBox = {
-      x: Number(bx.toFixed(3)),
-      y: Number(by.toFixed(3)),
-      width: Number(boxW.toFixed(3)),
-      height: Number(boxH.toFixed(3)),
-      faceCx: Number(visionCornerFace.cx.toFixed(3)),
-      faceCy: Number(visionCornerFace.cy.toFixed(3)),
-      faceHeight: Number(visionCornerFace.h.toFixed(3)),
-      zoom: 1,
-    };
+    const avgScore =
+      visionCornerFaces.reduce((s, f) => s + f.maxScore, 0) / visionCornerFaces.length;
+    webcamConfidence = Number(clamp(avgScore, 0.7, 0.98).toFixed(2));
+    webcamBox = buildPipWebcamBoxFromDetectedFaces(
+      rawSamples,
+      visionCornerFaces.map((f) => ({
+        xmin: f.cx - f.w * 0.5,
+        xmax: f.cx + f.w * 0.5,
+        ymin: f.cy - f.h * 0.5,
+        ymax: f.cy + f.h * 0.5,
+        width: f.w,
+        height: f.h,
+      })),
+      srcWidth,
+      srcHeight
+    );
   } else if (heuristicCornerSupported && bestCornerZone) {
     hasWebcam = true;
     webcamConfidence = Number(clamp(bestCornerZone.score, 0.5, 0.94).toFixed(2));
+    const refined = refinePipWebcamBoxFromSamples(rawSamples, bestCornerZone.zone);
     webcamBox = {
-      x: bestCornerZone.zone.x,
-      y: bestCornerZone.zone.y,
-      width: bestCornerZone.zone.width,
-      height: bestCornerZone.zone.height,
-      faceCx: Number(bestCornerZone.skinCx.toFixed(3)),
-      faceCy: Number(bestCornerZone.skinCy.toFixed(3)),
+      ...refined,
+      faceCx: Number(
+        clamp(bestCornerZone.skinCx, refined.x + 0.02, refined.x + refined.width - 0.02).toFixed(3)
+      ),
+      faceCy: Number(
+        clamp(bestCornerZone.skinCy, refined.y + 0.02, refined.y + refined.height - 0.02).toFixed(3)
+      ),
       faceHeight: Number(bestCornerZone.skinHeight.toFixed(3)),
       zoom: 1,
     };
@@ -1848,6 +2313,9 @@ export async function analyzeForSmartLayout(
     wideTextDocScore: number;
     wideTextSpan: number;
     wideTextExceedsVertical: boolean;
+    hasWideScreenshareWithPip?: boolean;
+    pipWebcamBox?: SmartLayoutRegionAdjustment;
+    pipFaceCount?: number;
     isObjectDemo: boolean;
     geminiInsight?: GeminiShotVisionInsight;
   }
@@ -1986,9 +2454,11 @@ export async function analyzeForSmartLayout(
       // Inspect strictly outer regions well outside a centered 9:16 portrait slice (and above lower-third captions/banners y > 0.72)
       const leftBandBox = { x: 0.02, y: 0.2, width: 0.2, height: 0.52 };
       const rightBandBox = { x: 0.78, y: 0.2, width: 0.2, height: 0.52 };
-      const leftBand = measureBoxInSamples(shotSamples, leftBandBox);
-      const rightBand = measureBoxInSamples(shotSamples, rightBandBox);
-      const outBand = measureBoxInSamples(shotSamples, {
+      const motionEvalSamples =
+        k > 0 && shotSamples.length > 2 ? shotSamples.slice(1) : shotSamples;
+      const leftBand = measureBoxInSamples(motionEvalSamples, leftBandBox);
+      const rightBand = measureBoxInSamples(motionEvalSamples, rightBandBox);
+      const outBand = measureBoxInSamples(motionEvalSamples, {
         x: 0.1,
         y: 0.1,
         width: 0.8,
@@ -1996,14 +2466,14 @@ export async function analyzeForSmartLayout(
       });
       // Measure sustained side-band activity across individual shot frames so a 1-second hand wave or transition never flips to Fit
       let propActiveFrames = 0;
-      for (const sf of shotSamples) {
+      for (const sf of motionEvalSamples) {
         const lF = measureBoxInSamples([sf], leftBandBox);
         const rF = measureBoxInSamples([sf], rightBandBox);
         const lActive = lF.avgSkin >= 0.035 && lF.avgSkin <= 0.26 && lF.avgMotion >= 7.5 && lF.avgEdge >= 20;
         const rActive = rF.avgSkin >= 0.035 && rF.avgSkin <= 0.26 && rF.avgMotion >= 7.5 && rF.avgEdge >= 20;
         if (lActive || rActive) propActiveFrames++;
       }
-      const sustainedSidePropRatio = propActiveFrames / Math.max(1, shotSamples.length);
+      const sustainedSidePropRatio = propActiveFrames / Math.max(1, motionEvalSamples.length);
 
       const avgWideMetrics = shotSamples[Math.floor(shotSamples.length / 2)]?.wideText ?? {
         wideTextDensity: 0,
@@ -2026,17 +2496,175 @@ export async function analyzeForSmartLayout(
         sustainedSidePropRatio,
       });
 
+      const shotOnlyHasSmallCornerFaces =
+        filteredShotFaces.length >= 1 &&
+        filteredShotFaces.length <= 3 &&
+        filteredShotFaces.every(
+          (f) =>
+            f.width <= 0.14 &&
+            f.height <= 0.22 &&
+            (f.cx < 0.38 || f.cx > 0.62) &&
+            (f.cy < 0.46 || f.cy > 0.54)
+        );
+
       // Wide presentation/text Fit gate:
-      // - If 0 faces: wide text/UI spanning >=45% of frames triggers Fit.
-      // - If faces >= 1: ONLY trigger 16:9 Fit when crisp clean-backdrop document metrics genuinely exceed vertical framing.
-      const wideFitNoFaces = filteredShotFaces.length === 0 && wideExceedsRatio >= 0.45;
+      // - If hasWebcam OR 0 faces (or only tiny corner PIP faces): wide text/UI spanning >=45% of frames signals wide screenshare.
+      // - If faces >= 1 without PIP webcam: trigger 16:9 Fit when crisp clean-backdrop document metrics exceed vertical framing.
+      const wideFitNoFaces =
+        (hasWebcam || filteredShotFaces.length === 0 || shotOnlyHasSmallCornerFaces) &&
+        wideExceedsRatio >= 0.45;
       const wideFitWithSpeakerSlide =
         filteredShotFaces.length >= 1 &&
+        !shotOnlyHasSmallCornerFaces &&
         wideExceedsRatio >= 0.65 &&
         avgDocScore >= 0.78 &&
         avgCleanRatio >= 0.44 &&
         shotContent.hasContentRegion &&
         !objEval.isObjectDemo;
+
+      const isHighMotionGameplay =
+        outBand.avgMotion >= 4.8 && !wideFitNoFaces && avgDocScore < 0.48;
+      let shotPipWebcamBox: SmartLayoutRegionAdjustment | undefined;
+      let shotPipFaceCount = 0;
+      let shotHasWidePip = Boolean(
+        hasWebcam &&
+          !isHighMotionGameplay &&
+          (wideFitNoFaces || avgDocScore >= 0.45 || shotContent.hasContentRegion)
+      );
+
+      // Per-shot corner PIP webcam detection for multi-shot clips (e.g. studio speakers -> article w/ corner PIP -> studio)
+      if (
+        !hasWebcam &&
+        (filteredShotFaces.length === 0 || shotOnlyHasSmallCornerFaces) &&
+        !isHighMotionGameplay &&
+        (wideFitNoFaces || avgDocScore >= 0.42 || shotContent.hasContentRegion)
+      ) {
+        const shotZones = scoreCornerCamZones(shotSamples);
+        const shotZoneScores = shotZones
+          .filter((sz) => {
+            if (isSyntheticFlatVideo) {
+              return sz.skinPersistence >= 0.35 && sz.avgSkin >= 0.02;
+            }
+            return (
+              sz.avgBorderVal >= 12 ||
+              sz.skinPersistence >= 0.25 ||
+              wideFitNoFaces ||
+              avgDocScore >= 0.42
+            );
+          })
+          .slice(0, 4);
+
+        const searchQuads = [
+          { id: 'top-right', region: { x: 0.62, y: 0.0, width: 0.38, height: 0.48 } },
+          { id: 'top-left', region: { x: 0.0, y: 0.0, width: 0.38, height: 0.48 } },
+          { id: 'bottom-right', region: { x: 0.62, y: 0.52, width: 0.38, height: 0.48 } },
+          { id: 'bottom-left', region: { x: 0.0, y: 0.52, width: 0.38, height: 0.48 } },
+        ]
+          .map((q) => {
+            const rank = shotZoneScores.reduce((best, sz) => {
+              const zcx = sz.zone.x + sz.zone.width * 0.5;
+              const zcy = sz.zone.y + sz.zone.height * 0.5;
+              if (
+                zcx >= q.region.x &&
+                zcx <= q.region.x + q.region.width &&
+                zcy >= q.region.y - 0.06 &&
+                zcy <= q.region.y + q.region.height + 0.06
+              ) {
+                return Math.max(best, sz.score);
+              }
+              return best;
+            }, 0);
+            return { ...q, rank };
+          })
+          .sort((a, b) => b.rank - a.rank);
+
+        const shotDur = Math.max(0.3, shotT1 - shotT0);
+        const shotPipTimestamps = (
+          shotDur >= 1.8
+            ? [
+                startTime + clamp(shotT0 + shotDur * 0.34, 0.08, Math.max(0.15, durationSec - 0.08)),
+                startTime + clamp(shotT0 + shotDur * 0.68, 0.08, Math.max(0.15, durationSec - 0.08)),
+              ]
+            : [startTime + clamp(shotT0 + shotDur * 0.5, 0.08, Math.max(0.15, durationSec - 0.08))]
+        ).map((v) => Number(v.toFixed(2)));
+
+        for (const quad of searchQuads) {
+          if (isSyntheticFlatVideo && quad.rank <= 0 && !wideFitNoFaces) continue;
+          try {
+            const pipFrames = await detectNeuralFacesInRegionOnVideoFrames({
+              mediaPath,
+              timestamps: shotPipTimestamps,
+              region: quad.region,
+              srcWidth,
+              srcHeight,
+            });
+            const rawPipFaces = pipFrames
+              .flatMap((pf) => pf.faces)
+              .filter((f) => f.score >= 0.46 && f.width < 0.16 && f.height < 0.28);
+            if (rawPipFaces.length === 0) continue;
+
+            // Merge detections of the same host across timestamps while preserving 1..3 distinct side-by-side hosts
+            const mergedQuadFaces: Array<{
+              xmin: number;
+              ymin: number;
+              xmax: number;
+              ymax: number;
+              cx: number;
+              cy: number;
+              width: number;
+              height: number;
+              score: number;
+              count: number;
+            }> = [];
+            for (const f of rawPipFaces) {
+              const ex = mergedQuadFaces.find(
+                (m) => Math.hypot(m.cx - f.cx, m.cy - f.cy) < 0.055
+              );
+              if (ex) {
+                const n = ex.count + 1;
+                ex.xmin = (ex.xmin * ex.count + f.xmin) / n;
+                ex.xmax = (ex.xmax * ex.count + f.xmax) / n;
+                ex.ymin = (ex.ymin * ex.count + f.ymin) / n;
+                ex.ymax = (ex.ymax * ex.count + f.ymax) / n;
+                ex.cx = (ex.cx * ex.count + f.cx) / n;
+                ex.cy = (ex.cy * ex.count + f.cy) / n;
+                ex.width = (ex.width * ex.count + f.width) / n;
+                ex.height = (ex.height * ex.count + f.height) / n;
+                ex.score = Math.max(ex.score, f.score);
+                ex.count = n;
+              } else {
+                mergedQuadFaces.push({ ...f, count: 1 });
+              }
+            }
+            const spanW =
+              Math.max(...mergedQuadFaces.map((f) => f.xmax)) -
+              Math.min(...mergedQuadFaces.map((f) => f.xmin));
+            const spanH =
+              Math.max(...mergedQuadFaces.map((f) => f.ymax)) -
+              Math.min(...mergedQuadFaces.map((f) => f.ymin));
+            const validPersistent =
+              mergedQuadFaces.length >= 1 &&
+              mergedQuadFaces.length <= 3 &&
+              spanW <= 0.34 &&
+              spanH <= 0.32 &&
+              mergedQuadFaces.some((f) => f.count >= 2 || f.score >= 0.6);
+            if (!validPersistent) continue;
+
+            shotPipWebcamBox = buildPipWebcamBoxFromDetectedFaces(
+              shotSamples,
+              mergedQuadFaces,
+              srcWidth,
+              srcHeight
+            );
+            shotPipFaceCount = mergedQuadFaces.length;
+            shotHasWidePip = true;
+            usedNeuralFaceDetector = true;
+            break;
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+      }
 
       shots.push({
         startSampleIdx: s0,
@@ -2046,7 +2674,10 @@ export async function analyzeForSmartLayout(
         content: shotContent,
         wideTextDocScore: Number(avgDocScore.toFixed(3)),
         wideTextSpan: Number(maxSpan.toFixed(3)),
-        wideTextExceedsVertical: wideFitNoFaces || wideFitWithSpeakerSlide,
+        wideTextExceedsVertical:
+          !shotPipWebcamBox && (wideFitNoFaces || wideFitWithSpeakerSlide),
+        hasWideScreenshareWithPip: shotHasWidePip,
+        ...(shotPipWebcamBox ? { pipWebcamBox: shotPipWebcamBox, pipFaceCount: shotPipFaceCount } : {}),
         isObjectDemo: objEval.isObjectDemo,
       });
     }
@@ -2060,6 +2691,7 @@ export async function analyzeForSmartLayout(
         (sh) =>
           sh.faces.length === 0 ||
           sh.wideTextExceedsVertical ||
+          sh.hasWideScreenshareWithPip ||
           sh.isObjectDemo ||
           sh.faces.length >= 2 ||
           shots.length <= 4
@@ -2075,6 +2707,13 @@ export async function analyzeForSmartLayout(
       });
       if (insights.length > 0) {
         geminiVisionUsed = true;
+        const quadrantRegionMap: Record<Exclude<GeminiWebcamQuadrant, 'none'>, { x: number; y: number; width: number; height: number }> = {
+          'top-left': { x: 0.0, y: 0.0, width: 0.38, height: 0.48 },
+          'top-right': { x: 0.62, y: 0.0, width: 0.38, height: 0.48 },
+          'bottom-left': { x: 0.0, y: 0.52, width: 0.38, height: 0.48 },
+          'bottom-right': { x: 0.62, y: 0.52, width: 0.38, height: 0.48 },
+        };
+
         for (const ins of insights) {
           const matchedShot = shots.reduce<ShotAnalysisInfo | null>((best, sh) => {
             if (!best) return sh;
@@ -2085,14 +2724,84 @@ export async function analyzeForSmartLayout(
           }, null);
           if (matchedShot) {
             matchedShot.geminiInsight = ins;
-            if (ins.distinctSpeakersVisible > 0 && matchedShot.faces.length > ins.distinctSpeakersVisible) {
-              matchedShot.faces = matchedShot.faces.slice(0, ins.distinctSpeakersVisible);
-            }
-            if (ins.hasReadableWideText || ins.requires16x9Fit) {
-              matchedShot.wideTextExceedsVertical = true;
-            }
-            if (ins.personShowingObject) {
-              matchedShot.isObjectDemo = true;
+            if (ins.hasPipWebcam) {
+              matchedShot.hasWideScreenshareWithPip =
+                Boolean(ins.hasReadableWideText || ins.hasScreenShare) && !ins.hasGameplay;
+              matchedShot.wideTextExceedsVertical = false;
+              if (!hasWebcam && ins.webcamQuadrant !== 'none') {
+                const qRegion = quadrantRegionMap[ins.webcamQuadrant];
+                const shotRawSamples = rawSamples.slice(matchedShot.startSampleIdx, matchedShot.endSampleIdx);
+                let resolvedBox: SmartLayoutRegionAdjustment | null = matchedShot.pipWebcamBox ?? null;
+                if (!resolvedBox) {
+                  try {
+                    const pipCheck = await detectNeuralFacesInRegionOnVideoFrames({
+                      mediaPath,
+                      timestamps: [startTime + ins.timestampSec],
+                      region: qRegion,
+                      srcWidth,
+                      srcHeight,
+                    });
+                    const pipFaces = pipCheck.flatMap((pf) => pf.faces).filter((f) => f.score >= 0.44);
+                    if (pipFaces.length > 0) {
+                      resolvedBox = buildPipWebcamBoxFromDetectedFaces(
+                        shotRawSamples.length ? shotRawSamples : rawSamples,
+                        pipFaces,
+                        srcWidth,
+                        srcHeight
+                      );
+                    }
+                  } catch {
+                    // Fallback to zone refinement below
+                  }
+                }
+                if (!resolvedBox) {
+                  const zoneSeed =
+                    CANDIDATE_CAM_ZONES.find((z) => z.id === ins.webcamQuadrant) ?? {
+                      x: qRegion.x + 0.02,
+                      y: qRegion.y + 0.04,
+                      width: 0.28,
+                      height: 0.34,
+                    };
+                  const refined = refinePipWebcamBoxFromSamples(
+                    shotRawSamples.length ? shotRawSamples : rawSamples,
+                    zoneSeed
+                  );
+                  resolvedBox = {
+                    ...refined,
+                    faceCx: Number((refined.x + refined.width * 0.5).toFixed(3)),
+                    faceCy: Number((refined.y + refined.height * 0.42).toFixed(3)),
+                    faceHeight: Number((refined.height * 0.42).toFixed(3)),
+                    zoom: 1,
+                  };
+                }
+                matchedShot.pipWebcamBox = resolvedBox;
+                if (shots.length === 1) {
+                  hasWebcam = true;
+                  webcamConfidence = 0.88;
+                  webcamBox = resolvedBox;
+                  faces = [
+                    {
+                      id: 'webcam-1',
+                      cx: webcamBox.faceCx ?? webcamBox.x + webcamBox.width * 0.5,
+                      cy: webcamBox.faceCy ?? webcamBox.y + webcamBox.height * 0.42,
+                      width: webcamBox.width,
+                      height: webcamBox.height,
+                      persistence: webcamConfidence,
+                      isCornerOverlay: true,
+                    },
+                  ];
+                }
+              }
+            } else {
+              if (ins.distinctSpeakersVisible > 0 && matchedShot.faces.length > ins.distinctSpeakersVisible) {
+                matchedShot.faces = matchedShot.faces.slice(0, ins.distinctSpeakersVisible);
+              }
+              if (ins.hasReadableWideText || ins.requires16x9Fit) {
+                matchedShot.wideTextExceedsVertical = true;
+              }
+              if (ins.personShowingObject) {
+                matchedShot.isObjectDemo = true;
+              }
             }
           }
         }
@@ -2175,8 +2884,17 @@ export async function analyzeForSmartLayout(
     const vadSpeaking = au ? !au.isSilence && au.energyScore >= 24 : false;
     const speechActive = transcriptSpeaking || vadSpeaking;
 
+    const windowWebcamBox = hasWebcam ? webcamBox : shotInfo?.pipWebcamBox;
+    const windowHasWebcam = Boolean(windowWebcamBox);
+
     // Webcam motion & streamer reaction score.
-    const camFrameMotion = webcamMetrics?.perFrameMotion[sampleIdx] ?? 0;
+    const camFrameMotion = windowHasWebcam
+      ? hasWebcam
+        ? webcamMetrics?.perFrameMotion[sampleIdx] ?? 0
+        : frame && windowWebcamBox
+          ? measureBoxInSamples([frame], windowWebcamBox).avgMotion
+          : 0
+      : 0;
     const webcamMotion = Math.round(clamp(camFrameMotion * 4.5, 0, 100));
     const reactionBoost = (au?.screamBurst ? 28 : 0) + (au?.laughterCadence ? 24 : 0);
     const streamerReactionScore = Math.round(
@@ -2203,11 +2921,12 @@ export async function analyzeForSmartLayout(
         for (let gx = 0; gx < GRID_COLS; gx++) {
           const cx = (gx + 0.5) / GRID_COLS;
           if (
-            hasWebcam &&
-            cx >= webcamBox.x &&
-            cx <= webcamBox.x + webcamBox.width &&
-            cy >= webcamBox.y &&
-            cy <= webcamBox.y + webcamBox.height
+            windowHasWebcam &&
+            windowWebcamBox &&
+            cx >= windowWebcamBox.x &&
+            cx <= windowWebcamBox.x + windowWebcamBox.width &&
+            cy >= windowWebcamBox.y &&
+            cy <= windowWebcamBox.y + windowWebcamBox.height
           ) {
             continue;
           }
@@ -2299,7 +3018,7 @@ export async function analyzeForSmartLayout(
       allClipDiarizedSpeakers: allDiarizedList,
       speakerToFaceAffinity,
       speechActive,
-      hasWebcam,
+      hasWebcam: windowHasWebcam,
     });
     const activeSpeakerIds = speakerRes.activeSpeakerIds;
     const detectedParticipants = speakerRes.detectedParticipants;
@@ -2307,12 +3026,34 @@ export async function analyzeForSmartLayout(
     const focusX = weightTotal > 0 ? clamp(weightedFx / weightTotal, 0.22, 0.78) : 0.5;
     const focusY = weightTotal > 0 ? clamp(weightedFy / weightTotal, 0.22, 0.78) : 0.5;
 
-    // For gaming + corner webcam, compute a gameplay content crop avoiding the webcam corner horizontally when possible.
+    const gemini = shotInfo?.geminiInsight;
+    const wideTextScore = Math.max(
+      shotInfo?.wideTextDocScore ?? 0,
+      frame?.wideText.documentScore ?? 0
+    );
+    const isObjectDemo = Boolean(shotInfo?.isObjectDemo || gemini?.personShowingObject);
+    const hasWideScreenshare = Boolean(
+      windowHasWebcam &&
+        (shotInfo?.hasWideScreenshareWithPip ||
+          shotInfo?.wideTextExceedsVertical ||
+          wideTextScore >= 0.45 ||
+          gemini?.hasReadableWideText ||
+          (gemini?.hasScreenShare && !gemini?.hasGameplay))
+    );
+
+    // For gaming + corner webcam, avoid the webcam corner horizontally; for wide screenshare (articles/slides), preserve full frame width.
     let windowContentRegion: SmartLayoutRegionAdjustment = {
       ...shotContent.region,
     };
-    if (hasWebcam) {
-      const camCenterX = webcamBox.x + webcamBox.width * 0.5;
+    if (windowHasWebcam && windowWebcamBox && hasWideScreenshare) {
+      windowContentRegion = {
+        x: 0,
+        y: 0.04,
+        width: 1,
+        height: 0.92,
+      };
+    } else if (windowHasWebcam && windowWebcamBox) {
+      const camCenterX = windowWebcamBox.x + windowWebcamBox.width * 0.5;
       const avoidLeft = camCenterX < 0.34 ? 0.14 : 0;
       const avoidRight = camCenterX > 0.66 ? 0.86 : 1;
       const safeX = clamp(focusX - 0.32, avoidLeft, Math.max(avoidLeft, avoidRight - 0.62));
@@ -2324,12 +3065,12 @@ export async function analyzeForSmartLayout(
       };
     }
 
-    const person1 = hasWebcam ? webcamBox : resolvedShotFaces[0]?.roi;
-    const person2 = resolvedShotFaces[1]?.roi;
-    const person3 = resolvedShotFaces[2]?.roi;
-    const person4 = resolvedShotFaces[3]?.roi;
+    const person1 = windowHasWebcam && windowWebcamBox ? windowWebcamBox : resolvedShotFaces[0]?.roi;
+    const person2 = windowHasWebcam ? undefined : resolvedShotFaces[1]?.roi;
+    const person3 = windowHasWebcam ? undefined : resolvedShotFaces[2]?.roi;
+    const person4 = windowHasWebcam ? undefined : resolvedShotFaces[3]?.roi;
 
-    const visibleFaceCount = hasWebcam ? Math.max(1, resolvedShotFaces.length) : resolvedShotFaces.length;
+    const visibleFaceCount = windowHasWebcam ? 1 : resolvedShotFaces.length;
 
     // Track extended solo monologue duration across 2-3 person scenes
     if (
@@ -2348,31 +3089,30 @@ export async function analyzeForSmartLayout(
       lastSoloSpeakerId = undefined;
     }
 
-    const gemini = shotInfo?.geminiInsight;
-    const wideTextScore = Math.max(
-      shotInfo?.wideTextDocScore ?? 0,
-      frame?.wideText.documentScore ?? 0
-    );
-    const isObjectDemo = Boolean(shotInfo?.isObjectDemo || gemini?.personShowingObject);
     const hasDemonstration = Boolean(
-      gemini?.hasScreenShare ||
+      hasWideScreenshare ||
+        gemini?.hasScreenShare ||
         (shotContent.hasContentRegion &&
           (shotContent.contentScore >= 0.42 || contentActivityScore >= 18))
     );
-    const requiresWideFit = Boolean(
-      gemini?.requires16x9Fit ||
-        gemini?.hasReadableWideText ||
-        shotInfo?.wideTextExceedsVertical ||
-        isObjectDemo
-    );
+    const requiresWideFit = hasWideScreenshare
+      ? false
+      : Boolean(
+          gemini?.requires16x9Fit ||
+            gemini?.hasReadableWideText ||
+            shotInfo?.wideTextExceedsVertical ||
+            isObjectDemo
+        );
+    const contentFitContain = hasWideScreenshare;
 
     const visualElements: SmartLayoutVisualElement[] = [];
-    if (visibleFaceCount >= 1 || hasWebcam) visualElements.push('speaker');
+    if (visibleFaceCount >= 1 || windowHasWebcam) visualElements.push('speaker');
     if (hasDemonstration) visualElements.push('screenshare');
-    if (hasWebcam || (visibleFaceCount === 0 && gameplayMotion >= 30)) visualElements.push('gameplay');
+    if (windowHasWebcam && !hasWideScreenshare) visualElements.push('gameplay');
+    else if (!windowHasWebcam && visibleFaceCount === 0 && gameplayMotion >= 30) visualElements.push('gameplay');
     if (isObjectDemo) visualElements.push('object_hand');
-    if (requiresWideFit && !isObjectDemo) visualElements.push('wide_text');
-    if (wideTextScore >= 0.55) visualElements.push('presentation');
+    if ((requiresWideFit || hasWideScreenshare) && !isObjectDemo) visualElements.push('wide_text');
+    if (hasWideScreenshare || wideTextScore >= 0.55) visualElements.push('presentation');
 
     const hasSplitSeam = Boolean(
       frame && (frame.hasHorizontalSplitSeam || frame.hasVerticalSplitSeam)
@@ -2395,6 +3135,8 @@ export async function analyzeForSmartLayout(
       contentImportanceScore,
       wideTextScore: Number(wideTextScore.toFixed(2)),
       requiresWideFit,
+      hasWideScreenshare,
+      contentFitContain,
       isObjectDemo,
       hasDemonstration,
       isSceneCut,
@@ -2429,7 +3171,7 @@ export async function analyzeForSmartLayout(
     );
 
     let activeRelevantCount = win.visibleFaceCount ?? 0;
-    if (!hasWebcam && allRois.length >= 2 && !win.requiresWideFit) {
+    if (!hasWebcam && !win.hasWideScreenshare && allRois.length >= 2 && !win.requiresWideFit) {
       const rel = selectRelevantParticipantsForWindow({
         windowIdx: wIdx,
         visibleFaces: allRois,
@@ -2454,7 +3196,8 @@ export async function analyzeForSmartLayout(
 
     win.activeRelevantCount = activeRelevantCount;
     win.sceneClass = classifyWindowScene({
-      hasWebcam,
+      hasWebcam: hasWebcam || Boolean(win.hasWideScreenshare),
+      hasWideScreenshare: Boolean(win.hasWideScreenshare),
       visibleFaceCount: win.visibleFaceCount ?? 0,
       activeRelevantCount,
       activeSpeakerIds: win.activeSpeakerIds,
@@ -2508,15 +3251,28 @@ export async function analyzeForSmartLayout(
 
   const demoRatio =
     windows.filter((w) => w.hasDemonstration).length / Math.max(1, windows.length);
-  const hasMeaningfulDemo = contentAnalysis.hasContentRegion || demoRatio >= 0.3;
-  const textOrWideContentDetected = windows.some((w) => Boolean(w.requiresWideFit));
+  const wideScreenshareRatio =
+    windows.filter((w) => Boolean(w.hasWideScreenshare)).length / Math.max(1, windows.length);
+  const hasAnyWideScreenshare = windows.some((w) => Boolean(w.hasWideScreenshare));
+  const hasWideScreenshareTimeline =
+    (hasWebcam || hasAnyWideScreenshare) && wideScreenshareRatio >= 0.35;
+  const hasMeaningfulDemo =
+    hasWideScreenshareTimeline ||
+    hasAnyWideScreenshare ||
+    contentAnalysis.hasContentRegion ||
+    demoRatio >= 0.3;
+  const textOrWideContentDetected = windows.some((w) =>
+    Boolean(w.requiresWideFit || w.hasWideScreenshare)
+  );
   const objectDemoDetected = windows.some((w) => Boolean(w.isObjectDemo));
 
   let recommendedScenario: SmartLayoutPreset = mapSceneClassToPreset(
     dominantSceneClass,
     hasWebcam
   );
-  if (hasWebcam) {
+  if (hasWebcam && hasWideScreenshareTimeline) {
+    recommendedScenario = 'speaker_content';
+  } else if (hasWebcam) {
     const avgGpMotion =
       windows.reduce((s, w) => s + w.gameplayMotion, 0) / Math.max(1, windows.length);
     const hasVaryingIntensity =
@@ -2549,6 +3305,7 @@ export async function analyzeForSmartLayout(
     faces,
     speakerCount: Math.max(speakerCount, dominantMaxFaces),
     hasContentRegion: hasMeaningfulDemo,
+    hasWideScreenshare: hasWideScreenshareTimeline,
     contentRegion: contentAnalysis.region,
     usedVisionWorker,
     geminiVisionUsed,

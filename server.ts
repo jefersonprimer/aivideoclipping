@@ -2179,19 +2179,25 @@ async function bootstrap() {
       const height = Math.max(0.05, Math.min(1 - y, clamp01(Number(camera.height), base.camera.height)));
       const allowedPresets = new Set([
         'auto',
+        'fit',
         'single_speaker',
         'two_speakers',
+        'three_speakers',
+        'four_speakers',
         'speaker_content',
         'two_speakers_content',
         'webcam_gameplay',
         'smart_gaming_switch',
       ]);
       const allowedModes = new Set([
+        'fit',
         'stacked',
         'camera_full',
         'gameplay_full',
         'single_speaker',
         'two_speakers',
+        'three_speakers',
+        'four_speakers',
         'speaker_content',
         'two_speakers_content',
         'webcam_gameplay',
@@ -2241,6 +2247,13 @@ async function bootstrap() {
               start: Math.max(0, Math.min(clipDur, Number(item.start) || 0)),
               end: Math.max(0, Math.min(clipDur, Number(item.end) || 0)),
               mode: (allowedModes.has(String(item.mode)) ? item.mode : 'webcam_gameplay') as SmartLayoutConfig['intervals'][number]['mode'],
+              ...(typeof item.sceneClass === 'string' ? { sceneClass: item.sceneClass } : {}),
+              ...(typeof item.visibleFaceCount === 'number' ? { visibleFaceCount: item.visibleFaceCount } : {}),
+              ...(typeof item.activeSpeakerCount === 'number' ? { activeSpeakerCount: item.activeSpeakerCount } : {}),
+              ...(typeof item.fitsVerticalSafe === 'boolean' ? { fitsVerticalSafe: item.fitsVerticalSafe } : {}),
+              ...(typeof item.contentFitContain === 'boolean' ? { contentFitContain: item.contentFitContain } : {}),
+              ...(typeof item.locked === 'boolean' ? { locked: item.locked } : {}),
+              ...(typeof item.decisionStatus === 'string' ? { decisionStatus: item.decisionStatus } : {}),
               confidence: Number.isFinite(item.confidence) ? clamp01(Number(item.confidence), 0.7) : undefined,
               focus: item.focus
                 ? {
@@ -2256,6 +2269,8 @@ async function bootstrap() {
                     ...(item.regions.bottomRegion ? { bottomRegion: { y: clamp01(Number(item.regions.bottomRegion.y), 0.4), height: clamp01(Number(item.regions.bottomRegion.height), 0.6) } } : {}),
                     ...(item.regions.person1 ? { person1: sanitizeRegion(item.regions.person1) } : {}),
                     ...(item.regions.person2 ? { person2: sanitizeRegion(item.regions.person2) } : {}),
+                    ...(item.regions.person3 ? { person3: sanitizeRegion(item.regions.person3) } : {}),
+                    ...(item.regions.person4 ? { person4: sanitizeRegion(item.regions.person4) } : {}),
                     ...(item.regions.contentRegion ? { contentRegion: sanitizeRegion(item.regions.contentRegion) } : {}),
                     ...(typeof item.regions.splitRatioTop === 'number' && Number.isFinite(item.regions.splitRatioTop)
                       ? { splitRatioTop: clampRange(item.regions.splitRatioTop, 0, 1, 0.4) }
@@ -2265,6 +2280,11 @@ async function bootstrap() {
               activeSpeakerIds: Array.isArray(item.activeSpeakerIds)
                 ? item.activeSpeakerIds.slice(0, 6).map(String)
                 : undefined,
+              ...(Array.isArray(item.detectedParticipants) ? { detectedParticipants: item.detectedParticipants.slice(0, 8) } : {}),
+              ...(Array.isArray(item.includedParticipantIds) ? { includedParticipantIds: item.includedParticipantIds.slice(0, 8).map(String) } : {}),
+              ...(Array.isArray(item.visualElements) ? { visualElements: item.visualElements.slice(0, 8) } : {}),
+              ...(item.scoreBreakdown && typeof item.scoreBreakdown === 'object' ? { scoreBreakdown: item.scoreBreakdown } : {}),
+              ...(item.validation && typeof item.validation === 'object' ? { validation: item.validation } : {}),
               reason: typeof item.reason === 'string' ? item.reason.slice(0, 140) : undefined,
             }))
             .filter((item) => item.end > item.start)
@@ -2273,9 +2293,18 @@ async function bootstrap() {
       clip.smartLayout = {
         enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : base.enabled ?? true,
         preset: allowedPresets.has(String(incoming.preset)) ? incoming.preset : base.preset ?? 'auto',
+        ...(incoming.targetAspectRatio ?? base.targetAspectRatio
+          ? { targetAspectRatio: incoming.targetAspectRatio ?? base.targetAspectRatio }
+          : {}),
+        ...(incoming.allowedAiLayouts ?? base.allowedAiLayouts
+          ? { allowedAiLayouts: incoming.allowedAiLayouts ?? base.allowedAiLayouts }
+          : {}),
+        ...(incoming.fitCropRatio ?? base.fitCropRatio
+          ? { fitCropRatio: incoming.fitCropRatio ?? base.fitCropRatio }
+          : {}),
         camera: { x, y, width, height },
-        webcamRatio: clampRange(Number(incoming.webcamRatio ?? base.webcamRatio ?? 0.4), 0.25, 0.7, 0.4),
-        speakerTopRatio: clampRange(Number(incoming.speakerTopRatio ?? base.speakerTopRatio ?? 0.45), 0.3, 1.0, 0.45),
+        webcamRatio: clampRange(Number(incoming.webcamRatio ?? base.webcamRatio ?? 0.4), 0.2, 0.7, 0.4),
+        speakerTopRatio: clampRange(Number(incoming.speakerTopRatio ?? base.speakerTopRatio ?? 0.45), 0.2, 1.0, 0.45),
         transitionDurationSec: clampRange(Number(incoming.transitionDurationSec ?? base.transitionDurationSec ?? 0.35), 0, 1.2, 0.35),
         minDwellSec: clampRange(Number(incoming.minDwellSec ?? base.minDwellSec ?? 3.0), 1.2, 10.0, 3.0),
         hysteresisMargin: clampRange(Number(incoming.hysteresisMargin ?? base.hysteresisMargin ?? 0.15), 0.03, 0.45, 0.15),
@@ -2287,6 +2316,8 @@ async function bootstrap() {
               webcam: sanitizeOverride(incoming.manualOverrides.webcam),
               person1: sanitizeOverride(incoming.manualOverrides.person1),
               person2: sanitizeOverride(incoming.manualOverrides.person2),
+              person3: sanitizeOverride(incoming.manualOverrides.person3),
+              person4: sanitizeOverride(incoming.manualOverrides.person4),
               content: sanitizeOverride(incoming.manualOverrides.content),
             }
           : base.manualOverrides,
@@ -5351,17 +5382,19 @@ async function bootstrap() {
       const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
       const targetAspect = body.targetAspectRatio ?? clip.aspectRatio;
       const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
+      const requestedPreset = body.preset ?? base.preset ?? 'auto';
       const commonOptions = {
         hasAudio: media.hasAudio,
         srcWidth: media.width,
         srcHeight: media.height,
         respectUserCameraBox: Boolean(body.respectUserCameraBox),
-        preset: body.preset ?? base.preset ?? 'auto',
+        preset: requestedPreset,
         targetAspectRatio: targetAspect,
         allowedAiLayouts: body.allowedAiLayouts ?? clip.aiLayouts,
         fitCropRatio: body.fitCropRatio ?? clip.fitCropRatio,
         webcamRatio: body.webcamRatio ?? base.webcamRatio ?? 0.4,
-        speakerTopRatio: body.speakerTopRatio ?? base.speakerTopRatio,
+        speakerTopRatio:
+          body.speakerTopRatio ?? (requestedPreset === 'auto' ? undefined : base.speakerTopRatio),
         transitionDurationSec: body.transitionDurationSec ?? base.transitionDurationSec ?? 0.35,
         minDwellSec: body.minDwellSec ?? base.minDwellSec ?? 2.0,
         hysteresisMargin: body.hysteresisMargin ?? base.hysteresisMargin ?? 0.14,
@@ -5443,6 +5476,7 @@ async function bootstrap() {
 
       clip.framingMode = 'smart_layout';
       clip.aspectRatio = targetAspect;
+      clip.renderStatus = 'idle';
       clip.updatedAt = new Date().toISOString();
       db.commit();
       res.json({ clip });
@@ -5482,12 +5516,19 @@ async function bootstrap() {
         ? Math.max(5, Math.min(10, Math.round(body.count)))
         : 7;
 
+    const mediaPath =
+      media && storage.fileExists(media.relativePath)
+        ? storage.getFilePath(media.relativePath)
+        : undefined;
+
     try {
       const titleGenerator = await generateTitlesForClip({
         clip,
         segments: transcript?.segments ?? [],
         media,
         project,
+        mediaPath,
+        hasAudio: media?.hasAudio,
         mode,
         count,
         attemptSeed:
@@ -5540,6 +5581,11 @@ async function bootstrap() {
     const mode: TitleToneMode =
       body.mode && allowedModes.includes(body.mode) ? body.mode : 'balanced';
 
+    const mediaPath =
+      media && storage.fileExists(media.relativePath)
+        ? storage.getFilePath(media.relativePath)
+        : undefined;
+
     try {
       const seed = Math.floor(Math.random() * 1000);
       const titleGenerator = await regenerateTitlesForClipData({
@@ -5547,6 +5593,7 @@ async function bootstrap() {
         segments: transcript?.segments ?? [],
         media,
         project,
+        mediaPath,
         mode,
         count: typeof body.count === 'number' ? body.count : 7,
         attemptSeed: seed,

@@ -1,4 +1,13 @@
-import type { GamingContentType, GamingMomentCategory } from '../types.ts';
+import { generateTitlesForClip } from '../titles/TitleGeneratorService.ts';
+import type {
+  Clip,
+  ClipTitleGeneratorState,
+  GamingContentType,
+  GamingMomentCategory,
+  MediaFile,
+  Project,
+  TranscriptSegment,
+} from '../types.ts';
 import type { SelectedGamingClip } from './GamingClipGenerator.ts';
 
 export const GAMING_CATEGORY_LABELS: Record<GamingMomentCategory, string> = {
@@ -15,6 +24,7 @@ export interface GeneratedGamingMetadata {
   reason: string;
   description: string;
   hashtags: string[];
+  titleGenerator?: ClipTitleGeneratorState;
 }
 
 function formatSecLabel(sec: number): string {
@@ -48,34 +58,33 @@ function buildGroundedSummaryPieces(
   return parts.slice(0, 3);
 }
 
-function buildDeterministicTitle(
+function buildFallbackGamingTitle(
   clip: SelectedGamingClip,
   index: number
 ): string {
   const cleanExcerpt = clip.excerpt.replace(/\s+/g, ' ').trim();
   if (cleanExcerpt.length >= 12) {
-    const words = cleanExcerpt.split(' ').slice(0, 7).join(' ');
+    const words = cleanExcerpt.split(' ').slice(0, 8).join(' ');
     const sanitized = words.replace(/[,:;]+$/, '');
     if (sanitized.length >= 10) {
-      return sanitized.length > 56 ? `${sanitized.slice(0, 53)}...` : sanitized;
+      return sanitized.length > 60 ? `${sanitized.slice(0, 57)}...` : sanitized;
     }
   }
 
-  const timeTag = formatSecLabel(clip.peakTime);
   switch (clip.category) {
     case 'clutch':
-      return `Jogada decisiva em ${timeTag}`;
+      return `Jogada decisiva da partida #${index + 1}`;
     case 'funny':
-      return `Momento inesperado e engraçado (${timeTag})`;
+      return `Lance inesperado na gameplay #${index + 1}`;
     case 'rage':
-      return `Explosão e frustração intensa (${timeTag})`;
+      return `Reação intensa durante a partida #${index + 1}`;
     case 'reaction':
-      return `Reação espontânea no momento chave (${timeTag})`;
+      return `Reação ao vivo na gameplay #${index + 1}`;
     case 'epic':
-      return `Sequência épica de gameplay #${index + 1}`;
+      return `Sequência decisiva de gameplay #${index + 1}`;
     case 'interesting':
     default:
-      return `Trecho de destaque na stream (${timeTag})`;
+      return `Lance principal da gameplay #${index + 1}`;
   }
 }
 
@@ -110,66 +119,23 @@ function buildHashtags(
   return [...new Set(base)].slice(0, 6);
 }
 
-async function tryRefineWithOllama(
-  clip: SelectedGamingClip,
-  fallback: GeneratedGamingMetadata
-): Promise<GeneratedGamingMetadata | null> {
-  const ollamaUrl = process.env.OLLAMA_URL;
-  if (!ollamaUrl) return null;
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const prompt = [
-      'Gere título curto (máx 55 caracteres) e descrição curta (máx 140 caracteres) em português para um clipe de gameplay.',
-      'REGRA ESTRITA: Não invente nomes de jogos, personagens ou fatos que não estejam explícitos abaixo.',
-      `Categoria: ${GAMING_CATEGORY_LABELS[clip.category]}`,
-      `Sinais reais medidos: ${clip.signalsSummary.join(', ') || 'pico audiovisual'}`,
-      `Transcrição do trecho: ${clip.excerpt ? `"${clip.excerpt.slice(0, 260)}"` : 'Sem falas transcritas (som apenas do jogo).'}`,
-      'Responda apenas JSON: {"title":"...","description":"..."}',
-    ].join('\n');
-
-    const res = await fetch(`${ollamaUrl.replace(/\/$/, '')}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: process.env.OLLAMA_MODEL || 'qwen2.5:3b',
-        prompt,
-        stream: false,
-        format: 'json',
-      }),
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-
-    const data = (await res.json()) as { response?: string };
-    if (!data.response) return null;
-    const parsed = JSON.parse(data.response) as {
-      title?: string;
-      description?: string;
-    };
-    const title = (parsed.title ?? '').trim().slice(0, 72);
-    const description = (parsed.description ?? '').trim().slice(0, 180);
-    if (!title || !description) return null;
-    return {
-      ...fallback,
-      title,
-      description,
-    };
-  } catch {
-    return null;
-  }
-}
-
 export async function generateGamingMetadata(
   clip: SelectedGamingClip,
   index: number,
-  contentType: GamingContentType
+  contentType: GamingContentType,
+  context?: {
+    media?: MediaFile | null;
+    project?: Project | null;
+    mediaPath?: string;
+    allTranscriptSegments?: TranscriptSegment[];
+    absStart?: number;
+    absEnd?: number;
+  }
 ): Promise<GeneratedGamingMetadata> {
   const categoryLabel = GAMING_CATEGORY_LABELS[clip.category];
   const signals = buildGroundedSummaryPieces(clip, contentType);
-  const title = buildDeterministicTitle(clip, index);
+  const startTime = context?.absStart ?? clip.start;
+  const endTime = context?.absEnd ?? clip.end;
 
   const reasonParts: string[] = [
     `Classificado como ${categoryLabel} (${clip.viralityScore}/100)`,
@@ -192,13 +158,84 @@ export async function generateGamingMetadata(
     ? `${categoryLabel} em ${formatSecLabel(clip.peakTime)} — "${clip.excerpt.slice(0, 110)}${clip.excerpt.length > 110 ? '...' : ''}"`
     : `${categoryLabel} detectado por ${signals.join(' e ') || 'picos audiovisuais'} em ${formatSecLabel(clip.peakTime)}.`;
 
-  const fallback: GeneratedGamingMetadata = {
+  const hashtags = buildHashtags(clip.category, contentType);
+  const syntheticClip: Clip = {
+    id: 'draft-gaming',
+    projectId: context?.project?.id ?? 'draft',
+    mediaId: context?.media?.id ?? 'draft',
+    title: '',
+    reason,
+    score: clip.viralityScore,
+    startTime,
+    endTime,
+    aspectRatio: '9:16',
+    framingMode: 'smart_layout',
+    cropOffsetX: 0.5,
+    gaming: {
+      category: clip.category,
+      viralityScore: clip.viralityScore,
+      viralityTier: clip.viralityTier,
+      description,
+      hashtags,
+      contentType,
+      layoutMode: 'smart_dynamic',
+      audioPeakDb: clip.audioPeakDb,
+      visualMotionScore: clip.visualMotionScore,
+      facecamReactionScore: clip.facecamReactionScore,
+    },
+    subtitleStyle: {
+      enabled: true,
+      presetId: 'viral-bold',
+      fontFamily: 'DejaVu Sans',
+      fontSize: 56,
+      primaryColor: '#FFFFFF',
+      highlightColor: '#FACC15',
+      outlineColor: '#000000',
+      backgroundBox: false,
+      backgroundColor: '#000000',
+      position: 'bottom',
+      wordHighlight: true,
+      uppercase: true,
+    },
+    renderStatus: 'idle',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const segmentsToAnalyze: TranscriptSegment[] =
+    context?.allTranscriptSegments && context.allTranscriptSegments.length > 0
+      ? context.allTranscriptSegments
+      : clip.excerpt
+        ? [{ id: 'gaming-excerpt-0', start: startTime, end: endTime, text: clip.excerpt, words: [] }]
+        : [];
+
+  let titleGenerator: ClipTitleGeneratorState | undefined;
+  try {
+    titleGenerator = await generateTitlesForClip({
+      clip: syntheticClip,
+      segments: segmentsToAnalyze,
+      media: context?.media,
+      project: context?.project,
+      mediaPath: context?.mediaPath,
+      hasAudio: context?.media?.hasAudio,
+      mode: 'balanced',
+      count: 7,
+      attemptSeed: index,
+    });
+  } catch {
+    titleGenerator = undefined;
+  }
+
+  const title =
+    titleGenerator?.selectedTitle ||
+    titleGenerator?.suggestions[0]?.title ||
+    buildFallbackGamingTitle(clip, index);
+
+  return {
     title,
     reason,
     description,
-    hashtags: buildHashtags(clip.category, contentType),
+    hashtags,
+    titleGenerator,
   };
-
-  const refined = await tryRefineWithOllama(clip, fallback);
-  return refined ?? fallback;
 }

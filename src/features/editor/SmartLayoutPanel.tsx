@@ -179,7 +179,11 @@ export function SmartLayoutPanel({
 
   const applyInstantPresetMode = (nextPreset: SmartLayoutPreset) => {
     const modeMap: Record<SmartLayoutPreset, SmartLayoutIntervalMode> = {
-      auto: smartLayout.facecamDetected ? 'webcam_gameplay' : 'single_speaker',
+      auto: smartLayout.facecamDetected
+        ? smartLayout.analysisSummary?.textOrWideContentDetected
+          ? 'speaker_content'
+          : 'webcam_gameplay'
+        : 'single_speaker',
       single_speaker: 'single_speaker',
       fit: 'fit',
       two_speakers: 'two_speakers',
@@ -733,6 +737,12 @@ export function SmartLayoutPanel({
                         </span>
                       </>
                     )}
+                    {interval.contentFitContain && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-sky-300">Tela Fit</span>
+                      </>
+                    )}
                   </div>
 
                   {/* Decision Reason & Auto-Validation Repair Notice */}
@@ -769,6 +779,29 @@ export function SmartLayoutPanel({
                       >
                         <Maximize2 className="h-2.5 w-2.5" />
                         Fit 16:9
+                      </button>
+                    )}
+
+                    {(normalizedMode === 'speaker_content' ||
+                      normalizedMode === 'two_speakers_content' ||
+                      normalizedMode === 'webcam_gameplay') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateIntervalAt(index, (item) => ({
+                            ...item,
+                            contentFitContain: !item.contentFitContain,
+                            locked: true,
+                          }))
+                        }
+                        title="Alterna entre exibir a tela inteira (Fit) ou preencher na parte inferior"
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          interval.contentFitContain
+                            ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-sky-500/60 hover:text-sky-200'
+                        }`}
+                      >
+                        {interval.contentFitContain ? 'Tela Fit 16:9' : 'Tela Preencher'}
                       </button>
                     )}
 

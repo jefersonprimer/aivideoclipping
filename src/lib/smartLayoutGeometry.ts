@@ -675,6 +675,9 @@ export function resolveIntervalCompositionGeometry(params: {
     const minRowH = Math.min(240, evenInt(canvasH * 0.25));
     const topH = evenInt(canvasH * webcamRatio, minRowH);
     const botH = canvasH - topH;
+    const useContentFit =
+      Boolean(interval.contentFitContain) &&
+      !(config.manualOverrides?.content?.zoom && config.manualOverrides.content.zoom > 1.05);
     return {
       canvasWidth: canvasW,
       canvasHeight: canvasH,
@@ -701,26 +704,65 @@ export function resolveIntervalCompositionGeometry(params: {
         },
         {
           id: 'content',
-          label: 'Gameplay',
+          label: useContentFit ? 'Tela Compartilhada' : 'Gameplay',
           outX: 0,
           outY: topH,
           outW: canvasW,
           outH: botH,
-          crop: computeCoverCropRect({
-            srcWidth,
-            srcHeight,
-            targetWidth: canvasW,
-            targetHeight: botH,
-            roi: contentRoi,
-            keepWithinRoi: false,
-            roundToEven,
-          }),
+          ...(useContentFit ? { fitContain: true } : {}),
+          crop: useContentFit
+            ? computeFitInnerCropRect({
+                srcWidth,
+                srcHeight,
+                fitCropRatio: config.fitCropRatio,
+                anchorX: contentRoi.x + contentRoi.width * 0.5,
+                roundToEven,
+              })
+            : computeCoverCropRect({
+                srcWidth,
+                srcHeight,
+                targetWidth: canvasW,
+                targetHeight: botH,
+                roi: contentRoi,
+                keepWithinRoi: false,
+                roundToEven,
+              }),
         },
       ],
     };
   }
 
   if (mode === 'speaker_content') {
+    const useContentFit =
+      Boolean(interval.contentFitContain) &&
+      !(config.manualOverrides?.content?.zoom && config.manualOverrides.content.zoom > 1.05);
+    const hasCompactPipPerson1 = Boolean(
+      interval.regions?.person1 &&
+        person1Roi.width <= 0.42 &&
+        person1Roi.height <= 0.48
+    );
+    const isPipWebcamSpeaker = Boolean(
+      (config.facecamDetected &&
+        (config.autoDetected === false ||
+          p1FaceInsideCam ||
+          hasCompactPipPerson1)) ||
+        (interval.contentFitContain && hasCompactPipPerson1)
+    );
+    const useGlobalWebcamForSpeaker = Boolean(
+      config.facecamDetected &&
+        (config.autoDetected === false ||
+          config.manualOverrides?.webcam ||
+          p1FaceInsideCam ||
+          !hasCompactPipPerson1)
+    );
+    const speakerTopRoi = isPipWebcamSpeaker
+      ? useGlobalWebcamForSpeaker
+        ? config.autoDetected === false || config.manualOverrides?.webcam
+          ? webcamRoi
+          : mergeOverride(webcamRoi, config.manualOverrides?.person1)
+        : mergeOverride(person1Roi, config.manualOverrides?.webcam)
+      : person1Roi;
+
     if (isLandscape) {
       const leftW = evenInt(canvasW * 0.36, 320);
       const rightW = canvasW - leftW;
@@ -733,7 +775,7 @@ export function resolveIntervalCompositionGeometry(params: {
         cells: [
           {
             id: 'person1',
-            label: 'Falante',
+            label: isPipWebcamSpeaker ? 'Webcam' : 'Falante',
             outX: 0,
             outY: 0,
             outW: leftW,
@@ -743,8 +785,8 @@ export function resolveIntervalCompositionGeometry(params: {
               srcHeight,
               targetWidth: leftW,
               targetHeight: canvasH,
-              roi: person1Roi,
-              keepWithinRoi: false,
+              roi: speakerTopRoi,
+              keepWithinRoi: isPipWebcamSpeaker,
               roundToEven,
             }),
           },
@@ -755,15 +797,24 @@ export function resolveIntervalCompositionGeometry(params: {
             outY: 0,
             outW: rightW,
             outH: canvasH,
-            crop: computeCoverCropRect({
-              srcWidth,
-              srcHeight,
-              targetWidth: rightW,
-              targetHeight: canvasH,
-              roi: contentRoi,
-              keepWithinRoi: false,
-              roundToEven,
-            }),
+            ...(useContentFit ? { fitContain: true } : {}),
+            crop: useContentFit
+              ? computeFitInnerCropRect({
+                  srcWidth,
+                  srcHeight,
+                  fitCropRatio: config.fitCropRatio,
+                  anchorX: contentRoi.x + contentRoi.width * 0.5,
+                  roundToEven,
+                })
+              : computeCoverCropRect({
+                  srcWidth,
+                  srcHeight,
+                  targetWidth: rightW,
+                  targetHeight: canvasH,
+                  roi: contentRoi,
+                  keepWithinRoi: false,
+                  roundToEven,
+                }),
           },
         ],
       };
@@ -781,7 +832,7 @@ export function resolveIntervalCompositionGeometry(params: {
       cells: [
         {
           id: 'person1',
-          label: 'Falante',
+          label: isPipWebcamSpeaker ? 'Webcam' : 'Falante',
           outX: 0,
           outY: 0,
           outW: canvasW,
@@ -791,8 +842,8 @@ export function resolveIntervalCompositionGeometry(params: {
             srcHeight,
             targetWidth: canvasW,
             targetHeight: topH,
-            roi: person1Roi,
-            keepWithinRoi: false,
+            roi: speakerTopRoi,
+            keepWithinRoi: isPipWebcamSpeaker,
             roundToEven,
           }),
         },
@@ -803,15 +854,24 @@ export function resolveIntervalCompositionGeometry(params: {
           outY: topH,
           outW: canvasW,
           outH: botH,
-          crop: computeCoverCropRect({
-            srcWidth,
-            srcHeight,
-            targetWidth: canvasW,
-            targetHeight: botH,
-            roi: contentRoi,
-            keepWithinRoi: false,
-            roundToEven,
-          }),
+          ...(useContentFit ? { fitContain: true } : {}),
+          crop: useContentFit
+            ? computeFitInnerCropRect({
+                srcWidth,
+                srcHeight,
+                fitCropRatio: config.fitCropRatio,
+                anchorX: contentRoi.x + contentRoi.width * 0.5,
+                roundToEven,
+              })
+            : computeCoverCropRect({
+                srcWidth,
+                srcHeight,
+                targetWidth: canvasW,
+                targetHeight: botH,
+                roi: contentRoi,
+                keepWithinRoi: false,
+                roundToEven,
+              }),
         },
       ],
     };
@@ -1214,6 +1274,9 @@ export function resolveIntervalCompositionGeometry(params: {
   }
 
   // two_speakers_content
+  const useTwoContentFit =
+    Boolean(interval.contentFitContain) &&
+    !(config.manualOverrides?.content?.zoom && config.manualOverrides.content.zoom > 1.05);
   if (isLandscape) {
     const topH = evenInt(canvasH * 0.5);
     const botH = canvasH - topH;
@@ -1267,15 +1330,24 @@ export function resolveIntervalCompositionGeometry(params: {
           outY: 0,
           outW: contentW,
           outH: canvasH,
-          crop: computeCoverCropRect({
-            srcWidth,
-            srcHeight,
-            targetWidth: contentW,
-            targetHeight: canvasH,
-            roi: contentRoi,
-            keepWithinRoi: false,
-            roundToEven,
-          }),
+          ...(useTwoContentFit ? { fitContain: true } : {}),
+          crop: useTwoContentFit
+            ? computeFitInnerCropRect({
+                srcWidth,
+                srcHeight,
+                fitCropRatio: config.fitCropRatio,
+                anchorX: contentRoi.x + contentRoi.width * 0.5,
+                roundToEven,
+              })
+            : computeCoverCropRect({
+                srcWidth,
+                srcHeight,
+                targetWidth: contentW,
+                targetHeight: canvasH,
+                roi: contentRoi,
+                keepWithinRoi: false,
+                roundToEven,
+              }),
         },
       ],
     };
@@ -1334,15 +1406,24 @@ export function resolveIntervalCompositionGeometry(params: {
         outY: topH,
         outW: canvasW,
         outH: botH,
-        crop: computeCoverCropRect({
-          srcWidth,
-          srcHeight,
-          targetWidth: canvasW,
-          targetHeight: botH,
-          roi: contentRoi,
-          keepWithinRoi: false,
-          roundToEven,
-        }),
+        ...(useTwoContentFit ? { fitContain: true } : {}),
+        crop: useTwoContentFit
+          ? computeFitInnerCropRect({
+              srcWidth,
+              srcHeight,
+              fitCropRatio: config.fitCropRatio,
+              anchorX: contentRoi.x + contentRoi.width * 0.5,
+              roundToEven,
+            })
+          : computeCoverCropRect({
+              srcWidth,
+              srcHeight,
+              targetWidth: canvasW,
+              targetHeight: botH,
+              roi: contentRoi,
+              keepWithinRoi: false,
+              roundToEven,
+            }),
       },
     ],
   };

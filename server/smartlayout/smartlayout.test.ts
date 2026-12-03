@@ -1611,3 +1611,225 @@ test('Regression: casual talking hand gestures & warm studio backdrop stay 9:16 
     `Dark-mode wide news article must preserve 16:9 Fit legibility: ${JSON.stringify(darkArticleMetrics)}`
   );
 });
+
+test('Regression: PIP webcam (1 or 2 hosts) over static wide dark-mode article stacks webcam TOP + Fit screenshare BOTTOM while article without PIP stays 16:9 Fit', async () => {
+  // 1. Geometry test: speaker_content + facecamDetected + contentFitContain keeps PIP webcam tightly cropped on top and 16:9 screenshare Fit on bottom
+  const pipCam = { x: 0.71, y: 0.18, width: 0.19, height: 0.21 };
+  const pipConfig: SmartLayoutConfig = {
+    enabled: true,
+    preset: 'auto',
+    camera: pipCam,
+    autoDetected: true,
+    facecamDetected: true,
+    intervals: [
+      {
+        start: 0,
+        end: 6,
+        mode: 'speaker_content',
+        sceneClass: 'E_speaker_screenshare',
+        fitsVerticalSafe: true,
+        contentFitContain: true,
+        regions: {
+          topRegion: { y: 0, height: 0.36 },
+          bottomRegion: { y: 0.36, height: 0.64 },
+          splitRatioTop: 0.36,
+          person1: { ...pipCam, faceCx: 0.805, faceCy: 0.27, faceHeight: 0.08 },
+          contentRegion: { x: 0, y: 0.04, width: 1, height: 0.92 },
+        },
+      },
+    ],
+  };
+
+  const pipGeom = resolveIntervalCompositionGeometry({
+    config: pipConfig,
+    interval: pipConfig.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: true,
+  });
+  assert.equal(pipGeom.cells.length, 2);
+  assert.equal(pipGeom.cells[0].id, 'person1');
+  assert.ok(
+    pipGeom.cells[0].crop.normX >= pipCam.x - 0.01 &&
+      pipGeom.cells[0].crop.normX + pipGeom.cells[0].crop.normW <= pipCam.x + pipCam.width + 0.01,
+    `Expected top PIP webcam crop strictly inside ROI, got ${JSON.stringify(pipGeom.cells[0].crop)}`
+  );
+  assert.equal(pipGeom.cells[1].id, 'content');
+  assert.equal(pipGeom.cells[1].fitContain, true, 'Bottom screenshare cell must use fitContain to keep wide article readable');
+  assert.equal(pipGeom.cells[1].crop.cropW, 1920, 'Bottom fitContain screenshare must preserve full 1920px horizontal width');
+
+  // 2. End-to-end FFmpeg analysis + composition test using real photo faces inside a corner PIP over a static wide dark-mode article
+  const screenshotPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Screenshot_From_2026-12-02_17-34-40_7644a165.png'
+  );
+  assert.ok(fs.existsSync(screenshotPath), 'Expected reference screenshot fixture to exist');
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'smartlayout-pip-article-'));
+  try {
+    // Wide dark-mode article headline + paragraph glyph strokes spanning x=110..830 (plus green banner below)
+    const glyphBoxes: string[] = [];
+    for (const rowY of [145, 195, 245, 295, 345, 395]) {
+      for (let gx = 110; gx <= 810; gx += 26) {
+        glyphBoxes.push(`drawbox=x=${gx}:y=${rowY}:w=16:h=18:color=0xf8fafc:t=fill`);
+      }
+    }
+    glyphBoxes.push('drawbox=x=110:y=470:w=740:h=160:color=0x16a34a:t=fill');
+    const articleFilters = glyphBoxes.join(',');
+
+    // A) Article WITH inset 2-host PIP webcam at top-right (x=910, y=130, w=240, h=140)
+    const pipArticlePath = path.join(tmpDir, 'article_with_pip_2hosts.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x141414:s=1280x720:d=5:r=24',
+      '-loop', '1', '-t', '5', '-i', screenshotPath,
+      '-f', 'lavfi', '-i', 'sine=frequency=260:duration=5',
+      '-filter_complex',
+      `[0:v]${articleFilters}[bg];` +
+        `[1:v]crop=202:170:96:158,scale=120:140:force_original_aspect_ratio=increase,crop=120:140,split=2[p1][p2];` +
+        `[p2]hflip[p2f];[p1][p2f]hstack=inputs=2[pip];` +
+        `[bg][pip]overlay=x=910:y=130[v]`,
+      '-map', '[v]', '-map', '2:a',
+      '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', pipArticlePath,
+    ]);
+
+    const pipAnalysis = await analyzeForSmartLayout({
+      mediaPath: pipArticlePath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [{ id: 'pa1', start: 0.1, end: 4.8, text: 'Olha essa matéria sobre as versões de PC.', speaker: 'Host', words: [] }],
+    });
+    assert.equal(pipAnalysis.hasWebcam, true, 'Should detect inset 2-host corner PIP webcam over dark-mode article');
+    assert.equal(pipAnalysis.hasWideScreenshare, true, 'Should mark clip as wide screenshare with PIP webcam');
+    assert.equal(pipAnalysis.recommendedScenario, 'speaker_content');
+
+    const pipComposed = composeSmartLayout(pipAnalysis, { preset: 'auto' });
+    assert.equal(pipComposed.intervals[0].mode, 'speaker_content');
+    assert.equal(pipComposed.intervals[0].contentFitContain, true);
+    assert.equal(pipComposed.intervals[0].fitsVerticalSafe, true);
+    assert.equal(pipComposed.intervals[0].validation?.passed, true);
+    const topCamGeom = resolveIntervalCompositionGeometry({
+      config: pipComposed,
+      interval: pipComposed.intervals[0],
+      srcWidth: 1280,
+      srcHeight: 720,
+      roundToEven: true,
+    });
+    assert.ok(topCamGeom.cells[0].crop.normX >= 0.65, `Top cell must crop inside top-right PIP webcam, got ${topCamGeom.cells[0].crop.normX}`);
+    assert.ok(topCamGeom.cells[0].crop.normY < 0.45);
+    assert.equal(topCamGeom.cells[1].fitContain, true, 'Bottom cell must render article in Fit mode without horizontal clipping');
+
+    // Verify rendered 9:16 MP4 export works cleanly
+    const pipOut = path.join(tmpDir, 'pip_article_out.mp4');
+    await renderClipVideo({
+      originalPath: pipArticlePath,
+      outClipPath: pipOut,
+      startTime: 0,
+      endTime: 5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'smart_layout',
+      cropOffsetX: 0.5,
+      smartLayout: pipComposed,
+      subtitleEnabled: false,
+    });
+    const pipOutProbe = await probeVideo(pipOut);
+    assert.equal(pipOutProbe.width, 1080);
+    assert.equal(pipOutProbe.height, 1920);
+
+    // B) Contrast: Same wide dark-mode article WITHOUT any PIP webcam -> MUST still recommend 16:9 Fit
+    const noPipArticlePath = path.join(tmpDir, 'article_without_pip.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x141414:s=1280x720:d=5:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=260:duration=5',
+      '-vf', articleFilters,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', noPipArticlePath,
+    ]);
+    const noPipAnalysis = await analyzeForSmartLayout({
+      mediaPath: noPipArticlePath,
+      startTime: 0,
+      endTime: 5,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [{ id: 'np1', start: 0.1, end: 4.8, text: 'Lendo a notícia na tela sem webcam.', speaker: 'Narrator', words: [] }],
+    });
+    assert.equal(noPipAnalysis.hasWebcam, false);
+    const noPipComposed = composeSmartLayout(noPipAnalysis, { preset: 'auto' });
+    assert.equal(noPipComposed.intervals[0].mode, 'fit');
+
+    // C) Multi-shot clip: 0..4s centered studio speaker -> 4..9s wide dark-mode article w/ top-right 2-host PIP -> 9..13s studio speaker
+    const studioShotPath = path.join(tmpDir, 'studio_speaker.mp4');
+    const multiShotPath = path.join(tmpDir, 'multishot_studio_pip_studio.mp4');
+    await runFfmpeg([
+      '-y',
+      '-loop', '1', '-t', '4', '-i', screenshotPath,
+      '-f', 'lavfi', '-i', 'sine=frequency=220:duration=4',
+      '-filter_complex',
+      '[0:v]crop=202:170:96:158,scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720[v]',
+      '-map', '[v]', '-map', '1:a',
+      '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', studioShotPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-i', studioShotPath,
+      '-i', pipArticlePath,
+      '-i', studioShotPath,
+      '-filter_complex', '[0:v][0:a][1:v][1:a][2:v][2:a]concat=n=3:v=1:a=1[v][a]',
+      '-map', '[v]', '-map', '[a]',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', multiShotPath,
+    ]);
+
+    const multiAnalysis = await analyzeForSmartLayout({
+      mediaPath: multiShotPath,
+      startTime: 0,
+      endTime: 13,
+      hasAudio: true,
+      srcWidth: 1280,
+      srcHeight: 720,
+      segments: [
+        { id: 'ms1', start: 0.1, end: 3.9, text: 'Abertura no estúdio.', speaker: 'Host', words: [] },
+        { id: 'ms2', start: 4.1, end: 8.9, text: 'Veja a matéria na tela.', speaker: 'Host', words: [] },
+        { id: 'ms3', start: 9.1, end: 12.9, text: 'Voltando para o estúdio.', speaker: 'Host', words: [] },
+      ],
+    });
+    const multiComposed = composeSmartLayout(multiAnalysis, { preset: 'auto' });
+    const pipInterval = multiComposed.intervals.find((iv) => iv.mode === 'speaker_content');
+    assert.ok(
+      pipInterval,
+      `Expected middle shot (4..9s) in multi-shot clip to use speaker_content, got ${JSON.stringify(multiComposed.intervals.map((i) => ({ s: i.start, e: i.end, m: i.mode })))}`
+    );
+    assert.equal(pipInterval.contentFitContain, true);
+    assert.equal(pipInterval.fitsVerticalSafe, true);
+    assert.ok(multiComposed.intervals[0].mode === 'single_speaker');
+    assert.ok(multiComposed.intervals[multiComposed.intervals.length - 1].mode === 'single_speaker');
+
+    const multiPipGeom = resolveIntervalCompositionGeometry({
+      config: multiComposed,
+      interval: pipInterval,
+      srcWidth: 1280,
+      srcHeight: 720,
+      roundToEven: true,
+    });
+    assert.equal(multiPipGeom.cells.length, 2);
+    assert.ok(
+      multiPipGeom.cells[0].crop.normX <= 0.74 &&
+        multiPipGeom.cells[0].crop.normX + multiPipGeom.cells[0].crop.normW >= 0.87,
+      `Expected PIP webcam crop to cover BOTH hosts without clipping, got ${JSON.stringify(multiPipGeom.cells[0].crop)}`
+    );
+    assert.equal(multiPipGeom.cells[1].fitContain, true);
+    assert.equal(multiPipGeom.cells[1].crop.cropW, 1280);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

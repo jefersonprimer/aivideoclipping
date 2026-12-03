@@ -1260,15 +1260,17 @@ export function ClipEditorView({
     setDetectingSplit(true);
     setError(null);
     try {
+      const reqPreset = overrides?.preset ?? smartLayout.preset ?? 'auto';
       const { clip: updated } = await api.clips.suggestSmartLayout(clip.id, {
         camera: overrides?.camera ?? smartLayout.camera,
         respectUserCameraBox: overrides?.respectUserCameraBox ?? userDrewCameraRef.current,
-        preset: overrides?.preset ?? smartLayout.preset ?? 'auto',
+        preset: reqPreset,
         targetAspectRatio: aspectRatio,
         allowedAiLayouts: clip.aiLayouts,
         fitCropRatio: clip.fitCropRatio,
         webcamRatio: overrides?.webcamRatio ?? smartLayout.webcamRatio ?? 0.4,
-        speakerTopRatio: overrides?.speakerTopRatio ?? smartLayout.speakerTopRatio,
+        speakerTopRatio:
+          overrides?.speakerTopRatio ?? (reqPreset === 'auto' ? undefined : smartLayout.speakerTopRatio),
         transitionDurationSec:
           overrides?.transitionDurationSec ?? smartLayout.transitionDurationSec ?? 0.35,
         minDwellSec: overrides?.minDwellSec ?? smartLayout.minDwellSec ?? 2.0,
@@ -1280,6 +1282,7 @@ export function ClipEditorView({
       setClip(updated);
       setSmartLayout(updated.smartLayout ?? smartLayout);
       setFramingMode('smart_layout');
+      setPreviewMode('live');
       setAspectRatio(updated.aspectRatio ?? aspectRatio);
       onClipUpdated();
     } catch (err) {

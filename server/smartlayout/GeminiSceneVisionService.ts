@@ -4,6 +4,8 @@ import type { SmartLayoutSceneClass } from '../types.ts';
 
 const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
 
+export type GeminiWebcamQuadrant = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'none';
+
 export interface GeminiShotVisionInsight {
   timestampSec: number;
   sceneClass: SmartLayoutSceneClass;
@@ -12,6 +14,8 @@ export interface GeminiShotVisionInsight {
   hasReadableWideText: boolean;
   hasScreenShare: boolean;
   hasGameplay: boolean;
+  hasPipWebcam: boolean;
+  webcamQuadrant: GeminiWebcamQuadrant;
   personShowingObject: boolean;
   requires16x9Fit: boolean;
   reasonPtBr: string;
@@ -92,10 +96,18 @@ const VALID_SCENE_CLASSES = new Set<SmartLayoutSceneClass>([
   'H_presentation_text',
 ]);
 
+const VALID_WEBCAM_QUADRANTS = new Set<GeminiWebcamQuadrant>([
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
+  'none',
+]);
+
 /**
  * Optional server-side Gemini Vision scene classifier (`gemini-4-hydrogen`).
  * Inspects representative keyframes when `GEMINI_API_KEY` is configured to distinguish
- * horizontal articles/slides, objects held by speakers, screen shares, gameplay, and real speaker counts.
+ * horizontal articles/slides, PIP webcams over screenshares, objects held by speakers, gameplay, and real speaker counts.
  * Returns `[]` cleanly when unconfigured or offline so deterministic local analysis remains primary.
  */
 export async function analyzeKeyframesWithGeminiVision(params: {
@@ -138,10 +150,12 @@ export async function analyzeKeyframesWithGeminiVision(params: {
       'Classifique cada quadro para composição de vídeo vertical (9:16 vs 16:9 Fit). ' +
       'Regras rigorosas: ' +
       '(1) Conte APENAS rostos humanos reais distintos (ignore mãos, braços, microfones, lâmpadas ou sofás). ' +
-      '(2) Se houver texto horizontal, notícia, slide, código ou gráfico largo que seria cortado em 9:16, marque hasReadableWideText=true e requires16x9Fit=true (sceneClass=H_presentation_text). ' +
+      '(2) Se houver texto horizontal, notícia, artigo, slide, código ou gráfico largo: ' +
+      '(2a) Se NÃO houver webcam sobreposta (PIP), marque hasReadableWideText=true, hasPipWebcam=false, webcamQuadrant="none" e requires16x9Fit=true (sceneClass=H_presentation_text). ' +
+      '(2b) Se HOUVER uma janela/overlay de webcam (1 ou mais pessoas em PIP sobre a tela, artigo, notícia, slide ou navegador), marque sceneClass=E_speaker_screenshare, hasScreenShare=true, hasReadableWideText=true, hasPipWebcam=true, informe webcamQuadrant ("top-left"|"top-right"|"bottom-left"|"bottom-right") e marque requires16x9Fit=false (pois devemos empilhar webcam em cima e tela embaixo). ' +
       '(3) Se uma pessoa estiver segurando/mostrando um objeto importante com as mãos, marque personShowingObject=true e requires16x9Fit=true (sceneClass=G_object_demo). ' +
-      '(4) Use E_speaker_screenshare apenas quando houver falante + tela compartilhada/slide visível ao lado/fundo. ' +
-      '(5) Use F_gameplay_facecam apenas quando houver jogo + webcam no canto ou gameplay dominante. ' +
+      '(4) Use E_speaker_screenshare quando houver falante (ou webcam PIP) + tela compartilhada/artigo/slide visível. ' +
+      '(5) Use F_gameplay_facecam apenas quando houver jogo/gameplay real (não artigo/site/slide) com webcam no canto ou gameplay dominante. ' +
       'Responda somente no schema JSON com reasonPtBr curto (máx 12 palavras).',
   });
 
@@ -167,6 +181,8 @@ export async function analyzeKeyframesWithGeminiVision(params: {
                 hasReadableWideText: { type: Type.BOOLEAN },
                 hasScreenShare: { type: Type.BOOLEAN },
                 hasGameplay: { type: Type.BOOLEAN },
+                hasPipWebcam: { type: Type.BOOLEAN },
+                webcamQuadrant: { type: Type.STRING },
                 personShowingObject: { type: Type.BOOLEAN },
                 requires16x9Fit: { type: Type.BOOLEAN },
                 reasonPtBr: { type: Type.STRING },
@@ -192,6 +208,8 @@ export async function analyzeKeyframesWithGeminiVision(params: {
       hasReadableWideText?: boolean;
       hasScreenShare?: boolean;
       hasGameplay?: boolean;
+      hasPipWebcam?: boolean;
+      webcamQuadrant?: string;
       personShowingObject?: boolean;
       requires16x9Fit?: boolean;
       reasonPtBr?: string;
@@ -208,6 +226,11 @@ export async function analyzeKeyframesWithGeminiVision(params: {
       )
         ? (item.sceneClass as SmartLayoutSceneClass)
         : 'A_solo_speaker';
+      const webcamQuadrant: GeminiWebcamQuadrant = VALID_WEBCAM_QUADRANTS.has(
+        item.webcamQuadrant as GeminiWebcamQuadrant
+      )
+        ? (item.webcamQuadrant as GeminiWebcamQuadrant)
+        : 'none';
 
       insights.push({
         timestampSec: frame.relT,
@@ -217,8 +240,10 @@ export async function analyzeKeyframesWithGeminiVision(params: {
         hasReadableWideText: Boolean(item.hasReadableWideText),
         hasScreenShare: Boolean(item.hasScreenShare),
         hasGameplay: Boolean(item.hasGameplay),
+        hasPipWebcam: Boolean(item.hasPipWebcam) || webcamQuadrant !== 'none',
+        webcamQuadrant,
         personShowingObject: Boolean(item.personShowingObject),
-        requires16x9Fit: Boolean(item.requires16x9Fit),
+        requires16x9Fit: Boolean(item.requires16x9Fit) && !Boolean(item.hasPipWebcam),
         reasonPtBr: String(item.reasonPtBr || '').trim().slice(0, 110),
       });
     }

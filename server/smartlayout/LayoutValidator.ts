@@ -147,9 +147,10 @@ export function validateAndRepairSmartLayout(params: {
 
     // 1. Wide text / article / slide / object-hand preservation guard
     const wideUnsafe =
-      current.fitsVerticalSafe === false ||
-      current.sceneClass === 'H_presentation_text' ||
-      current.sceneClass === 'G_object_demo';
+      !current.contentFitContain &&
+      (current.fitsVerticalSafe === false ||
+        current.sceneClass === 'H_presentation_text' ||
+        current.sceneClass === 'G_object_demo');
 
     if (
       wideUnsafe &&
@@ -311,6 +312,7 @@ export function validateAndRepairSmartLayout(params: {
       const engulfsFullFrameSpeakers =
         (current.mode === 'speaker_content' || current.mode === 'two_speakers_content') &&
         !config.facecamDetected &&
+        !current.contentFitContain &&
         Boolean(cr && cr.width >= 0.85 && cr.height >= 0.85) &&
         distinctRois.some((r) => {
           const cx = r.faceCx ?? r.x + r.width * 0.5;

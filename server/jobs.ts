@@ -524,7 +524,14 @@ async function runPipeline(
         const sel = selectedGaming[i];
         const absStart = Number((sel.start + sourceStartTime).toFixed(2));
         const absEnd = Number((sel.end + sourceStartTime).toFixed(2));
-        const meta = await generateGamingMetadata(sel, i, gamingAnalysis.contentType);
+        const meta = await generateGamingMetadata(sel, i, gamingAnalysis.contentType, {
+          media,
+          project,
+          mediaPath: originalPath,
+          allTranscriptSegments: transcript?.segments ?? [],
+          absStart,
+          absEnd,
+        });
         const layout = buildSmartGamingLayout({
           analysis: gamingAnalysis,
           clipStart: absStart,
@@ -539,6 +546,7 @@ async function runPipeline(
           title: meta.title,
           reason: meta.reason,
           score: sel.viralityScore,
+          titleGenerator: meta.titleGenerator,
           gaming: {
             category: sel.category,
             viralityScore: sel.viralityScore,
@@ -580,6 +588,8 @@ async function runPipeline(
           aiLayouts: options.aiLayouts,
           fitCropRatio: options.fitCropRatio,
           momentsPrompt: options.momentsPrompt,
+          media,
+          project,
           config: options.longVideo!,
         })
       );
@@ -1083,10 +1093,18 @@ async function runPipeline(
             segments: transcript?.segments ?? [],
             media,
             project,
+            mediaPath: originalPath,
+            hasAudio: media.hasAudio,
             mode: 'balanced',
             count: 7,
             attemptSeed: idx,
           });
+          const bestGeneratedTitle =
+            nextClip.titleGenerator.selectedTitle ||
+            nextClip.titleGenerator.suggestions[0]?.title;
+          if (bestGeneratedTitle) {
+            nextClip.title = bestGeneratedTitle;
+          }
         } catch {
           // Non-fatal; user can generate titles anytime in editor
         }

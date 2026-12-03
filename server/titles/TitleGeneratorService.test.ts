@@ -281,3 +281,129 @@ test('generateTitlesForClip strips downloader prefixes/IDs and preserves real to
   assert.ok(state.suggestions.every((s) => !/YTDown|UcRP3180ARU/i.test(s.title)));
   assert.ok(state.suggestions.some((s) => /Simsousilva|Collab/i.test(s.title)));
 });
+
+test('generateTitlesForClip turns lowercase unpunctuated ASR claims like "nenhum jogo está salvo, incluindo o gta 6" into specific headlines without generic Momento filler', async () => {
+  const { groundedFallbackTitleProvider } = await import('./TitleGeneratorService.ts');
+  const unpunctuatedSegments: TranscriptSegment[] = [
+    {
+      id: 'seg-gta-1',
+      start: 40,
+      end: 58,
+      text: 'então cara falando sério agora sobre a indústria atual nenhum jogo está salvo, incluindo o gta 6 porque os custos dispararam muito nos últimos anos',
+      words: [],
+    },
+  ];
+
+  const result = analyzeClipContentForTitles({
+    clip: makeBaseClip({ title: 'Corte 1', reason: 'Selecionado automaticamente por picos de energia' }),
+    segments: unpunctuatedSegments,
+    media: { ...sampleMedia, originalFilename: 'video_001.mp4' },
+    project: { ...sampleProject, name: 'Projeto 1' },
+  });
+
+  assert.equal(result.analysis.hasTranscript, true);
+  assert.ok(result.analysis.detectedEntities.includes('GTA 6'));
+  assert.ok(result.analysis.memorableQuotes.some((q) => /GTA 6/i.test(q)));
+
+  const state = await generateTitlesForClip({
+    clip: makeBaseClip({ title: 'Corte 1', reason: 'Selecionado automaticamente por picos de energia' }),
+    segments: unpunctuatedSegments,
+    media: { ...sampleMedia, originalFilename: 'video_001.mp4' },
+    project: { ...sampleProject, name: 'Projeto 1' },
+    mode: 'balanced',
+    count: 7,
+    providers: [groundedFallbackTitleProvider],
+  });
+
+  assert.ok(state.suggestions.length >= 5);
+  assert.ok(
+    state.suggestions.some((s) => /GTA 6/i.test(s.title) && /salvo|escapa|risco|jogo/i.test(s.title)),
+    `Expected specific GTA 6 headline, got: ${state.suggestions.map((s) => s.title).join(' | ')}`
+  );
+  assert.ok(
+    state.suggestions.every(
+      (s) =>
+        !/em poucos segundos, o rumo mudou/i.test(s.title) &&
+        !/dentro de momento/i.test(s.title) &&
+        !/momento chave/i.test(s.title)
+    ),
+    'Should never emit generic Momento filler templates'
+  );
+});
+
+test('generateTitlesForClip blocks "Em poucos segundos, o rumo mudou dentro de Momento" even with zero transcript and generic project name', async () => {
+  const { groundedFallbackTitleProvider } = await import('./TitleGeneratorService.ts');
+  const genericProvider: TitleGenerationProvider = {
+    id: 'mock-cliche',
+    label: 'Mock Cliché',
+    isAvailable: () => true,
+    async generateCandidates() {
+      return [
+        { title: 'Em poucos segundos, o rumo mudou dentro de Momento', style: 'storytelling' },
+        { title: 'Momento chave (00:40)', style: 'direct' },
+        { title: 'Isso em Momento foi habilidade ou pura sorte?', style: 'controversial' },
+      ];
+    },
+  };
+
+  const state = await generateTitlesForClip({
+    clip: makeBaseClip({ title: 'Destaque de Áudio 1', reason: 'Selecionado automaticamente por picos de energia e dinâmica do áudio' }),
+    segments: [],
+    media: { ...sampleMedia, originalFilename: 'clip_1080p.mp4' },
+    project: { ...sampleProject, name: 'Projeto 1' },
+    providers: [genericProvider, groundedFallbackTitleProvider],
+  });
+
+  assert.ok(state.suggestions.length >= 5);
+  for (const s of state.suggestions) {
+    assert.ok(!/em poucos segundos, o rumo mudou/i.test(s.title));
+    assert.ok(!/dentro de momento/i.test(s.title));
+    assert.ok(!/momento chave/i.test(s.title));
+    assert.ok(!/habilidade ou pura sorte/i.test(s.title));
+  }
+});
+
+test('resolveTitleProviderChain prioritizes gemini before local providers and GamingMetadataGenerator emits grounded titles', async () => {
+  const { resolveTitleProviderChain } = await import('./TitleGeneratorService.ts');
+  const { generateGamingMetadata } = await import('../gaming/GamingMetadataGenerator.ts');
+
+  const prevPref = process.env.TITLE_AI_PROVIDER;
+  delete process.env.TITLE_AI_PROVIDER;
+  try {
+    const chain = resolveTitleProviderChain();
+    assert.equal(chain[0].id, 'gemini');
+  } finally {
+    if (prevPref !== undefined) process.env.TITLE_AI_PROVIDER = prevPref;
+  }
+
+  const gamingMeta = await generateGamingMetadata(
+    {
+      start: 10,
+      end: 35,
+      peakTime: 22,
+      category: 'interesting',
+      viralityScore: 86,
+      viralityTier: 'alto',
+      audioPeakDb: -16,
+      visualMotionScore: 42,
+      facecamReactionScore: 55,
+      excerpt: 'nenhum jogo está salvo, incluindo o gta 6',
+      signalsSummary: ['pico vocal', 'reação facecam'],
+    },
+    0,
+    'gameplay_with_facecam',
+    {
+      media: { ...sampleMedia, originalFilename: 'live_gta6.mp4' },
+      project: { ...sampleProject, name: 'Análise GTA 6' },
+      allTranscriptSegments: [
+        { id: 'g1', start: 10, end: 35, text: 'nenhum jogo está salvo, incluindo o gta 6', words: [] },
+      ],
+      absStart: 10,
+      absEnd: 35,
+    }
+  );
+
+  assert.ok(/GTA 6/i.test(gamingMeta.title), `Expected GTA 6 in gaming title, got: ${gamingMeta.title}`);
+  assert.ok(gamingMeta.titleGenerator && gamingMeta.titleGenerator.suggestions.length >= 5);
+});
+

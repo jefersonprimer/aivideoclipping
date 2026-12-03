@@ -6,6 +6,8 @@ import type {
   FramingMode,
   LongVideoClipMetadata,
   LongVideoConfig,
+  MediaFile,
+  Project,
   SmartCropMode,
   SmartLayoutConfig,
   SplitScreenConfig,
@@ -51,6 +53,8 @@ export async function generateLongVideoCandidates(params: {
   aiLayouts?: AiAvailableLayoutId[];
   fitCropRatio?: FitLayoutCropRatio;
   momentsPrompt?: string;
+  media?: MediaFile | null;
+  project?: Project | null;
   config: LongVideoConfig;
 }): Promise<{
   analysis: MultimodalLongVideoAnalysis;
@@ -97,6 +101,9 @@ export async function generateLongVideoCandidates(params: {
       absStart,
       absEnd,
       allTranscriptSegments: params.allTranscriptSegments,
+      media: params.media,
+      project: params.project,
+      mediaPath: params.mediaPath,
     });
 
     const cropPlan = await resolveSmartCropPlanWithAnalysis({

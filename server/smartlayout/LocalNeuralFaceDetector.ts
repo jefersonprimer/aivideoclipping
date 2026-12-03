@@ -232,6 +232,46 @@ function unpadFaceBox(
   };
 }
 
+async function extractSquarePaddedRgbRegionFrame(
+  mediaPath: string,
+  timestampSec: number,
+  region: { x: number; y: number; width: number; height: number }
+): Promise<Buffer | null> {
+  const safeT = Math.max(0, Number(timestampSec.toFixed(3)));
+  const rx = clamp01(region.x);
+  const ry = clamp01(region.y);
+  const rw = Math.max(0.08, Math.min(1 - rx, region.width));
+  const rh = Math.max(0.08, Math.min(1 - ry, region.height));
+  const vf = `crop=iw*${rw.toFixed(4)}:ih*${rh.toFixed(4)}:iw*${rx.toFixed(4)}:ih*${ry.toFixed(4)},scale=${MODEL_INPUT_SIZE}:${MODEL_INPUT_SIZE}:force_original_aspect_ratio=decrease,pad=${MODEL_INPUT_SIZE}:${MODEL_INPUT_SIZE}:(ow-iw)/2:(oh-ih)/2:black,format=rgb24`;
+  const args = [
+    '-v',
+    'error',
+    '-ss',
+    String(safeT),
+    '-i',
+    mediaPath,
+    '-an',
+    '-frames:v',
+    '1',
+    '-vf',
+    vf,
+    '-f',
+    'rawvideo',
+    '-',
+  ];
+  try {
+    const { stdout } = await execFileAsync(FFMPEG_PATH, args, {
+      encoding: 'buffer',
+      maxBuffer: MODEL_INPUT_SIZE * MODEL_INPUT_SIZE * 4,
+    });
+    const expected = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE * 3;
+    if (!Buffer.isBuffer(stdout) || stdout.length < expected) return null;
+    return stdout.subarray(0, expected);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Runs local BlazeFace neural face detection on sampled video timestamps.
  * Distinguishes true human faces (with eyes/nose/mouth geometry) from hands, sofas, lamps, and backgrounds.
@@ -275,6 +315,86 @@ export async function detectNeuralFacesOnVideoFrames(params: {
           if (!f.boxRaw || score < 0.42) continue;
           const mapped = unpadFaceBox(f.boxRaw, score, srcAspect, f.annotations);
           if (mapped) faces.push(mapped);
+        }
+        out.push({ t: item.t, faces });
+      } finally {
+        tensor.dispose();
+      }
+    }
+
+    return out;
+  };
+
+  const chained = detectQueue.then(runTask, runTask);
+  detectQueue = chained.catch(() => undefined);
+  return chained;
+}
+
+/**
+ * Runs zoomed-in BlazeFace detection strictly inside a candidate corner/inset PIP region
+ * so small 1-2 host faces inside a screenshare overlay are resolved cleanly and mapped back to [0..1] full frame.
+ */
+export async function detectNeuralFacesInRegionOnVideoFrames(params: {
+  mediaPath: string;
+  timestamps: number[];
+  region: { x: number; y: number; width: number; height: number };
+  srcWidth?: number;
+  srcHeight?: number;
+}): Promise<NeuralFrameDetection[]> {
+  const { mediaPath, timestamps, region, srcWidth = 1920, srcHeight = 1080 } = params;
+  if (!timestamps.length) return [];
+
+  const rx = clamp01(region.x);
+  const ry = clamp01(region.y);
+  const rw = Math.max(0.08, Math.min(1 - rx, region.width));
+  const rh = Math.max(0.08, Math.min(1 - ry, region.height));
+  const cropAspect = Math.max(
+    0.25,
+    Math.min(4, (rw * Math.max(1, srcWidth || 1920)) / Math.max(1, rh * Math.max(1, srcHeight || 1080)))
+  );
+
+  const extracted = await Promise.all(
+    timestamps.map(async (t) => ({
+      t,
+      rgb: await extractSquarePaddedRgbRegionFrame(mediaPath, t, { x: rx, y: ry, width: rw, height: rh }),
+    }))
+  );
+
+  const validFrames = extracted.filter((e): e is { t: number; rgb: Buffer } => Boolean(e.rgb));
+  if (!validFrames.length) return [];
+
+  const runTask = async (): Promise<NeuralFrameDetection[]> => {
+    const human = await getHumanDetector();
+    const out: NeuralFrameDetection[] = [];
+
+    for (const item of validFrames) {
+      const tensor = human.tf.tensor3d(
+        new Uint8Array(item.rgb),
+        [MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3],
+        'int32'
+      );
+      try {
+        const res = await human.detect(tensor);
+        const faces: NeuralDetectedFace[] = [];
+        for (const f of res.face ?? []) {
+          const score = f.score ?? f.boxScore ?? 0;
+          if (!f.boxRaw || score < 0.42) continue;
+          const local = unpadFaceBox(f.boxRaw, score, cropAspect, f.annotations);
+          if (!local) continue;
+          faces.push({
+            xmin: Number((rx + local.xmin * rw).toFixed(4)),
+            ymin: Number((ry + local.ymin * rh).toFixed(4)),
+            xmax: Number((rx + local.xmax * rw).toFixed(4)),
+            ymax: Number((ry + local.ymax * rh).toFixed(4)),
+            cx: Number((rx + local.cx * rw).toFixed(4)),
+            cy: Number((ry + local.cy * rh).toFixed(4)),
+            width: Number((local.width * rw).toFixed(4)),
+            height: Number((local.height * rh).toFixed(4)),
+            score: local.score,
+            ...(typeof local.eyeLineY === 'number'
+              ? { eyeLineY: Number((ry + local.eyeLineY * rh).toFixed(4)) }
+              : {}),
+          });
         }
         out.push({ t: item.t, faces });
       } finally {

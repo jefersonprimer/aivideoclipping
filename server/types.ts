@@ -187,6 +187,7 @@ export interface SmartLayoutInterval {
   visibleFaceCount?: number;
   activeSpeakerCount?: number;
   fitsVerticalSafe?: boolean;
+  contentFitContain?: boolean;
   locked?: boolean;
   decisionStatus?: 'suggested' | 'accepted' | 'modified' | 'repaired';
   validation?: SmartLayoutValidationReport;

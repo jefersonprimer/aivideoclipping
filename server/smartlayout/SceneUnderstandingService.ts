@@ -323,6 +323,7 @@ export function evaluateObjectDemoSignal(params: ObjectDemoCheckParams): {
  */
 export function classifyWindowScene(params: {
   hasWebcam: boolean;
+  hasWideScreenshare?: boolean;
   visibleFaceCount: number;
   activeRelevantCount?: number;
   activeSpeakerIds: string[];
@@ -336,6 +337,7 @@ export function classifyWindowScene(params: {
 }): SmartLayoutSceneClass {
   const {
     hasWebcam,
+    hasWideScreenshare,
     visibleFaceCount,
     activeRelevantCount,
     activeSpeakerIds,
@@ -349,7 +351,7 @@ export function classifyWindowScene(params: {
   } = params;
 
   if (hasWebcam) {
-    return 'F_gameplay_facecam';
+    return hasWideScreenshare ? 'E_speaker_screenshare' : 'F_gameplay_facecam';
   }
 
   if (visibleFaceCount === 0) {

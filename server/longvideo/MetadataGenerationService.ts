@@ -99,6 +99,7 @@ export async function generateLongVideoMetadata(params: {
   allTranscriptSegments?: TranscriptSegment[];
   media?: MediaFile | null;
   project?: Project | null;
+  mediaPath?: string;
 }): Promise<GeneratedLongVideoMetadata> {
   const {
     clip,
@@ -112,6 +113,7 @@ export async function generateLongVideoMetadata(params: {
     allTranscriptSegments = [],
     media = null,
     project = null,
+    mediaPath,
   } = params;
   const catLabel = LONG_VIDEO_CATEGORY_LABELS[clip.category];
   const timeTag = formatSecLabel(clip.peakTime);
@@ -202,13 +204,20 @@ export async function generateLongVideoMetadata(params: {
     segments: segmentsToAnalyze,
     media,
     project,
+    mediaPath,
+    hasAudio: media?.hasAudio,
     mode: 'balanced',
     count: generateTitles ? 7 : 5,
     attemptSeed: variationSeed,
   });
 
   const titleSuggestions = titleGenerator.suggestions.map((s) => s.title);
-  const topTitle = titleSuggestions[0] || `Momento chave (${timeTag})`;
+  const excerptFallback = clip.excerpt
+    ? clip.excerpt.replace(/\s+/g, ' ').trim().slice(0, 64)
+    : keywords[0]
+      ? `${keywords[0]} em foco`
+      : `Virada visual (${timeTag})`;
+  const topTitle = titleSuggestions[0] || excerptFallback;
 
   return {
     title: topTitle,
@@ -228,6 +237,7 @@ export async function regenerateTitlesForClipData(params: {
   segments: TranscriptSegment[];
   media?: MediaFile | null;
   project?: Project | null;
+  mediaPath?: string;
   mode?: 'balanced' | 'shorter' | 'creative' | 'direct';
   count?: number;
   attemptSeed?: number;
@@ -238,6 +248,8 @@ export async function regenerateTitlesForClipData(params: {
     segments: params.segments,
     media: params.media,
     project: params.project,
+    mediaPath: params.mediaPath,
+    hasAudio: params.media?.hasAudio,
     mode: params.mode ?? 'balanced',
     count: params.count ?? 7,
     attemptSeed: params.attemptSeed,

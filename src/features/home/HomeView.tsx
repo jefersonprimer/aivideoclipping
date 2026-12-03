@@ -133,15 +133,7 @@ export function HomeView({
 
           {/* Secondary workspace links — unboxed typography */}
           <div className="mt-7 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs font-medium text-zinc-400">
-            <button
-              type="button"
-              onClick={onNewProject}
-              className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Criar projeto com configurações avançadas</span>
-            </button>
-
+         
             {projectsCount > 0 && (
               <>
                 <span aria-hidden="true" className="text-zinc-700">
