@@ -8,12 +8,19 @@ interface GetStartedSectionProps {
   ) => Promise<void>;
   onQuickImportUrl: (url: string) => Promise<void>;
   onQuickCreateDemo: () => Promise<void>;
+  onQuickManualFile?: (
+    file: File,
+    onProgress: (pct: number) => void
+  ) => Promise<void>;
+  onQuickManualUrl?: (url: string) => Promise<void>;
 }
 
 export function GetStartedSection({
   onQuickImportFile,
   onQuickImportUrl,
   onQuickCreateDemo,
+  onQuickManualFile,
+  onQuickManualUrl,
 }: GetStartedSectionProps) {
   return (
     <section
@@ -33,7 +40,7 @@ export function GetStartedSection({
           Get started with AI Video Clipper
         </h2>
         <p className="mt-4 max-w-xl text-sm sm:text-base leading-relaxed text-zinc-400 [text-wrap:balance]">
-          Cole um link de vídeo ou envie seu arquivo para gerar cortes automáticos com legendas e dublagem.
+          Cole um link de vídeo ou envie seu arquivo para gerar cortes automáticos com IA ou abrir direto no editor manual.
         </p>
 
         <div className="mt-9 w-full">
@@ -41,6 +48,8 @@ export function GetStartedSection({
             onQuickImportFile={onQuickImportFile}
             onQuickImportUrl={onQuickImportUrl}
             onQuickCreateDemo={onQuickCreateDemo}
+            onQuickManualFile={onQuickManualFile}
+            onQuickManualUrl={onQuickManualUrl}
           />
         </div>
       </div>

@@ -21,12 +21,17 @@ import type {
   FitLayoutCropRatio,
   FramingMode,
   MotionGraphicsConfig,
+  PipOverlayConfig,
   SplitScreenConfig,
   SmartLayoutConfig,
   SubtitlePosition,
   SubtitleStyle,
   TranscriptSegment,
 } from './types.ts';
+import {
+  buildFfmpegPipOverlayPlan,
+  type PipFfmpegOverlayPlan,
+} from './pipOverlay.ts';
 import {
   buildAutoSfxFilterGraph,
   resolveEffectiveAutoSfxEvents,
@@ -578,6 +583,66 @@ export interface RenderClipParams {
   dubIsPreMixed?: boolean;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
+  pipOverlay?: PipOverlayConfig;
+  pipVideoPath?: string;
+  pipOverlayCacheDir?: string;
+  pipSrcWidth?: number;
+  pipSrcHeight?: number;
+  pipHasAudio?: boolean;
+}
+
+function applyPipAudioMixToAudioPlan(
+  audioPlan: {
+    extraInputArgs: string[];
+    extraInputCount: number;
+    extraFilterGraph: string[];
+    audioOutputArgs: string[];
+  },
+  pipPlan: PipFfmpegOverlayPlan,
+  pipOverlay?: PipOverlayConfig
+): void {
+  if (
+    !pipPlan.applied ||
+    !pipOverlay ||
+    pipOverlay.muted ||
+    !pipPlan.pipHasAudio ||
+    pipPlan.pipAudioInputIndex === undefined
+  ) {
+    return;
+  }
+
+  const safeDur = Math.max(0.5, pipPlan.pipDurationSec ?? 30).toFixed(3);
+  const vol = Math.max(0, Math.min(1, pipOverlay.volume ?? 0.8)).toFixed(2);
+  const pipAudioIn = `[${pipPlan.pipAudioInputIndex}:a]atrim=duration=${safeDur},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol}`;
+
+  if (audioPlan.audioOutputArgs[0] === '-an') {
+    audioPlan.extraFilterGraph.push(`${pipAudioIn}[aout_pip]`);
+    audioPlan.audioOutputArgs = ['-map', '[aout_pip]', '-c:a', 'aac', '-b:a', '128k', '-shortest'];
+    return;
+  }
+
+  const mapIdx = audioPlan.audioOutputArgs.indexOf('-map');
+  const mappedLabel = mapIdx >= 0 ? audioPlan.audioOutputArgs[mapIdx + 1] : '';
+
+  if (mappedLabel === '[aout]') {
+    audioPlan.extraFilterGraph.push(
+      `[aout]aresample=44100,aformat=channel_layouts=stereo[a_main_pip]`,
+      `${pipAudioIn}[a_pip_src]`,
+      `[a_main_pip][a_pip_src]amix=inputs=2:duration=first:normalize=0[aout_pip]`
+    );
+    audioPlan.audioOutputArgs = ['-map', '[aout_pip]', '-c:a', 'aac', '-b:a', '128k', '-shortest'];
+    return;
+  }
+
+  const afIdx = audioPlan.audioOutputArgs.indexOf('-af');
+  const afFilter = afIdx >= 0 ? audioPlan.audioOutputArgs[afIdx + 1] : '';
+  const mainPrefix = afFilter ? `[0:a]${afFilter},` : '[0:a]';
+  audioPlan.extraFilterGraph.push(
+    `${mainPrefix}aresample=44100,aformat=channel_layouts=stereo[a_main_pip]`,
+    `${pipAudioIn}[a_pip_src]`,
+    `[a_main_pip][a_pip_src]amix=inputs=2:duration=first:normalize=0[aout_pip]`
+  );
+  audioPlan.audioOutputArgs = ['-map', '[aout_pip]', '-c:a', 'aac', '-b:a', '128k', '-shortest'];
 }
 
 function getAudioFilterList(
@@ -1014,11 +1079,41 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
   }
 
   filters.push(`${sceneLabels.join('')}concat=n=${sceneLabels.length}:v=1:a=0[vadapt]`);
+  const audioPlan = await buildAudioGraphAndArgs(
+    hasAudio,
+    params.enhancements,
+    params.dubAudioPath,
+    params.speechCleanup,
+    aSourceLabel,
+    params.enhancedAudioPath,
+    {
+      autoSfx: params.autoSfx,
+      clipDurationSec: effectiveDuration,
+      keptIntervals,
+      dubIsPreMixed: params.dubIsPreMixed,
+    }
+  );
+  const pipPlan = await buildFfmpegPipOverlayPlan({
+    pip: params.pipOverlay,
+    pipVideoAbsPath: params.pipVideoPath,
+    pipSrcWidth: params.pipSrcWidth,
+    pipSrcHeight: params.pipSrcHeight,
+    pipHasAudio: params.pipHasAudio,
+    cacheDir: params.pipOverlayCacheDir ?? path.join(path.dirname(outClipPath), '.pip_cache'),
+    inVideoLabel: '[vadapt]',
+    outVideoLabel: '[vadapt_pip]',
+    outWidth: 1080,
+    outHeight: 1920,
+    clipDurationSec: effectiveDuration,
+    firstInputIndex: 1 + audioPlan.extraInputCount,
+  });
+  filters.push(...pipPlan.filterChain);
+
   const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
   const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
   filters.push(
     ...buildPostVideoEffectsChain(
-      '[vadapt]',
+      pipPlan.outLabel,
       postOutLabel,
       1080,
       1920,
@@ -1042,32 +1137,20 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       }
     )
   );
-  const audioPlan = await buildAudioGraphAndArgs(
-    hasAudio,
-    params.enhancements,
-    params.dubAudioPath,
-    params.speechCleanup,
-    aSourceLabel,
-    params.enhancedAudioPath,
-    {
-      autoSfx: params.autoSfx,
-      clipDurationSec: effectiveDuration,
-      keptIntervals,
-      dubIsPreMixed: params.dubIsPreMixed,
-    }
-  );
   const emojiPlan = await buildFfmpegEmojiOverlayPlan({
     placements: params.emojiOverlays ?? [],
     inVideoLabel: postOutLabel,
     outVideoLabel: '[vout]',
-    firstInputIndex: 1 + audioPlan.extraInputCount,
+    firstInputIndex: 1 + audioPlan.extraInputCount + pipPlan.inputCount,
   });
+  applyPipAudioMixToAudioPlan(audioPlan, pipPlan, params.pipOverlay);
   filters.push(...emojiPlan.filterChain);
   filters.push(...audioPlan.extraFilterGraph);
   const finalVideoMap = emojiPlan.finalLabel;
   const args = [
     '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
     ...audioPlan.extraInputArgs,
+    ...pipPlan.inputArgs,
     ...emojiPlan.inputArgs,
     '-filter_complex', filters.join(';'), '-map', finalVideoMap,
     ...audioPlan.audioOutputArgs,
@@ -1138,6 +1221,25 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
   let renderedOutW = getTargetDimensions(aspectRatio).width;
   let renderedOutH = getTargetDimensions(aspectRatio).height;
 
+  let pipSrcWidth = params.pipOverlay?.srcWidth;
+  let pipSrcHeight = params.pipOverlay?.srcHeight;
+  let pipHasAudio = params.pipOverlay?.hasAudio;
+  if (
+    params.pipOverlay?.enabled &&
+    params.pipVideoPath &&
+    fs.existsSync(params.pipVideoPath) &&
+    (!pipSrcWidth || !pipSrcHeight || pipHasAudio === undefined)
+  ) {
+    const pipProbe = await probeVideo(params.pipVideoPath).catch(() => undefined);
+    if (pipProbe) {
+      pipSrcWidth = pipProbe.width;
+      pipSrcHeight = pipProbe.height;
+      pipHasAudio = pipProbe.hasAudio;
+    }
+  }
+  const pipCacheDir =
+    params.pipOverlayCacheDir ?? path.join(path.dirname(outClipPath), '.pip_cache');
+
   if (framingMode === 'smart_layout' && params.smartLayout?.enabled !== false) {
     const baseConfig = params.smartLayout;
     if (!baseConfig?.intervals.length) {
@@ -1164,22 +1266,6 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     renderedOutW = graph.outWidth;
     renderedOutH = graph.outHeight;
     const filters: string[] = [...graph.filters];
-    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
-    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
-    filters.push(
-      ...buildPostVideoEffectsChain(
-        graph.outLabel,
-        postOutLabel,
-        renderedOutW,
-        renderedOutH,
-        effectiveDuration,
-        assPath,
-        hasSubtitles,
-        enhancements,
-        { ...hookCtx, aspectRatio: effectiveAspect },
-        { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode: 'smart_layout' }
-      )
-    );
     const audioPlan = await buildAudioGraphAndArgs(
       hasAudio,
       enhancements,
@@ -1194,17 +1280,51 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         dubIsPreMixed: params.dubIsPreMixed,
       }
     );
+    const pipPlan = await buildFfmpegPipOverlayPlan({
+      pip: params.pipOverlay,
+      pipVideoAbsPath: params.pipVideoPath,
+      pipSrcWidth,
+      pipSrcHeight,
+      pipHasAudio,
+      cacheDir: pipCacheDir,
+      inVideoLabel: graph.outLabel,
+      outVideoLabel: '[vsmart_pip]',
+      outWidth: renderedOutW,
+      outHeight: renderedOutH,
+      clipDurationSec: effectiveDuration,
+      firstInputIndex: 1 + audioPlan.extraInputCount,
+    });
+    filters.push(...pipPlan.filterChain);
+
+    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
+    filters.push(
+      ...buildPostVideoEffectsChain(
+        pipPlan.outLabel,
+        postOutLabel,
+        renderedOutW,
+        renderedOutH,
+        effectiveDuration,
+        assPath,
+        hasSubtitles,
+        enhancements,
+        { ...hookCtx, aspectRatio: effectiveAspect },
+        { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode: 'smart_layout' }
+      )
+    );
     const emojiPlan = await buildFfmpegEmojiOverlayPlan({
       placements: params.emojiOverlays ?? [],
       inVideoLabel: postOutLabel,
       outVideoLabel: '[vout]',
-      firstInputIndex: 1 + audioPlan.extraInputCount,
+      firstInputIndex: 1 + audioPlan.extraInputCount + pipPlan.inputCount,
     });
+    applyPipAudioMixToAudioPlan(audioPlan, pipPlan, params.pipOverlay);
     filters.push(...emojiPlan.filterChain);
     filters.push(...audioPlan.extraFilterGraph);
     const args = [
       '-y', '-ss', String(Math.max(0, startTime)), '-t', String(sourceDuration), '-i', originalPath,
       ...audioPlan.extraInputArgs,
+      ...pipPlan.inputArgs,
       ...emojiPlan.inputArgs,
       '-filter_complex', filters.join(';'), '-map', emojiPlan.finalLabel,
       ...audioPlan.audioOutputArgs,
@@ -1215,7 +1335,14 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     renderedOutW = 1080;
     renderedOutH = 1920;
     if (params.adaptiveFraming) {
-      await renderAdaptiveSpeakerVideo({ ...params, adaptiveFraming: params.adaptiveFraming, speechKeptIntervals: keptIntervals });
+      await renderAdaptiveSpeakerVideo({
+        ...params,
+        adaptiveFraming: params.adaptiveFraming,
+        speechKeptIntervals: keptIntervals,
+        pipSrcWidth,
+        pipSrcHeight,
+        pipHasAudio,
+      });
     } else {
       const config = splitScreen ?? createDefaultSplitScreenConfig();
       const topPerson = config.swapPositions ? config.bottom : config.top;
@@ -1240,20 +1367,36 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           dubIsPreMixed: params.dubIsPreMixed,
         }
       );
+      const pipPlan = await buildFfmpegPipOverlayPlan({
+        pip: params.pipOverlay,
+        pipVideoAbsPath: params.pipVideoPath,
+        pipSrcWidth,
+        pipSrcHeight,
+        pipHasAudio,
+        cacheDir: pipCacheDir,
+        inVideoLabel: '[vstack]',
+        outVideoLabel: '[vstack_pip]',
+        outWidth: 1080,
+        outHeight: 1920,
+        clipDurationSec: effectiveDuration,
+        firstInputIndex: 1 + audioPlan.extraInputCount,
+      });
       const emojiPlan = await buildFfmpegEmojiOverlayPlan({
         placements: params.emojiOverlays ?? [],
         inVideoLabel: postOutLabel,
         outVideoLabel: '[vout]',
-        firstInputIndex: 1 + audioPlan.extraInputCount,
+        firstInputIndex: 1 + audioPlan.extraInputCount + pipPlan.inputCount,
       });
+      applyPipAudioMixToAudioPlan(audioPlan, pipPlan, params.pipOverlay);
       const filterComplex = [
         ...cutPlan.filters,
         `${vSourceLabel}split=2[s_top][s_bot]`,
         `[s_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vtop]`,
         `[s_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=1080:960:flags=lanczos,setsar=1[vbot]`,
         `[vtop][vbot]vstack=inputs=2,setsar=1[vstack]`,
+        ...pipPlan.filterChain,
         ...buildPostVideoEffectsChain(
-          '[vstack]',
+          pipPlan.outLabel,
           postOutLabel,
           1080,
           1920,
@@ -1277,6 +1420,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         '-i',
         originalPath,
         ...audioPlan.extraInputArgs,
+        ...pipPlan.inputArgs,
         ...emojiPlan.inputArgs,
         '-filter_complex',
         filterComplex,
@@ -1372,20 +1516,6 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       ];
     }
 
-    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
-    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
-    const postEffects = buildPostVideoEffectsChain(
-      '[vbase]',
-      postOutLabel,
-      outW,
-      outH,
-      effectiveDuration,
-      assPath,
-      hasSubtitles,
-      enhancements,
-      hookCtx,
-      { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode }
-    );
     const audioPlan = await buildAudioGraphAndArgs(
       hasAudio,
       enhancements,
@@ -1400,12 +1530,41 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         dubIsPreMixed: params.dubIsPreMixed,
       }
     );
+    const pipPlan = await buildFfmpegPipOverlayPlan({
+      pip: params.pipOverlay,
+      pipVideoAbsPath: params.pipVideoPath,
+      pipSrcWidth,
+      pipSrcHeight,
+      pipHasAudio,
+      cacheDir: pipCacheDir,
+      inVideoLabel: '[vbase]',
+      outVideoLabel: '[vbase_pip]',
+      outWidth: outW,
+      outHeight: outH,
+      clipDurationSec: effectiveDuration,
+      firstInputIndex: 1 + audioPlan.extraInputCount,
+    });
+    const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
+    const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
+    const postEffects = buildPostVideoEffectsChain(
+      pipPlan.outLabel,
+      postOutLabel,
+      outW,
+      outH,
+      effectiveDuration,
+      assPath,
+      hasSubtitles,
+      enhancements,
+      hookCtx,
+      { autoZoom: params.autoZoom, autoTransitions: params.autoTransitions, autoColor: params.autoColor, keptIntervals, framingMode }
+    );
     const emojiPlan = await buildFfmpegEmojiOverlayPlan({
       placements: params.emojiOverlays ?? [],
       inVideoLabel: postOutLabel,
       outVideoLabel: '[vout]',
-      firstInputIndex: 1 + audioPlan.extraInputCount,
+      firstInputIndex: 1 + audioPlan.extraInputCount + pipPlan.inputCount,
     });
+    applyPipAudioMixToAudioPlan(audioPlan, pipPlan, params.pipOverlay);
 
     const args = [
       '-y',
@@ -1416,9 +1575,10 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       '-i',
       originalPath,
       ...audioPlan.extraInputArgs,
+      ...pipPlan.inputArgs,
       ...emojiPlan.inputArgs,
       '-filter_complex',
-      [...cutPlan.filters, ...baseFilters, ...postEffects, ...emojiPlan.filterChain, ...audioPlan.extraFilterGraph].join(';'),
+      [...cutPlan.filters, ...baseFilters, ...pipPlan.filterChain, ...postEffects, ...emojiPlan.filterChain, ...audioPlan.extraFilterGraph].join(';'),
       '-map',
       emojiPlan.finalLabel,
       ...audioPlan.audioOutputArgs,

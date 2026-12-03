@@ -53,6 +53,7 @@ const STORAGE_CATEGORIES = [
   'music_library',
   'audio_enhanced',
   'broll_assets',
+  'pip_assets',
   'sfx_library',
   'sfx_cache',
   'zoom_cache',

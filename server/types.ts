@@ -1827,6 +1827,33 @@ export interface SplitScreenConfig {
   detectedAt?: string;
 }
 
+export type PipOverlayAspectRatio = 'original' | '16:9' | '9:16' | '1:1' | '4:5';
+
+export interface PipOverlayConfig {
+  enabled: boolean;
+  videoRelativePath?: string;
+  originalFilename?: string;
+  srcWidth?: number;
+  srcHeight?: number;
+  durationSec?: number;
+  hasAudio?: boolean;
+  x: number;
+  y: number;
+  width: number;
+  aspectRatio: PipOverlayAspectRatio;
+  borderRadius: number;
+  borderWidth: number;
+  borderColor: string;
+  opacity: number;
+  loopVideo: boolean;
+  muted: boolean;
+  volume: number;
+  animationEnabled: boolean;
+  cycleDurationSec: number;
+  topY: number;
+  bottomY: number;
+}
+
 export interface SubtitleStyle {
   enabled: boolean;
   presetId: SubtitlePresetId;
@@ -1931,6 +1958,7 @@ export interface Clip {
   captionTranslation?: CaptionTranslationConfig;
   localizedVersions?: Record<string, ClipLocalizedVersion>;
   activeLocalizedLanguage?: string;
+  pipOverlay?: PipOverlayConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;
   relativeVideoPath?: string;

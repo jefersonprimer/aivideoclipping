@@ -28,6 +28,11 @@ interface HomeViewProps {
   ) => Promise<void>;
   onQuickImportUrl: (url: string) => Promise<void>;
   onQuickCreateDemo: () => Promise<void>;
+  onQuickManualFile?: (
+    file: File,
+    onProgress: (pct: number) => void
+  ) => Promise<void>;
+  onQuickManualUrl?: (url: string) => Promise<void>;
 }
 
 const SUPPORTED_LANGUAGES = [
@@ -77,6 +82,8 @@ export function HomeView({
   onQuickImportFile,
   onQuickImportUrl,
   onQuickCreateDemo,
+  onQuickManualFile,
+  onQuickManualUrl,
 }: HomeViewProps) {
   return (
     <div className="min-h-full bg-[#050507] text-zinc-100">
@@ -128,6 +135,8 @@ export function HomeView({
               onQuickImportFile={onQuickImportFile}
               onQuickImportUrl={onQuickImportUrl}
               onQuickCreateDemo={onQuickCreateDemo}
+              onQuickManualFile={onQuickManualFile}
+              onQuickManualUrl={onQuickManualUrl}
             />
           </div>
 
@@ -354,6 +363,8 @@ export function HomeView({
         onQuickImportFile={onQuickImportFile}
         onQuickImportUrl={onQuickImportUrl}
         onQuickCreateDemo={onQuickCreateDemo}
+        onQuickManualFile={onQuickManualFile}
+        onQuickManualUrl={onQuickManualUrl}
       />
 
       <Footer

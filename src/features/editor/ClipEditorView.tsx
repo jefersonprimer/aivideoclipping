@@ -26,6 +26,7 @@ import {
   PanelRightOpen,
   Pause,
   Pencil,
+  PictureInPicture2,
   Play,
   Plus,
   RefreshCw,
@@ -57,6 +58,12 @@ import {
 import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
 import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
 import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
+import { PipOverlayPanel } from './PipOverlayPanel';
+import {
+  computePipBoxLayout,
+  createDefaultClientPipOverlay,
+  resolvePipStreamUrl,
+} from './pipOverlayUtils';
 import { SmartLayoutPanel } from './SmartLayoutPanel';
 import {
   computeCoverCropRect,
@@ -153,6 +160,7 @@ import {
   type MediaFile,
   type MotionGraphicsConfig,
   type MusicLibraryTrack,
+  type PipOverlayConfig,
   type SfxCategory,
   type SmartCropMode,
   type SpeechCleanupConfig,
@@ -502,12 +510,21 @@ export function ClipEditorView({
   const sfxSoloAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleCarouselRef = useRef<HTMLDivElement | null>(null);
   const beforeCompareVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipPreviewContainerRef = useRef<HTMLDivElement | null>(null);
+  const [pipOverlay, setPipOverlay] = useState<PipOverlayConfig>(() =>
+    createDefaultClientPipOverlay()
+  );
+  const [uploadingPip, setUploadingPip] = useState(false);
+  const [pipUploadProgress, setPipUploadProgress] = useState(0);
+  const [pipAnimTimeSec, setPipAnimTimeSec] = useState(0);
 
   // UI state
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<
     | 'trim'
+    | 'pip'
     | 'titles'
     | 'autohook'
     | 'motion'
@@ -706,6 +723,7 @@ export function ClipEditorView({
             targetLanguage: data.clip.enhancements?.captionTranslationLanguage || 'en-US',
           });
       setCaptionTranslation(loadedCaptionTranslation);
+      setPipOverlay(createDefaultClientPipOverlay(data.clip.pipOverlay));
       if (data.clip.talkingEdit) {
         setInspectorTab('talking');
       }
@@ -988,6 +1006,9 @@ export function ClipEditorView({
         if (beforeCompareVideoRef.current) {
           beforeCompareVideoRef.current.currentTime = startTime;
         }
+        if (pipVideoRef.current && pipOverlay.enabled) {
+          pipVideoRef.current.currentTime = 0;
+        }
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = 0;
         }
@@ -1024,6 +1045,32 @@ export function ClipEditorView({
           Math.abs(beforeCompareVideoRef.current.currentTime - video.currentTime) > 0.35
         ) {
           beforeCompareVideoRef.current.currentTime = video.currentTime;
+        }
+        if (
+          pipVideoRef.current &&
+          pipOverlay.enabled &&
+          pipVideoRef.current.readyState >= 1 &&
+          !pipVideoRef.current.seeking
+        ) {
+          const relMain = Math.max(0, video.currentTime - startTime);
+          const pipDur =
+            pipOverlay.durationSec && pipOverlay.durationSec > 0
+              ? pipOverlay.durationSec
+              : pipVideoRef.current.duration || 0;
+          const expectedPip =
+            pipDur > 0
+              ? pipOverlay.loopVideo
+                ? relMain % pipDur
+                : Math.min(relMain, pipDur)
+              : relMain;
+          if (Math.abs(pipVideoRef.current.currentTime - expectedPip) > 0.35) {
+            pipVideoRef.current.currentTime = expectedPip;
+          }
+          if (!video.paused && pipVideoRef.current.paused && (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur)) {
+            void pipVideoRef.current.play().catch(() => undefined);
+          } else if (video.paused && !pipVideoRef.current.paused) {
+            pipVideoRef.current.pause();
+          }
         }
       }
 
@@ -1135,6 +1182,24 @@ export function ClipEditorView({
         sm.currentTime = Math.max(0, video.currentTime - startTime);
         void sm.play().catch(() => undefined);
       }
+      if (pipVideoRef.current && previewMode === 'live' && pipOverlay.enabled) {
+        const relMain = Math.max(0, video.currentTime - startTime);
+        const pipDur =
+          pipOverlay.durationSec && pipOverlay.durationSec > 0
+            ? pipOverlay.durationSec
+            : pipVideoRef.current.duration || 0;
+        if (pipVideoRef.current.readyState >= 1) {
+          pipVideoRef.current.currentTime =
+            pipDur > 0
+              ? pipOverlay.loopVideo
+                ? relMain % pipDur
+                : Math.min(relMain, pipDur)
+              : relMain;
+        }
+        if (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur) {
+          void pipVideoRef.current.play().catch(() => undefined);
+        }
+      }
       const playPromise = video.play();
       if (playPromise) {
         void playPromise.catch((err) => {
@@ -1160,6 +1225,7 @@ export function ClipEditorView({
       da?.pause();
       ea?.pause();
       sm?.pause();
+      pipVideoRef.current?.pause();
     }
   };
 
@@ -1191,6 +1257,19 @@ export function ClipEditorView({
     }
     if (sfxMixAudioRef.current && previewMode === 'live') {
       sfxMixAudioRef.current.currentTime = Math.max(0, clamped - startTime);
+    }
+    if (pipVideoRef.current && previewMode === 'live' && pipOverlay.enabled) {
+      const relMain = Math.max(0, clamped - startTime);
+      const pipDur =
+        pipOverlay.durationSec && pipOverlay.durationSec > 0
+          ? pipOverlay.durationSec
+          : pipVideoRef.current.duration || 0;
+      pipVideoRef.current.currentTime =
+        pipDur > 0
+          ? pipOverlay.loopVideo
+            ? relMain % pipDur
+            : Math.min(relMain, pipDur)
+          : relMain;
     }
   };
 
@@ -1548,8 +1627,14 @@ export function ClipEditorView({
         voiceDubbing,
         captionTranslation,
         talkingEdit: talkingEdit ?? undefined,
+        pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
       });
       setClip(updated);
+      if (updated.pipOverlay) {
+        setPipOverlay(createDefaultClientPipOverlay(updated.pipOverlay));
+      } else if (!pipOverlay.videoRelativePath) {
+        setPipOverlay(createDefaultClientPipOverlay());
+      }
       if (updated.titleGenerator) {
         setTitleGenerator(updated.titleGenerator);
       }
@@ -3220,6 +3305,110 @@ export function ClipEditorView({
 
   const relPlayheadSec = Math.max(0, currentTime - startTime);
 
+  const pipStreamUrl = useMemo(
+    () => resolvePipStreamUrl(pipOverlay, media?.id),
+    [pipOverlay, media?.id]
+  );
+
+  // Sync PiP audio settings with PiP preview video element
+  useEffect(() => {
+    const pv = pipVideoRef.current;
+    if (!pv) return;
+    pv.muted = pipOverlay.muted;
+    pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
+  }, [pipOverlay.muted, pipOverlay.volume, pipStreamUrl, pipOverlay.enabled]);
+
+  // 60fps smooth up/down loop clock during playback
+  useEffect(() => {
+    if (
+      previewMode !== 'live' ||
+      compareView !== 'after' ||
+      !pipOverlay.enabled ||
+      !pipOverlay.animationEnabled ||
+      !pipStreamUrl
+    ) {
+      setPipAnimTimeSec(relPlayheadSec);
+      return;
+    }
+    if (!isPlaying) {
+      setPipAnimTimeSec(relPlayheadSec);
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      const video = videoRef.current;
+      if (video) {
+        setPipAnimTimeSec(Math.max(0, video.currentTime - startTime));
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    isPlaying,
+    previewMode,
+    compareView,
+    pipOverlay.enabled,
+    pipOverlay.animationEnabled,
+    pipStreamUrl,
+    relPlayheadSec,
+    startTime,
+  ]);
+
+  const pipBoxLayout = useMemo(
+    () =>
+      computePipBoxLayout({
+        pip: pipOverlay,
+        aspectRatio,
+        fallbackSrcWidth: media?.width,
+        fallbackSrcHeight: media?.height,
+        relTimeSec: pipOverlay.animationEnabled ? pipAnimTimeSec : relPlayheadSec,
+      }),
+    [pipOverlay, aspectRatio, media?.width, media?.height, pipAnimTimeSec, relPlayheadSec]
+  );
+
+  const handleUploadPipVideo = async (file: File) => {
+    if (!clip) return;
+    setUploadingPip(true);
+    setPipUploadProgress(0);
+    setError(null);
+    try {
+      const res = await api.clips.uploadPipVideo(clip.id, file, (pct) => {
+        setPipUploadProgress(pct);
+      });
+      setClip(res.clip);
+      setPipOverlay(createDefaultClientPipOverlay(res.pipOverlay));
+      setPreviewMode('live');
+      setCompareView('after');
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar vídeo PiP.'
+      );
+    } finally {
+      setUploadingPip(false);
+      setPipUploadProgress(0);
+    }
+  };
+
+  const handleRemovePipVideo = async () => {
+    if (!clip) return;
+    const resetPip = createDefaultClientPipOverlay();
+    setPipOverlay(resetPip);
+    try {
+      const { clip: updated } = await api.clips.update(clip.id, {
+        pipOverlay: null,
+      });
+      setClip(updated);
+      onClipUpdated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao remover vídeo PiP.'
+      );
+    }
+  };
+
   const effectiveAutoColorState = useMemo(
     () => resolveEffectiveClientColorState(autoColor, relPlayheadSec),
     [autoColor, relPlayheadSec]
@@ -3508,6 +3697,12 @@ export function ClipEditorView({
     activeIndicator?: boolean;
   }> = [
     { id: 'trim', label: 'Recorte', icon: Scissors },
+    {
+      id: 'pip',
+      label: 'Vídeo PiP',
+      icon: PictureInPicture2,
+      activeIndicator: Boolean(pipOverlay.enabled && pipOverlay.videoRelativePath),
+    },
     { id: 'titles', label: 'Títulos IA', icon: Pencil, activeIndicator: Boolean(titleGenerator?.suggestions?.length) },
     { id: 'autohook', label: 'Auto Hook', icon: Sparkles, activeIndicator: autoHook.enabled },
     { id: 'subtitles', label: 'Legendas', icon: Captions, activeIndicator: subtitleStyle.enabled },
@@ -4067,6 +4262,28 @@ export function ClipEditorView({
 
             <button
               type="button"
+              onClick={() => openInspectorTool('pip')}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <PictureInPicture2 className="h-3.5 w-3.5 text-zinc-400" />
+              <span>
+                PiP:{' '}
+                <span
+                  className={
+                    pipOverlay.enabled && pipOverlay.videoRelativePath
+                      ? 'text-indigo-300'
+                      : 'text-zinc-400'
+                  }
+                >
+                  {pipOverlay.enabled && pipOverlay.videoRelativePath ? 'ON' : 'OFF'}
+                </span>
+              </span>
+            </button>
+
+            <span className="h-3.5 w-px bg-white/[0.08]" aria-hidden="true" />
+
+            <button
+              type="button"
               onClick={() => openInspectorTool('autocolor')}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-zinc-300 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -4113,6 +4330,7 @@ export function ClipEditorView({
           {/* Aspect Ratio Video Frame */}
           <div className="flex flex-1 min-h-[240px] items-center justify-center p-3 sm:p-5 overflow-hidden">
             <div
+              ref={pipPreviewContainerRef}
               className={`relative overflow-hidden rounded-xl border border-white/[0.12] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)] ${
                 selectingCamera && framingMode === 'smart_layout'
                   ? 'inline-flex items-center justify-center max-w-2xl max-h-full'
@@ -4787,6 +5005,207 @@ export function ClipEditorView({
                   </>
                 )}
 
+              {/* Picture-in-Picture (PiP) Overlay Live Preview */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                compareView === 'after' &&
+                pipOverlay.enabled &&
+                pipStreamUrl && (
+                  <>
+                    {inspectorTab === 'pip' && pipOverlay.animationEnabled && (
+                      <div
+                        className="pointer-events-none absolute z-[17]"
+                        style={{
+                          left: `${pipBoxLayout.leftPct + pipBoxLayout.widthPct / 2}%`,
+                          top: `${pipBoxLayout.topBoundPct}%`,
+                          height: `${Math.max(
+                            4,
+                            pipBoxLayout.bottomBoundPct -
+                              pipBoxLayout.topBoundPct +
+                              pipBoxLayout.heightPct
+                          )}%`,
+                        }}
+                      >
+                        <div className="h-full w-px -translate-x-1/2 border-l border-dashed border-indigo-400/70" />
+                        <span className="absolute top-0 left-2 rounded bg-indigo-950/90 px-1 py-0.5 font-mono text-[9px] text-indigo-200 whitespace-nowrap">
+                          Topo
+                        </span>
+                        <span className="absolute bottom-0 left-2 rounded bg-indigo-950/90 px-1 py-0.5 font-mono text-[9px] text-indigo-200 whitespace-nowrap">
+                          Base ({pipOverlay.cycleDurationSec}s)
+                        </span>
+                      </div>
+                    )}
+
+                    <div
+                      onClick={(e) => {
+                        if (inspectorTab === 'pip') e.stopPropagation();
+                      }}
+                      onPointerDown={(e) => {
+                        if (inspectorTab !== 'pip') return;
+                        e.stopPropagation();
+                        const parentEl = pipPreviewContainerRef.current;
+                        if (!parentEl) return;
+                        const targetEl = e.currentTarget;
+                        targetEl.setPointerCapture?.(e.pointerId);
+                        const rect = parentEl.getBoundingClientRect();
+                        const startClientX = e.clientX;
+                        const startClientY = e.clientY;
+                        const initialX = pipBoxLayout.clampedX;
+                        const initialY = pipBoxLayout.clampedY;
+
+                        const onMove = (moveEvt: PointerEvent) => {
+                          const dxNorm =
+                            (moveEvt.clientX - startClientX) / Math.max(1, rect.width);
+                          const dyNorm =
+                            (moveEvt.clientY - startClientY) / Math.max(1, rect.height);
+                          setPipOverlay((prev) => {
+                            const nextLayout = computePipBoxLayout({
+                              pip: prev,
+                              aspectRatio,
+                              fallbackSrcWidth: media.width,
+                              fallbackSrcHeight: media.height,
+                              relTimeSec: 0,
+                            });
+                            const nextX = Number(
+                              Math.max(
+                                0,
+                                Math.min(nextLayout.maxX, initialX + dxNorm)
+                              ).toFixed(3)
+                            );
+                            const nextY = prev.animationEnabled
+                              ? prev.y
+                              : Number(
+                                  Math.max(
+                                    0,
+                                    Math.min(nextLayout.maxY, initialY + dyNorm)
+                                  ).toFixed(3)
+                                );
+                            return { ...prev, x: nextX, y: nextY };
+                          });
+                        };
+
+                        const onUp = (upEvt: PointerEvent) => {
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          window.removeEventListener('pointercancel', onUp);
+                          try {
+                            if (targetEl.hasPointerCapture(upEvt.pointerId)) {
+                              targetEl.releasePointerCapture(upEvt.pointerId);
+                            }
+                          } catch {
+                            // ignore
+                          }
+                        };
+
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                        window.addEventListener('pointercancel', onUp);
+                      }}
+                      style={{
+                        left: `${pipBoxLayout.leftPct}%`,
+                        top: `${pipBoxLayout.topPct}%`,
+                        width: `${pipBoxLayout.widthPct}%`,
+                        height: `${pipBoxLayout.heightPct}%`,
+                        borderRadius: `${Math.max(0, Math.round(pipOverlay.borderRadius * 0.38))}px`,
+                        border:
+                          pipOverlay.borderWidth > 0
+                            ? `${Math.max(1, Math.round(pipOverlay.borderWidth * 0.45))}px solid ${pipOverlay.borderColor}`
+                            : 'none',
+                        opacity: pipOverlay.opacity,
+                      }}
+                      className={`absolute z-[18] overflow-hidden bg-black shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
+                        inspectorTab === 'pip'
+                          ? 'cursor-grab active:cursor-grabbing ring-2 ring-indigo-400/80'
+                          : 'pointer-events-none'
+                      }`}
+                    >
+                      <video
+                        ref={pipVideoRef}
+                        src={pipStreamUrl}
+                        playsInline
+                        preload="auto"
+                        loop={pipOverlay.loopVideo}
+                        muted={pipOverlay.muted}
+                        onLoadedMetadata={(ev) => {
+                          const pv = ev.currentTarget;
+                          pv.muted = pipOverlay.muted;
+                          pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
+                          const relMain = Math.max(
+                            0,
+                            (videoRef.current?.currentTime ?? currentTime) - startTime
+                          );
+                          const pipDur =
+                            pipOverlay.durationSec && pipOverlay.durationSec > 0
+                              ? pipOverlay.durationSec
+                              : pv.duration || 0;
+                          pv.currentTime =
+                            pipDur > 0
+                              ? pipOverlay.loopVideo
+                                ? relMain % pipDur
+                                : Math.min(relMain, pipDur)
+                              : relMain;
+                          if (videoRef.current && !videoRef.current.paused) {
+                            if (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur) {
+                              void pv.play().catch(() => undefined);
+                            }
+                          }
+                        }}
+                        className="pointer-events-none h-full w-full object-cover"
+                      />
+
+                      {inspectorTab === 'pip' && (
+                        <div
+                          title="Arraste para redimensionar o PiP"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            const parentEl = pipPreviewContainerRef.current;
+                            if (!parentEl) return;
+                            const handleEl = e.currentTarget;
+                            handleEl.setPointerCapture?.(e.pointerId);
+                            const rect = parentEl.getBoundingClientRect();
+                            const startClientX = e.clientX;
+                            const initialWidth = pipOverlay.width;
+
+                            const onMove = (moveEvt: PointerEvent) => {
+                              const dxNorm =
+                                (moveEvt.clientX - startClientX) /
+                                Math.max(1, rect.width);
+                              const nextWidth = Number(
+                                Math.max(
+                                  0.14,
+                                  Math.min(0.85, initialWidth + dxNorm)
+                                ).toFixed(3)
+                              );
+                              setPipOverlay((prev) => ({
+                                ...prev,
+                                width: nextWidth,
+                              }));
+                            };
+
+                            const onUp = (upEvt: PointerEvent) => {
+                              window.removeEventListener('pointermove', onMove);
+                              window.removeEventListener('pointerup', onUp);
+                              window.removeEventListener('pointercancel', onUp);
+                              try {
+                                if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+                                  handleEl.releasePointerCapture(upEvt.pointerId);
+                                }
+                              } catch {
+                                // ignore
+                              }
+                            };
+
+                            window.addEventListener('pointermove', onMove);
+                            window.addEventListener('pointerup', onUp);
+                            window.addEventListener('pointercancel', onUp);
+                          }}
+                          className="absolute right-1 bottom-1 h-3.5 w-3.5 cursor-nwse-resize rounded-sm border border-white bg-indigo-600 shadow"
+                        />
+                      )}
+                    </div>
+                  </>
+                )}
+
               {/* Shared Live Synchronized Subtitle + AI Emoji Preview Overlay (all framing modes) */}
               {!selectingCamera &&
                 previewMode === 'live' &&
@@ -5251,6 +5670,25 @@ export function ClipEditorView({
               />
             )}
 
+            {inspectorTab === 'pip' && (
+              <PipOverlayPanel
+                value={pipOverlay}
+                aspectRatio={aspectRatio}
+                projectMedia={media}
+                uploading={uploadingPip}
+                uploadProgress={pipUploadProgress}
+                saving={saving}
+                onChange={(next) => {
+                  setPipOverlay(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onUploadFile={(file) => void handleUploadPipVideo(file)}
+                onRemoveVideo={() => void handleRemovePipVideo()}
+                onSaveNow={() => void handleSave()}
+              />
+            )}
+
             {inspectorTab === 'trim' && (
               <>
                 <AiTitleGeneratorPanel
@@ -5634,6 +6072,31 @@ export function ClipEditorView({
                       onAnalyzeAndGenerate={handleSuggestSmartLayout}
                     />
                   )}
+                </div>
+
+                <div className="rounded-lg border border-indigo-500/25 bg-[#09090B] p-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                      <PictureInPicture2 className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+                      <span>Vídeo PiP (Sobreposto)</span>
+                    </p>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {pipOverlay.enabled && pipOverlay.videoRelativePath
+                        ? `${pipOverlay.originalFilename || 'Ativo'}${
+                            pipOverlay.animationEnabled
+                              ? ` · Loop ${pipOverlay.cycleDurationSec}s`
+                              : ''
+                          }`
+                        : 'Adicione um vídeo menor com loop de descer e subir'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openInspectorTool('pip')}
+                    className="shrink-0 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                  >
+                    Configurar PiP
+                  </button>
                 </div>
 
                 <div className="rounded-lg border border-zinc-800/80 bg-[#09090B] p-3.5 text-xs text-zinc-400 space-y-2">

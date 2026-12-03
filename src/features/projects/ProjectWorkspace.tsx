@@ -346,6 +346,7 @@ export function ProjectWorkspace({
   const [uploadProgress, setUploadProgress] = useState(0);
   const [importingUrl, setImportingUrl] = useState(false);
   const [creatingDemo, setCreatingDemo] = useState(false);
+  const [openingManualEditor, setOpeningManualEditor] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Recipe / Processing options
@@ -1054,6 +1055,85 @@ export function ProjectWorkspace({
       );
     } finally {
       setCreatingDemo(false);
+    }
+  };
+
+  const handleOpenManualEditor = async () => {
+    if (!media || openingManualEditor || isJobRunning) return;
+    setOpeningManualEditor(true);
+    setError(null);
+    try {
+      const { clip } = await api.projects.createManualClip(projectId, {
+        startTime: sourceStartTime,
+        endTime: sourceEndTime,
+        aspectRatio: effectiveAspectRatio,
+        framingMode: 'center',
+      });
+      onProjectsChanged();
+      onOpenEditor(clip.id);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível abrir o editor manual.'
+      );
+    } finally {
+      setOpeningManualEditor(false);
+    }
+  };
+
+  const handleFileUploadManual = async (file: File) => {
+    setOpeningManualEditor(true);
+    setUploading(true);
+    setUploadProgress(0);
+    setError(null);
+    try {
+      const { media: uploaded } = await api.projects.uploadVideo(
+        projectId,
+        file,
+        setUploadProgress
+      );
+      setMedia(uploaded);
+      const { clip } = await api.projects.createManualClip(projectId, {
+        aspectRatio: effectiveAspectRatio,
+        framingMode: 'center',
+      });
+      onProjectsChanged();
+      onOpenEditor(clip.id);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao enviar vídeo para o editor manual.'
+      );
+    } finally {
+      setUploading(false);
+      setOpeningManualEditor(false);
+    }
+  };
+
+  const handleImportUrlManual = async (url: string) => {
+    setOpeningManualEditor(true);
+    setImportingUrl(true);
+    setError(null);
+    try {
+      const { media: imported } = await api.projects.importUrl(projectId, url);
+      setMedia(imported);
+      const { clip } = await api.projects.createManualClip(projectId, {
+        aspectRatio: effectiveAspectRatio,
+        framingMode: 'center',
+      });
+      onProjectsChanged();
+      onOpenEditor(clip.id);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao importar vídeo para o editor manual.'
+      );
+    } finally {
+      setImportingUrl(false);
+      setOpeningManualEditor(false);
     }
   };
 
@@ -1937,9 +2017,12 @@ export function ProjectWorkspace({
           uploadProgress={uploadProgress}
           importingUrl={importingUrl}
           creatingDemo={creatingDemo}
+          manualBusy={openingManualEditor}
           onSelectFile={(file) => void handleFileUpload(file)}
           onImportUrl={(url) => void handleImportUrl(url)}
           onCreateDemo={() => void handleCreateDemoVideo()}
+          onSelectFileManual={(file) => void handleFileUploadManual(file)}
+          onImportUrlManual={(url) => void handleImportUrlManual(url)}
         />
       ) : (
         /* Stage 2: Two-column Recipe & Range configuration + Sticky Summary */
@@ -5005,18 +5088,37 @@ export function ProjectWorkspace({
                     )}
                   </div>
 
-                  <div className="border-t border-zinc-800/80 pt-4 space-y-3">
+                  <div className="border-t border-zinc-800/80 pt-4 space-y-2.5">
                     <button
                       type="button"
                       onClick={handleStartProcessing}
-                      disabled={sourceEndTime - sourceStartTime < 2}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-white px-6 py-3.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                      disabled={openingManualEditor || sourceEndTime - sourceStartTime < 2}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-white px-6 py-3.5 text-sm font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
                       {clips.length > 0 ? 'Reprocessar Cortes' : 'Gerar Cortes'}
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenManualEditor()}
+                      disabled={openingManualEditor || sourceEndTime - sourceStartTime < 0.5}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-zinc-700/80 bg-[#1B1B1F] px-6 py-3 text-sm font-medium text-zinc-100 hover:bg-zinc-800 hover:border-zinc-600 transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                    >
+                      {openingManualEditor ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>Abrindo editor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sliders className="h-4 w-4 text-zinc-300" />
+                          <span>Auto editar</span>
+                        </>
+                      )}
+                    </button>
+
                     <p className="text-center text-[11px] leading-relaxed text-zinc-500">
-                      Os cortes e legendas são processados localmente sem alterar o vídeo original.
+                      Gere cortes com IA acima ou clique em Auto editar para ir direto ao editor manual (sem IA).
                     </p>
                   </div>
                 </>

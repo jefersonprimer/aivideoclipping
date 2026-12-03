@@ -25,6 +25,7 @@ import type {
   AutoBrollMode,
   AutoHookConfig,
   BRollSuggestionMode,
+  Clip,
   ClipTitleGeneratorState,
   ColorEnhancementPreset,
   EnhancementOptions,
@@ -41,6 +42,7 @@ import type {
   LongVideoMomentCategory,
   MediaFile,
   MotionGraphicsConfig,
+  PipOverlayConfig,
   ProcessOptions,
   Project,
   SmartCropMode,
@@ -61,6 +63,7 @@ import type {
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayout.ts';
+import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
 import { resolveDurationWindow } from './server/gaming/GamingClipGenerator.ts';
 import { buildZipBuffer } from './server/gaming/ZipArchive.ts';
 import { resyncSegmentWords } from './server/core/CaptionGenerationService.ts';
@@ -458,6 +461,37 @@ const brollUpload = multer({
       cb(null, true);
     } else {
       cb(new Error('Envie uma imagem (JPG, PNG, WebP) ou vídeo (MP4, MOV, WebM).'));
+    }
+  },
+});
+
+const pipUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const resolvedProjectId = (
+        req as express.Request & { resolvedProjectId?: string }
+      ).resolvedProjectId;
+      if (!resolvedProjectId || !/^[a-zA-Z0-9_-]+$/.test(resolvedProjectId)) {
+        cb(new Error('Projeto do vídeo PiP inválido.'), '');
+        return;
+      }
+      storage.ensureProjectDirs(resolvedProjectId);
+      cb(null, storage.getFilePath(path.join('pip_assets', resolvedProjectId)));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase() || '.mp4';
+      const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+      cb(null, `pip-${Date.now()}${safeExt}`);
+    },
+  }),
+  limits: { fileSize: 1024 * 1024 * 300 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const isVideoMime = file.mimetype.startsWith('video/');
+    if (ALLOWED_VIDEO_EXTENSIONS.has(ext) || isVideoMime) {
+      cb(null, true);
+    } else {
+      cb(new Error('Formato não suportado para PiP. Envie MP4, MOV, WebM ou MKV.'));
     }
   },
 });
@@ -1152,6 +1186,233 @@ async function bootstrap() {
       return;
     }
     res.sendFile(storage.getFilePath(relPath));
+  });
+
+  const pipChunkSessions = new Map<
+    string,
+    {
+      clipId: string;
+      projectId: string;
+      absPath: string;
+      originalFilename: string;
+      mimeType: string;
+      expectedSize: number;
+      writtenBytes: number;
+    }
+  >();
+
+  async function finalizeUploadedPipVideo(
+    clip: Clip,
+    absPath: string,
+    originalFilename: string
+  ) {
+    const state = db.get();
+    const probe = await probeVideo(absPath);
+    const filename = path.basename(absPath);
+    const relativePath = path.join('pip_assets', clip.projectId, filename);
+    const prevPath = clip.pipOverlay?.videoRelativePath;
+
+    clip.pipOverlay = sanitizePipOverlayPatch(
+      {
+        enabled: true,
+        videoRelativePath: relativePath,
+        originalFilename,
+        srcWidth: probe.width,
+        srcHeight: probe.height,
+        durationSec: probe.durationSec,
+        hasAudio: probe.hasAudio,
+      },
+      clip.pipOverlay
+    );
+    clip.updatedAt = new Date().toISOString();
+    db.commit();
+
+    if (
+      prevPath &&
+      prevPath !== relativePath &&
+      prevPath.startsWith(`pip_assets${path.sep}`) &&
+      !state.clips.some((c) => c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath)
+    ) {
+      storage.deleteFile(prevPath);
+    }
+
+    return {
+      clip,
+      pipOverlay: clip.pipOverlay,
+      url: `/api/v1/pip/${clip.projectId}/${filename}`,
+    };
+  }
+
+  app.post('/api/v1/clips/:id/pip/upload/init', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const { filename, mimeType, sizeBytes } = req.body as {
+      filename?: string;
+      mimeType?: string;
+      sizeBytes?: number;
+    };
+
+    const originalFilename = (filename || 'pip.mp4').trim();
+    const ext = path.extname(originalFilename).toLowerCase();
+    const isVideoMime = (mimeType || '').startsWith('video/');
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) && !isVideoMime) {
+      res.status(400).json({
+        error: 'Formato não suportado para PiP. Envie MP4, MOV, WebM ou MKV.',
+      });
+      return;
+    }
+
+    const size = Number(sizeBytes) || 0;
+    if (size <= 0 || size > 1024 * 1024 * 300) {
+      res.status(400).json({
+        error: 'Tamanho de arquivo inválido para PiP (limite máximo de 300 MB).',
+      });
+      return;
+    }
+
+    storage.ensureProjectDirs(clip.projectId);
+    const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+    const uploadId = `pipup-${crypto.randomUUID().slice(0, 12)}`;
+    const absPath = storage.getFilePath(
+      path.join('pip_assets', clip.projectId, `pip-${Date.now()}${safeExt}`)
+    );
+
+    fs.writeFileSync(absPath, Buffer.alloc(0));
+
+    pipChunkSessions.set(uploadId, {
+      clipId: clip.id,
+      projectId: clip.projectId,
+      absPath,
+      originalFilename,
+      mimeType: mimeType || 'video/mp4',
+      expectedSize: size,
+      writtenBytes: 0,
+    });
+
+    res.status(201).json({ uploadId });
+  });
+
+  app.post(
+    '/api/v1/clips/:id/pip/upload/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    async (req, res) => {
+      const uploadId = String(req.query.uploadId || '');
+      const session = pipChunkSessions.get(uploadId);
+      if (!session || session.clipId !== req.params.id) {
+        res.status(404).json({ error: 'Sessão de upload PiP não encontrada.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Bloco binário inválido.' });
+        return;
+      }
+
+      if (session.writtenBytes + req.body.length > 1024 * 1024 * 300) {
+        pipChunkSessions.delete(uploadId);
+        fs.unlink(session.absPath, () => undefined);
+        res.status(413).json({ error: 'Vídeo PiP excede o limite máximo de 300 MB.' });
+        return;
+      }
+
+      try {
+        await fs.promises.appendFile(session.absPath, req.body);
+        session.writtenBytes += req.body.length;
+        res.json({ receivedBytes: req.body.length });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao gravar bloco PiP.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post('/api/v1/clips/:id/pip/upload/complete', async (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const { uploadId } = req.body as { uploadId?: string };
+    const session = uploadId ? pipChunkSessions.get(uploadId) : undefined;
+    if (!session || session.clipId !== clip.id) {
+      res.status(404).json({ error: 'Sessão de upload PiP não encontrada.' });
+      return;
+    }
+    pipChunkSessions.delete(uploadId!);
+
+    try {
+      const result = await finalizeUploadedPipVideo(
+        clip,
+        session.absPath,
+        session.originalFilename
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      fs.unlink(session.absPath, () => undefined);
+      const msg =
+        err instanceof Error ? err.message : 'O arquivo enviado não é um vídeo válido para PiP.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/clips/:id/pip/upload', (req, res) => {
+    const state = db.get();
+    const clip = state.clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+    (req as express.Request & { resolvedProjectId?: string }).resolvedProjectId =
+      clip.projectId;
+
+    pipUpload.single('file')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({ error: uploadErr.message || 'Erro no upload do vídeo PiP.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'Nenhum arquivo de vídeo PiP enviado.' });
+        return;
+      }
+      try {
+        const result = await finalizeUploadedPipVideo(
+          clip,
+          req.file.path,
+          req.file.originalname
+        );
+        res.status(201).json(result);
+      } catch (err) {
+        fs.unlink(req.file.path, () => undefined);
+        const msg =
+          err instanceof Error ? err.message : 'O arquivo enviado não é um vídeo válido para PiP.';
+        res.status(400).json({ error: msg });
+      }
+    });
+  });
+
+  app.get('/api/v1/pip/:projectId/:filename', (req, res) => {
+    const { projectId, filename } = req.params;
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const relPath = path.join('pip_assets', projectId, filename);
+    if (!storage.fileExists(relPath)) {
+      res.status(404).end();
+      return;
+    }
+    streamVideoWithRange(
+      req,
+      res,
+      storage.getFilePath(relPath),
+      undefined,
+      'private, max-age=3600, no-transform'
+    );
   });
 
   // Start processing pipeline
@@ -1929,6 +2190,89 @@ async function bootstrap() {
   });
 
   // Clips endpoints
+  app.post('/api/v1/projects/:id/manual-clip', (req, res) => {
+    const state = db.get();
+    const project = state.projects.find((p) => p.id === req.params.id);
+    if (!project) {
+      res.status(404).json({ error: 'Projeto não encontrado.' });
+      return;
+    }
+
+    const media = state.mediaFiles.find((m) => m.id === project.mediaId) ??
+      state.mediaFiles.find((m) => m.projectId === project.id);
+    if (!media) {
+      res.status(400).json({ error: 'Envie ou importe um vídeo antes de abrir no editor.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      startTime?: number;
+      endTime?: number;
+      aspectRatio?: AspectRatio;
+      framingMode?: FramingMode;
+      title?: string;
+    };
+
+    const maxDur = Math.max(1, media.durationSec || 60);
+    const rawStart = Number(body.startTime);
+    const startTime = Number.isFinite(rawStart)
+      ? Math.max(0, Math.min(Math.max(0, maxDur - 0.5), rawStart))
+      : 0;
+    const rawEnd = Number(body.endTime);
+    const endTime = Number.isFinite(rawEnd)
+      ? Math.max(startTime + 0.5, Math.min(maxDur, rawEnd))
+      : maxDur;
+
+    const allowedRatios = new Set<AspectRatio>(['9:16', '16:9', '1:1', '4:5']);
+    const aspectRatio: AspectRatio =
+      body.aspectRatio && allowedRatios.has(body.aspectRatio)
+        ? body.aspectRatio
+        : state.settings.defaultAspectRatio ?? '9:16';
+
+    const allowedFraming = new Set<FramingMode>(['center', 'manual', 'split_screen', 'smart_layout']);
+    const framingMode: FramingMode =
+      body.framingMode && allowedFraming.has(body.framingMode)
+        ? body.framingMode
+        : 'center';
+
+    const now = new Date().toISOString();
+    const cleanTitle =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : project.name?.trim() || 'Edição manual';
+
+    const clip: Clip = {
+      id: `clip-${crypto.randomUUID().slice(0, 8)}`,
+      projectId: project.id,
+      mediaId: media.id,
+      title: cleanTitle,
+      reason: 'Edição manual (sem IA)',
+      score: 100,
+      startTime: Number(startTime.toFixed(2)),
+      endTime: Number(endTime.toFixed(2)),
+      aspectRatio,
+      framingMode,
+      cropOffsetX: 0.5,
+      smartCropMode: framingMode === 'smart_layout' ? 'smart_dynamic' : 'manual',
+      ...(framingMode === 'smart_layout'
+        ? { smartLayout: createDefaultSmartLayout(endTime - startTime) }
+        : {}),
+      subtitleStyle: {
+        ...DEFAULT_SUBTITLE_STYLE,
+        ...state.settings.defaultSubtitleStyle,
+        enabled: false,
+      },
+      renderStatus: 'idle',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    state.clips.unshift(clip);
+    project.updatedAt = now;
+    db.commit();
+    res.status(201).json({ clip });
+  });
+
   app.get('/api/v1/projects/:id/clips', (req, res) => {
     const clips = db.get().clips.filter((c) => c.projectId === req.params.id);
     res.json({ clips });
@@ -1987,6 +2331,7 @@ async function bootstrap() {
       voiceDubbing?: Partial<VoiceDubbingConfig>;
       captionTranslation?: Partial<CaptionTranslationConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
+      pipOverlay?: Partial<PipOverlayConfig> | null;
     };
 
     const prevStart = clip.startTime;
@@ -2344,6 +2689,37 @@ async function bootstrap() {
         ...clip.subtitleStyle,
         ...body.subtitleStyle,
       };
+    }
+
+    if (body.pipOverlay === null) {
+      const prevPath = clip.pipOverlay?.videoRelativePath;
+      clip.pipOverlay = undefined;
+      if (
+        prevPath &&
+        prevPath.startsWith(`pip_assets${path.sep}`) &&
+        !state.clips.some((c) => c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath)
+      ) {
+        storage.deleteFile(prevPath);
+      }
+    } else if (body.pipOverlay && typeof body.pipOverlay === 'object') {
+      const incoming = { ...body.pipOverlay };
+      if (typeof incoming.videoRelativePath === 'string' && incoming.videoRelativePath.length > 0) {
+        const cleanRel = incoming.videoRelativePath.replace(/^\/+/, '');
+        const allowedSelfMedia = media?.relativePath === cleanRel;
+        const allowedPipAsset =
+          cleanRel.startsWith(`pip_assets${path.sep}${clip.projectId}${path.sep}`) ||
+          cleanRel.startsWith(`pip_assets/${clip.projectId}/`);
+        if (
+          cleanRel.includes('..') ||
+          (!allowedSelfMedia && !allowedPipAsset) ||
+          !storage.fileExists(cleanRel)
+        ) {
+          delete incoming.videoRelativePath;
+        } else {
+          incoming.videoRelativePath = cleanRel;
+        }
+      }
+      clip.pipOverlay = sanitizePipOverlayPatch(incoming, clip.pipOverlay);
     }
 
     if (body.talkingEdit && typeof body.talkingEdit === 'object' && clip.talkingEdit) {

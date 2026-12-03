@@ -288,7 +288,7 @@ export default function App() {
     }
   };
 
-  const handleQuickImportUrl = async (url: string) => {
+  const parseProjectTitleFromUrl = (url: string): string => {
     let projectTitle = 'Vídeo via Link';
     try {
       const parsed = new URL(url);
@@ -301,7 +301,11 @@ export default function App() {
     } catch {
       // Keep fallback title
     }
+    return projectTitle;
+  };
 
+  const handleQuickImportUrl = async (url: string) => {
+    const projectTitle = parseProjectTitleFromUrl(url);
     const { project } = await api.projects.create({
       name: projectTitle,
       language: settings.defaultLanguage,
@@ -310,6 +314,51 @@ export default function App() {
       await api.projects.importUrl(project.id, url);
       await loadProjects();
       navigate({ view: 'project', projectId: project.id });
+    } catch (err) {
+      await api.projects.delete(project.id).catch(() => undefined);
+      throw err;
+    }
+  };
+
+  const handleQuickManualFile = async (
+    file: File,
+    onProgress: (pct: number) => void
+  ) => {
+    const cleanName = file.name.replace(/\.[^/.]+$/, '').slice(0, 80) || 'Edição manual';
+    const { project } = await api.projects.create({
+      name: cleanName,
+      language: settings.defaultLanguage,
+    });
+    try {
+      await api.projects.uploadVideo(project.id, file, onProgress);
+      const { clip } = await api.projects.createManualClip(project.id, {
+        aspectRatio: settings.defaultAspectRatio,
+        framingMode: 'center',
+        title: cleanName,
+      });
+      await loadProjects();
+      navigate({ view: 'editor', clipId: clip.id, projectId: project.id });
+    } catch (err) {
+      await api.projects.delete(project.id).catch(() => undefined);
+      throw err;
+    }
+  };
+
+  const handleQuickManualUrl = async (url: string) => {
+    const projectTitle = parseProjectTitleFromUrl(url);
+    const { project } = await api.projects.create({
+      name: projectTitle,
+      language: settings.defaultLanguage,
+    });
+    try {
+      await api.projects.importUrl(project.id, url);
+      const { clip } = await api.projects.createManualClip(project.id, {
+        aspectRatio: settings.defaultAspectRatio,
+        framingMode: 'center',
+        title: projectTitle,
+      });
+      await loadProjects();
+      navigate({ view: 'editor', clipId: clip.id, projectId: project.id });
     } catch (err) {
       await api.projects.delete(project.id).catch(() => undefined);
       throw err;
@@ -434,6 +483,8 @@ export default function App() {
             onQuickImportFile={handleQuickImportFile}
             onQuickImportUrl={handleQuickImportUrl}
             onQuickCreateDemo={handleQuickCreateDemo}
+            onQuickManualFile={handleQuickManualFile}
+            onQuickManualUrl={handleQuickManualUrl}
           />
         </main>
 

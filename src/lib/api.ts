@@ -43,6 +43,7 @@ import type {
   MotionGraphicsConfig,
   MotionTemplateId,
   MusicLibraryTrack,
+  PipOverlayConfig,
   ProcessingJob,
   Project,
   SfxCategory,
@@ -337,6 +338,23 @@ export const api = {
         method: 'POST',
       });
     },
+    createManualClip: (
+      projectId: string,
+      payload?: {
+        startTime?: number;
+        endTime?: number;
+        aspectRatio?: AspectRatio;
+        framingMode?: FramingMode;
+        title?: string;
+      }
+    ) => {
+      invalidateCachePrefix('/api/v1/projects');
+      return request<{ clip: Clip }>(`/api/v1/projects/${projectId}/manual-clip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      });
+    },
     process: (
       projectId: string,
       payload: {
@@ -528,6 +546,7 @@ export const api = {
         voiceDubbing?: Partial<VoiceDubbingConfig>;
         captionTranslation?: Partial<CaptionTranslationConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
+        pipOverlay?: Partial<PipOverlayConfig> | null;
       }
     ) =>
       request<{ clip: Clip }>(`/api/v1/clips/${id}`, {
@@ -535,6 +554,70 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       }),
+    uploadPipVideo: async (
+      clipId: string,
+      file: File,
+      onProgress?: (percent: number) => void
+    ): Promise<{ clip: Clip; pipOverlay: PipOverlayConfig; url: string }> => {
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      const { uploadId } = await request<{ uploadId: string }>(
+        `/api/v1/clips/${clipId}/pip/upload/init`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            mimeType: file.type || 'video/mp4',
+            sizeBytes: file.size,
+          }),
+        }
+      );
+
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(file.size, offset + CHUNK_SIZE);
+        const blob = file.slice(offset, end);
+
+        const res = await fetchWithRetry(
+          `/api/v1/clips/${clipId}/pip/upload/chunk?uploadId=${encodeURIComponent(uploadId)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: blob,
+          },
+          5
+        );
+
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(
+            errData.error || `Erro ao enviar bloco do vídeo PiP (HTTP ${res.status}).`
+          );
+        }
+
+        offset = end;
+        if (onProgress) {
+          onProgress(Math.min(96, Math.round((offset / Math.max(1, file.size)) * 96)));
+        }
+      }
+
+      const result = await request<{
+        clip: Clip;
+        pipOverlay: PipOverlayConfig;
+        url: string;
+      }>(`/api/v1/clips/${clipId}/pip/upload/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId }),
+      });
+
+      invalidateCachePrefix('/api/v1/projects');
+      invalidateCachePrefix('/api/v1/clips');
+      if (onProgress) onProgress(100);
+      return result;
+    },
     getDownloadUrl: (
       id: string,
       opts?: {

@@ -1762,6 +1762,14 @@ export async function renderClipAsset(
     const clipRelPath = path.join('clips', clip.projectId, `${clip.id}.mp4`);
     const clipAbsPath = storage.getFilePath(clipRelPath);
 
+    const pipVideoPath =
+      clip.pipOverlay?.enabled &&
+      clip.pipOverlay.videoRelativePath &&
+      storage.fileExists(clip.pipOverlay.videoRelativePath)
+        ? storage.getFilePath(clip.pipOverlay.videoRelativePath)
+        : undefined;
+    const pipOverlayCacheDir = storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache'));
+
     await renderClipVideo({
       originalPath,
       outClipPath: clipAbsPath,
@@ -1798,6 +1806,9 @@ export async function renderClipAsset(
       dubIsPreMixed,
       enhancedAudioPath,
       emojiOverlays,
+      pipOverlay: clip.pipOverlay,
+      pipVideoPath,
+      pipOverlayCacheDir,
     });
 
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
@@ -2009,6 +2020,14 @@ export async function renderLocalizedClipVariant(params: {
   );
   await storage.saveBuffer(subRelPath, Buffer.from(assContent, 'utf-8'));
 
+  const pipVideoPath =
+    clip.pipOverlay?.enabled &&
+    clip.pipOverlay.videoRelativePath &&
+    storage.fileExists(clip.pipOverlay.videoRelativePath)
+      ? storage.getFilePath(clip.pipOverlay.videoRelativePath)
+      : undefined;
+  const pipOverlayCacheDir = storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache'));
+
   await renderClipVideo({
     originalPath,
     outClipPath: outAbsPath,
@@ -2046,6 +2065,9 @@ export async function renderLocalizedClipVariant(params: {
     dubIsPreMixed,
     enhancedAudioPath,
     emojiOverlays,
+    pipOverlay: clip.pipOverlay,
+    pipVideoPath,
+    pipOverlayCacheDir,
   });
   return outAbsPath;
 }

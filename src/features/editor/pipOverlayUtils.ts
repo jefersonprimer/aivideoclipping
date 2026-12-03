@@ -1,0 +1,167 @@
+import type {
+  AspectRatio,
+  PipOverlayAspectRatio,
+  PipOverlayConfig,
+} from '../../types/studio';
+
+function clamp(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+export function createDefaultClientPipOverlay(
+  overrides?: Partial<PipOverlayConfig> | null
+): PipOverlayConfig {
+  const topY = clamp(Number(overrides?.topY ?? 0.06), 0, 0.92, 0.06);
+  const rawBottom = clamp(Number(overrides?.bottomY ?? 0.68), 0, 0.92, 0.68);
+  const bottomY = Math.max(topY, rawBottom);
+
+  return {
+    enabled: Boolean(overrides?.enabled),
+    videoRelativePath: overrides?.videoRelativePath,
+    originalFilename: overrides?.originalFilename,
+    srcWidth: overrides?.srcWidth,
+    srcHeight: overrides?.srcHeight,
+    durationSec: overrides?.durationSec,
+    hasAudio: overrides?.hasAudio,
+    x: clamp(Number(overrides?.x ?? 0.62), 0, 0.92, 0.62),
+    y: clamp(Number(overrides?.y ?? 0.08), 0, 0.92, 0.08),
+    width: clamp(Number(overrides?.width ?? 0.33), 0.12, 0.88, 0.33),
+    aspectRatio: overrides?.aspectRatio ?? 'original',
+    borderRadius: Math.round(clamp(Number(overrides?.borderRadius ?? 18), 0, 64, 18)),
+    borderWidth: Math.round(clamp(Number(overrides?.borderWidth ?? 2), 0, 12, 2)),
+    borderColor: overrides?.borderColor || '#FFFFFF',
+    opacity: clamp(Number(overrides?.opacity ?? 1), 0.2, 1, 1),
+    loopVideo: overrides?.loopVideo !== false,
+    muted: overrides?.muted !== false,
+    volume: clamp(Number(overrides?.volume ?? 0.8), 0, 1, 0.8),
+    animationEnabled: Boolean(overrides?.animationEnabled),
+    cycleDurationSec: clamp(Number(overrides?.cycleDurationSec ?? 10), 2, 120, 10),
+    topY,
+    bottomY,
+  };
+}
+
+export function getCanvasAspectNumeric(aspectRatio: AspectRatio): number {
+  switch (aspectRatio) {
+    case '9:16':
+      return 9 / 16;
+    case '4:5':
+      return 4 / 5;
+    case '1:1':
+      return 1;
+    case '16:9':
+    default:
+      return 16 / 9;
+  }
+}
+
+export function getPipAspectNumeric(
+  pipRatio: PipOverlayAspectRatio,
+  srcWidth?: number,
+  srcHeight?: number
+): number {
+  switch (pipRatio) {
+    case '16:9':
+      return 16 / 9;
+    case '9:16':
+      return 9 / 16;
+    case '1:1':
+      return 1;
+    case '4:5':
+      return 4 / 5;
+    case 'original':
+    default:
+      if (srcWidth && srcHeight && srcWidth > 0 && srcHeight > 0) {
+        return srcWidth / srcHeight;
+      }
+      return 16 / 9;
+  }
+}
+
+export interface ComputedPipLayout {
+  widthNorm: number;
+  heightNorm: number;
+  maxX: number;
+  maxY: number;
+  clampedX: number;
+  clampedY: number;
+  effectiveTopY: number;
+  effectiveBottomY: number;
+  currentY: number;
+  leftPct: number;
+  topPct: number;
+  widthPct: number;
+  heightPct: number;
+  topBoundPct: number;
+  bottomBoundPct: number;
+}
+
+export function computePipBoxLayout(params: {
+  pip: PipOverlayConfig;
+  aspectRatio: AspectRatio;
+  fallbackSrcWidth?: number;
+  fallbackSrcHeight?: number;
+  relTimeSec: number;
+}): ComputedPipLayout {
+  const { pip, aspectRatio, fallbackSrcWidth, fallbackSrcHeight, relTimeSec } = params;
+  const canvasRatio = getCanvasAspectNumeric(aspectRatio);
+  const srcW = pip.srcWidth ?? fallbackSrcWidth;
+  const srcH = pip.srcHeight ?? fallbackSrcHeight;
+  const pipRatio = Math.max(0.25, getPipAspectNumeric(pip.aspectRatio, srcW, srcH));
+
+  const widthNorm = clamp(pip.width, 0.12, 0.88, 0.33);
+  const heightNorm = Math.min(0.98, Math.max(0.05, widthNorm * (canvasRatio / pipRatio)));
+
+  const maxX = Math.max(0, 1 - widthNorm);
+  const maxY = Math.max(0, 1 - heightNorm);
+
+  const clampedX = Math.max(0, Math.min(maxX, clamp(pip.x, 0, 1, 0.62)));
+  const clampedY = Math.max(0, Math.min(maxY, clamp(pip.y, 0, 1, 0.08)));
+
+  const effectiveTopY = Math.max(0, Math.min(maxY, clamp(pip.topY, 0, 1, 0.06)));
+  const effectiveBottomY = Math.max(
+    effectiveTopY,
+    Math.min(maxY, clamp(pip.bottomY, 0, 1, 0.68))
+  );
+
+  let currentY = clampedY;
+  if (pip.animationEnabled) {
+    const cycle = Math.max(1, Number(pip.cycleDurationSec) || 10);
+    const t = Math.max(0, relTimeSec);
+    const phase = 0.5 * (1 - Math.cos((2 * Math.PI * t) / cycle));
+    currentY = effectiveTopY + (effectiveBottomY - effectiveTopY) * phase;
+  }
+
+  return {
+    widthNorm,
+    heightNorm,
+    maxX,
+    maxY,
+    clampedX,
+    clampedY,
+    effectiveTopY,
+    effectiveBottomY,
+    currentY,
+    leftPct: clampedX * 100,
+    topPct: currentY * 100,
+    widthPct: widthNorm * 100,
+    heightPct: heightNorm * 100,
+    topBoundPct: effectiveTopY * 100,
+    bottomBoundPct: effectiveBottomY * 100,
+  };
+}
+
+export function resolvePipStreamUrl(
+  pip: PipOverlayConfig,
+  fallbackMediaId?: string
+): string | undefined {
+  if (!pip.videoRelativePath) return undefined;
+  const parts = pip.videoRelativePath.split('/');
+  if (parts.length >= 3 && parts[0] === 'pip_assets') {
+    return `/api/v1/pip/${encodeURIComponent(parts[1])}/${encodeURIComponent(parts[2])}`;
+  }
+  if (fallbackMediaId) {
+    return `/api/v1/media/${encodeURIComponent(fallbackMediaId)}/stream?layer=pip`;
+  }
+  return undefined;
+}
