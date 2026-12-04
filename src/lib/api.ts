@@ -109,11 +109,11 @@ function parseRetryAfterMs(res: Response): number | null {
   if (!header) return null;
   const seconds = Number(header);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(15000, Math.max(500, seconds * 1000));
+    return Math.min(45000, Math.max(500, seconds * 1000));
   }
   const dateMs = Date.parse(header);
   if (Number.isFinite(dateMs)) {
-    return Math.min(15000, Math.max(500, dateMs - Date.now()));
+    return Math.min(45000, Math.max(500, dateMs - Date.now()));
   }
   return null;
 }
@@ -150,7 +150,7 @@ async function fetchWithRetry(
     for (let attempt = 0; ; attempt++) {
       const cooldownRemaining = rateLimitCooldownUntil - Date.now();
       if (cooldownRemaining > 0) {
-        await sleepMs(Math.min(12000, cooldownRemaining));
+        await sleepMs(Math.min(30000, cooldownRemaining));
       }
 
       const res = await fetch(url, init);
@@ -163,8 +163,8 @@ async function fetchWithRetry(
 
       const retryAfter = parseRetryAfterMs(res);
       const backoff =
-        Math.min(12000, 900 * Math.pow(2, attempt)) +
-        Math.floor(Math.random() * 350);
+        Math.min(20000, 1200 * Math.pow(2, attempt)) +
+        Math.floor(Math.random() * 400);
       const waitMs = retryAfter ?? backoff;
       if (res.status === 429) {
         rateLimitCooldownUntil = Math.max(
@@ -745,10 +745,17 @@ export const api = {
       request<{ deleted: boolean }>(`/api/v1/clips/${id}`, {
         method: 'DELETE',
       }),
-    render: (id: string) =>
-      request<{ clip: Clip }>(`/api/v1/clips/${id}/render`, {
-        method: 'POST',
-      }),
+    render: async (id: string): Promise<{ clip: Clip }> => {
+      invalidateCachePrefix('/api/v1/projects');
+      invalidateCachePrefix('/api/v1/clips');
+      await prepareClipExportAndWait(id, { forceRender: true });
+      const data = await dedupedGet<{
+        clip: Clip;
+        media: MediaFile | null;
+        transcript: Transcript | null;
+      }>(`/api/v1/clips/${id}`, 0, true);
+      return { clip: data.clip };
+    },
   },
 
   media: {
@@ -1689,46 +1696,365 @@ export const api = {
     downloadFileFromApi(url, fallbackFilename),
 };
 
+const EXPORT_CHUNK_BYTES = 16 * 1024 * 1024;
+
+async function extractResponseErrorMessage(
+  res: Response,
+  fallback: string
+): Promise<string> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    const data = (await res.json().catch(() => null)) as { error?: string } | null;
+    if (data?.error) return data.error;
+  } else if (!contentType.includes('text/html')) {
+    const text = (await res.text().catch(() => '')).trim();
+    if (text && text.length <= 240 && !text.startsWith('<')) {
+      return text;
+    }
+  }
+  return fallback;
+}
+
+function parseDownloadFilename(
+  disposition: string | null,
+  fallbackFilename: string
+): string {
+  if (!disposition) return fallbackFilename;
+  const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const asciiMatch =
+    disposition.match(/filename="([^"]+)"/i) ||
+    disposition.match(/filename=([^;]+)/i);
+  const rawName = utfMatch?.[1] || asciiMatch?.[1];
+  if (!rawName) return fallbackFilename;
+  try {
+    return decodeURIComponent(rawName.trim()) || fallbackFilename;
+  } catch {
+    return rawName.trim() || fallbackFilename;
+  }
+}
+
+function waitForExportViaSse(
+  clipId: string,
+  taskKey: string,
+  timeoutMs: number
+): Promise<'ready' | 'fallback'> {
+  if (typeof EventSource === 'undefined') {
+    return Promise.resolve('fallback');
+  }
+  return new Promise((resolve, reject) => {
+    const qs = taskKey ? `?taskKey=${encodeURIComponent(taskKey)}` : '';
+    const source = new EventSource(
+      `/api/v1/clips/${encodeURIComponent(clipId)}/export/events${qs}`
+    );
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      source.close();
+      resolve('fallback');
+    }, timeoutMs);
+
+    source.onmessage = (event) => {
+      if (settled) return;
+      try {
+        const parsed = JSON.parse(event.data) as {
+          status?: 'pending' | 'ready' | 'error';
+          error?: string;
+        };
+        if (parsed.status === 'ready') {
+          settled = true;
+          window.clearTimeout(timer);
+          source.close();
+          resolve('ready');
+        } else if (parsed.status === 'error') {
+          settled = true;
+          window.clearTimeout(timer);
+          source.close();
+          reject(
+            new Error(parsed.error || 'Falha ao preparar vídeo para exportação.')
+          );
+        }
+      } catch {
+        // Ignore malformed SSE event
+      }
+    };
+
+    source.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      source.close();
+      resolve('fallback');
+    };
+  });
+}
+
+async function prepareClipExportAndWait(
+  clipId: string,
+  options?: {
+    subtitleSource?: string;
+    audioMode?: string;
+    language?: string;
+    forceRender?: boolean;
+  }
+): Promise<void> {
+  const prepRes = await fetchWithRetry(
+    `/api/v1/clips/${encodeURIComponent(clipId)}/export/prepare`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subtitleSource: options?.subtitleSource || undefined,
+        audioMode: options?.audioMode || undefined,
+        language: options?.language || undefined,
+        forceRender: options?.forceRender ? true : undefined,
+      }),
+    },
+    5
+  );
+
+  if (!prepRes.ok) {
+    throw new Error(
+      await extractResponseErrorMessage(
+        prepRes,
+        `Falha ao preparar exportação (HTTP ${prepRes.status}).`
+      )
+    );
+  }
+
+  const prepData = (await prepRes.json().catch(() => ({}))) as {
+    status?: 'ready' | 'pending' | 'error';
+    taskKey?: string;
+    error?: string;
+  };
+
+  if (prepData.status === 'ready') return;
+  if (prepData.status === 'error') {
+    throw new Error(prepData.error || 'Falha ao preparar vídeo para exportação.');
+  }
+
+  const taskKey = prepData.taskKey || '';
+  const startedAt = Date.now();
+  const maxWaitMs = 10 * 60 * 1000;
+
+  // Prefer single persistent SSE stream to avoid tripping proxy HTTP 429 rate limits
+  const sseOutcome = await waitForExportViaSse(clipId, taskKey, 120000);
+  if (sseOutcome === 'ready') {
+    return;
+  }
+
+  // Calm fallback polling (every 5s) with built-in 429/5xx backoff
+  let consecutive429 = 0;
+  while (Date.now() - startedAt < maxWaitMs) {
+    const cooldownRemaining = rateLimitCooldownUntil - Date.now();
+    await sleepMs(Math.max(5000, cooldownRemaining > 0 ? cooldownRemaining : 0));
+
+    const qs = taskKey ? `?taskKey=${encodeURIComponent(taskKey)}` : '';
+    let statusRes: Response;
+    try {
+      statusRes = await fetch(
+        `/api/v1/clips/${encodeURIComponent(clipId)}/export/status${qs}`,
+        { credentials: 'same-origin' }
+      );
+    } catch {
+      await sleepMs(4000);
+      continue;
+    }
+
+    if (
+      statusRes.status === 429 ||
+      statusRes.status === 502 ||
+      statusRes.status === 503 ||
+      statusRes.status === 504
+    ) {
+      consecutive429++;
+      const retryAfter = parseRetryAfterMs(statusRes);
+      const waitMs =
+        retryAfter ?? Math.min(30000, 6000 * Math.pow(1.5, Math.min(4, consecutive429)));
+      if (statusRes.status === 429) {
+        rateLimitCooldownUntil = Math.max(
+          rateLimitCooldownUntil,
+          Date.now() + waitMs
+        );
+      }
+      await statusRes.body?.cancel().catch(() => undefined);
+      await sleepMs(waitMs);
+      continue;
+    }
+    consecutive429 = 0;
+
+    if (!statusRes.ok) {
+      throw new Error(
+        await extractResponseErrorMessage(
+          statusRes,
+          `Falha ao verificar status da exportação (HTTP ${statusRes.status}).`
+        )
+      );
+    }
+
+    const statusData = (await statusRes.json().catch(() => ({}))) as {
+      status?: 'ready' | 'pending' | 'error';
+      error?: string;
+    };
+
+    if (statusData.status === 'ready') {
+      return;
+    }
+    if (statusData.status === 'error') {
+      throw new Error(
+        statusData.error || 'Falha ao preparar vídeo para exportação.'
+      );
+    }
+  }
+
+  throw new Error('Tempo limite excedido ao preparar vídeo para exportação.');
+}
+
+async function fetchBinaryChunkWithRetry(
+  url: string,
+  rangeHeader?: string,
+  maxRetries = 6
+): Promise<Response> {
+  const headers = rangeHeader ? { Range: rangeHeader } : undefined;
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchWithRetry(
+      url,
+      {
+        credentials: 'same-origin',
+        headers,
+      },
+      6
+    );
+    const isTransient =
+      res.status === 429 ||
+      res.status === 500 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504;
+    if (isTransient && attempt < maxRetries) {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.status === 429 || !contentType.includes('application/json')) {
+        const retryAfter = parseRetryAfterMs(res);
+        const waitMs =
+          retryAfter ?? Math.min(25000, 1500 * Math.pow(2, attempt));
+        if (res.status === 429) {
+          rateLimitCooldownUntil = Math.max(
+            rateLimitCooldownUntil,
+            Date.now() + waitMs
+          );
+        }
+        await res.body?.cancel().catch(() => undefined);
+        await sleepMs(waitMs);
+        continue;
+      }
+    }
+    return res;
+  }
+}
+
 export async function downloadFileFromApi(
   url: string,
   fallbackFilename: string
 ): Promise<void> {
-  const res = await fetch(url, { credentials: 'same-origin' });
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-
-  if (!res.ok) {
-    let msg = `Falha ao exportar arquivo (HTTP ${res.status}).`;
-    if (contentType.includes('application/json')) {
-      const data = (await res.json().catch(() => null)) as { error?: string } | null;
-      if (data?.error) msg = data.error;
-    }
-    throw new Error(msg);
+  const downloadMatch = url.match(
+    /^\/api\/v1\/clips\/([^/?]+)\/download(?:\?(.*))?$/
+  );
+  if (downloadMatch) {
+    const clipId = decodeURIComponent(downloadMatch[1]);
+    const params = new URLSearchParams(downloadMatch[2] || '');
+    await prepareClipExportAndWait(clipId, {
+      subtitleSource: params.get('subtitleSource') || undefined,
+      audioMode: params.get('audioMode') || undefined,
+      language: params.get('language') || undefined,
+    });
   }
 
-  if (contentType.includes('text/html')) {
+  const supportsRangeChunks = /^\/api\/v1\/clips\/[^/?]+\/(?:download|stream)(?:\?|$)/.test(
+    url
+  );
+
+  const firstRes = await fetchBinaryChunkWithRetry(
+    url,
+    supportsRangeChunks ? `bytes=0-${EXPORT_CHUNK_BYTES - 1}` : undefined
+  );
+  const firstContentType = (firstRes.headers.get('content-type') || '').toLowerCase();
+
+  if (!firstRes.ok) {
+    throw new Error(
+      await extractResponseErrorMessage(
+        firstRes,
+        `Falha ao exportar arquivo (HTTP ${firstRes.status}).`
+      )
+    );
+  }
+
+  if (firstContentType.includes('text/html')) {
     throw new Error(
       'O servidor retornou HTML em vez do vídeo. Clique em Renderizar MP4 primeiro e tente exportar novamente.'
     );
   }
 
-  let filename = fallbackFilename;
-  const disposition = res.headers.get('content-disposition');
-  if (disposition) {
-    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const asciiMatch =
-      disposition.match(/filename="([^"]+)"/i) ||
-      disposition.match(/filename=([^;]+)/i);
-    const rawName = utfMatch?.[1] || asciiMatch?.[1];
-    if (rawName) {
-      try {
-        filename = decodeURIComponent(rawName.trim());
-      } catch {
-        filename = rawName.trim();
+  const filename = parseDownloadFilename(
+    firstRes.headers.get('content-disposition'),
+    fallbackFilename
+  );
+
+  let blob: Blob;
+  const contentRange = firstRes.headers.get('content-range');
+  const rangeMatch =
+    firstRes.status === 206 && contentRange
+      ? contentRange.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i)
+      : null;
+
+  if (rangeMatch) {
+    const chunkEnd = Number(rangeMatch[2]);
+    const totalBytes = Number(rangeMatch[3]);
+    const mimeType =
+      firstRes.headers.get('content-type')?.split(';')[0]?.trim() || 'video/mp4';
+    const chunks: Blob[] = [await firstRes.blob()];
+
+    let offset = chunkEnd + 1;
+    while (offset < totalBytes) {
+      await sleepMs(120);
+      const nextEnd = Math.min(totalBytes - 1, offset + EXPORT_CHUNK_BYTES - 1);
+      const chunkRes = await fetchBinaryChunkWithRetry(
+        url,
+        `bytes=${offset}-${nextEnd}`
+      );
+      if (!chunkRes.ok) {
+        throw new Error(
+          await extractResponseErrorMessage(
+            chunkRes,
+            `Falha ao baixar parte do arquivo (HTTP ${chunkRes.status}).`
+          )
+        );
       }
+      const chunkContentType = (chunkRes.headers.get('content-type') || '').toLowerCase();
+      if (chunkContentType.includes('text/html')) {
+        throw new Error(
+          'O servidor interrompeu a transferência do vídeo. Tente exportar novamente.'
+        );
+      }
+
+      const nextRange = chunkRes.headers.get('content-range');
+      const nextMatch =
+        chunkRes.status === 206 && nextRange
+          ? nextRange.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i)
+          : null;
+      const chunkBlob = await chunkRes.blob();
+      if (chunkBlob.size === 0) {
+        throw new Error('Transferência interrompida: bloco vazio recebido do servidor.');
+      }
+      chunks.push(chunkBlob);
+      offset = nextMatch ? Number(nextMatch[2]) + 1 : offset + chunkBlob.size;
     }
+
+    blob = new Blob(chunks, { type: mimeType });
+  } else {
+    blob = await firstRes.blob();
   }
 
-  const blob = await res.blob();
   if (blob.size === 0) {
     throw new Error('O arquivo exportado está vazio.');
   }

@@ -4238,105 +4238,6 @@ export function ClipEditorView({
     return { originalText, cleanedText: cleanedWords.join(' ').trim() };
   }, [cleanupTranscriptText, clipSegments, speechCleanup.changes, startTime, endTime]);
 
-  if (loading) {
-    return (
-      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
-        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            {onOpenMobileMenu && (
-              <button
-                type="button"
-                onClick={onOpenMobileMenu}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
-                aria-label="Abrir menu"
-              >
-                <Menu className="h-5 w-5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onBack()}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
-              aria-label="Voltar para o projeto"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <span className="text-xs text-zinc-400">Carregando editor...</span>
-          </div>
-          {onOpenCreditsModal && (
-            <button
-              type="button"
-              onClick={onOpenCreditsModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Coins className="h-3.5 w-3.5" />
-              Adicionar Créditos
-            </button>
-          )}
-        </header>
-        <div className="flex flex-1 items-center justify-center">
-          <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
-        </div>
-      </div>
-    );
-  }
-
-  if (!clip || !media) {
-    return (
-      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
-        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            {onOpenMobileMenu && (
-              <button
-                type="button"
-                onClick={onOpenMobileMenu}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
-                aria-label="Abrir menu"
-              >
-                <Menu className="h-5 w-5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onBack()}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
-              aria-label="Voltar para o projeto"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-          </div>
-          {onOpenCreditsModal && (
-            <button
-              type="button"
-              onClick={onOpenCreditsModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Coins className="h-3.5 w-3.5" />
-              Adicionar Créditos
-            </button>
-          )}
-        </header>
-        <div className="p-8 text-center">
-          <p className="text-sm text-red-400">{error || 'Corte não encontrado.'}</p>
-          <button
-            type="button"
-            onClick={() => onBack()}
-            className="mt-4 rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
-          >
-            Voltar
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const relPlayhead = Math.max(
-    0,
-    Math.min(100, ((currentTime - startTime) / clipDuration) * 100)
-  );
-  const fullStartPct = (startTime / Math.max(1, media.durationSec)) * 100;
-  const fullEndPct = (endTime / Math.max(1, media.durationSec)) * 100;
-
   const handleUploadMediaLibraryFiles = async (files: FileList | File[]) => {
     if (!clip) return;
     const list = Array.from(files);
@@ -5101,6 +5002,7 @@ export function ClipEditorView({
 
   // Ref-backed global keyboard shortcuts (Ctrl+C, Ctrl+V, Ctrl+S, Ctrl+D, Ctrl+Z, Ctrl+Shift+Z, Delete, Escape, Space)
   const keyboardActionsRef = useRef({
+    ready: false,
     cropOpen: false,
     saving: false,
     hasSelection: false,
@@ -5118,6 +5020,7 @@ export function ClipEditorView({
   });
 
   keyboardActionsRef.current = {
+    ready: !loading && Boolean(clip && media),
     cropOpen: Boolean(cropEditorTarget),
     saving,
     hasSelection: Boolean(selectedMediaLayer || selectedStageComponent),
@@ -5153,6 +5056,7 @@ export function ClipEditorView({
 
     const onKeyDown = (e: KeyboardEvent) => {
       const acts = keyboardActionsRef.current;
+      if (!acts.ready) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
 
@@ -5241,6 +5145,105 @@ export function ClipEditorView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  if (loading) {
+    return (
+      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
+        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {onOpenMobileMenu && (
+              <button
+                type="button"
+                onClick={onOpenMobileMenu}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onBack()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+              aria-label="Voltar para o projeto"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <span className="text-xs text-zinc-400">Carregando editor...</span>
+          </div>
+          {onOpenCreditsModal && (
+            <button
+              type="button"
+              onClick={onOpenCreditsModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Coins className="h-3.5 w-3.5" />
+              Adicionar Créditos
+            </button>
+          )}
+        </header>
+        <div className="flex flex-1 items-center justify-center">
+          <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!clip || !media) {
+    return (
+      <div className="flex h-full flex-col bg-[#050507] text-zinc-100">
+        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-zinc-800/80 bg-[#09090B] px-4 py-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {onOpenMobileMenu && (
+              <button
+                type="button"
+                onClick={onOpenMobileMenu}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden cursor-pointer"
+                aria-label="Abrir menu"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onBack()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
+              aria-label="Voltar para o projeto"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          </div>
+          {onOpenCreditsModal && (
+            <button
+              type="button"
+              onClick={onOpenCreditsModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Coins className="h-3.5 w-3.5" />
+              Adicionar Créditos
+            </button>
+          )}
+        </header>
+        <div className="p-8 text-center">
+          <p className="text-sm text-red-400">{error || 'Corte não encontrado.'}</p>
+          <button
+            type="button"
+            onClick={() => onBack()}
+            className="mt-4 rounded-lg border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
+          >
+            Voltar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const relPlayhead = Math.max(
+    0,
+    Math.min(100, ((currentTime - startTime) / clipDuration) * 100)
+  );
+  const fullStartPct = (startTime / Math.max(1, media.durationSec)) * 100;
+  const fullEndPct = (endTime / Math.max(1, media.durationSec)) * 100;
 
   const parseDraggedMediaItem = (
     dataTransfer: DataTransfer

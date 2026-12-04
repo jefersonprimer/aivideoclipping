@@ -286,94 +286,120 @@ function streamVideoWithRange(
   downloadName?: string,
   cacheControl = 'no-transform'
 ): void {
-  if (!fs.existsSync(filePath)) {
-    res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
-    return;
-  }
+  try {
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
+      return;
+    }
 
-  const stat = fs.statSync(filePath);
-  const fileSize = stat.size;
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType =
-    ext === '.wav'
-      ? 'audio/wav'
-      : ext === '.mp3'
-        ? 'audio/mpeg'
-        : ext === '.webm'
-          ? 'video/webm'
-          : ext === '.mov'
-            ? 'video/quicktime'
-            : 'video/mp4';
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0) {
+      res.status(404).json({ error: 'Arquivo de vídeo indisponível.' });
+      return;
+    }
+    const fileSize = stat.size;
+    const ext = path.extname(filePath).toLowerCase();
+    const contentType =
+      ext === '.wav'
+        ? 'audio/wav'
+        : ext === '.mp3'
+          ? 'audio/mpeg'
+          : ext === '.webm'
+            ? 'video/webm'
+            : ext === '.mov'
+              ? 'video/quicktime'
+              : 'video/mp4';
 
-  if (downloadName) {
-    const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-  }
+    if (downloadName) {
+      const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
 
-  const range = req.headers.range;
-  if (range) {
-    const parts = range.replace(/bytes=/, '').split('-');
-    let start: number;
-    let requestedEnd: number;
+    const attachStreamError = (stream: fs.ReadStream) => {
+      stream.on('error', (streamErr) => {
+        console.error('Erro ao ler stream de vídeo:', streamErr);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Erro ao ler arquivo de vídeo no servidor.' });
+        } else {
+          res.destroy();
+        }
+      });
+    };
 
-    if (!parts[0] && parts[1]) {
-      const suffixLength = parseInt(parts[1], 10);
-      start = Math.max(0, fileSize - suffixLength);
-      requestedEnd = fileSize - 1;
+    const range = req.headers.range;
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      let start: number;
+      let requestedEnd: number;
+
+      if (!parts[0] && parts[1]) {
+        const suffixLength = parseInt(parts[1], 10);
+        start = Math.max(0, fileSize - suffixLength);
+        requestedEnd = fileSize - 1;
+      } else {
+        start = parseInt(parts[0], 10);
+        requestedEnd = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      }
+
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(requestedEnd) ||
+        start < 0 ||
+        start >= fileSize ||
+        requestedEnd < start
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+
+      const boundedEnd = Math.min(fileSize - 1, requestedEnd);
+      const end = downloadName
+        ? boundedEnd
+        : Math.min(boundedEnd, start + MAX_STREAM_CHUNK_BYTES - 1);
+
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+        'Cache-Control': cacheControl,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath, { start, end });
+      attachStreamError(stream);
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
     } else {
-      start = parseInt(parts[0], 10);
-      requestedEnd = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType,
+        'Cache-Control': 'no-transform',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath);
+      attachStreamError(stream);
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
     }
-
-    if (
-      Number.isNaN(start) ||
-      Number.isNaN(requestedEnd) ||
-      start < 0 ||
-      start >= fileSize ||
-      requestedEnd < start
-    ) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
+  } catch (err) {
+    console.error('Erro em streamVideoWithRange:', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao enviar arquivo de vídeo.',
+      });
     }
-
-    const boundedEnd = Math.min(fileSize - 1, requestedEnd);
-    const end = downloadName
-      ? boundedEnd
-      : Math.min(boundedEnd, start + MAX_STREAM_CHUNK_BYTES - 1);
-
-    const chunkSize = end - start + 1;
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': chunkSize,
-      'Content-Type': contentType,
-      'Cache-Control': cacheControl,
-    });
-    if (req.method === 'HEAD') {
-      res.end();
-      return;
-    }
-    const stream = fs.createReadStream(filePath, { start, end });
-    res.on('close', () => {
-      if (!stream.destroyed) stream.destroy();
-    });
-    stream.pipe(res);
-  } else {
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Accept-Ranges': 'bytes',
-      'Content-Type': contentType,
-      'Cache-Control': 'no-transform',
-    });
-    if (req.method === 'HEAD') {
-      res.end();
-      return;
-    }
-    const stream = fs.createReadStream(filePath);
-    res.on('close', () => {
-      if (!stream.destroyed) stream.destroy();
-    });
-    stream.pipe(res);
   }
 }
 
@@ -7106,50 +7132,71 @@ async function bootstrap() {
   });
 
   app.get('/api/v1/clips/:id/subtitles/export', (req, res) => {
-    const state = db.get();
-    const clip = state.clips.find((c) => c.id === req.params.id);
-    if (!clip) {
-      res.status(404).json({ error: 'Corte não encontrado.' });
-      return;
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
+      const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+      const format = req.query.format === 'vtt' ? 'vtt' : 'srt';
+      const rawSource = String(req.query.source || 'auto');
+      const source: 'auto' | 'translated' | 'original' | 'bilingual' =
+        rawSource === 'translated' || rawSource === 'original' || rawSource === 'bilingual'
+          ? rawSource
+          : 'auto';
+      const language =
+        typeof req.query.language === 'string' && req.query.language.trim()
+          ? req.query.language.trim()
+          : undefined;
+
+      const baseSegments = transcript?.segments ?? [];
+      const content =
+        format === 'vtt'
+          ? formatSubtitlesVtt({ clip, baseSegments, source, language })
+          : formatSubtitlesSrt({ clip, baseSegments, source, language });
+
+      const strippedContent =
+        format === 'vtt' ? content.replace(/^WEBVTT\s*/i, '').trim() : content.trim();
+      if (!strippedContent) {
+        res.status(400).json({
+          error: 'Este corte ainda não possui legendas transcritas para exportar.',
+        });
+        return;
+      }
+
+      const slug =
+        clip.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || clip.id;
+      const rawLangTag =
+        language ||
+        (source === 'original'
+          ? clip.captionTranslation?.detectedLanguage || 'original'
+          : clip.captionTranslation?.targetLanguage || 'captions');
+      const safeLangTag = rawLangTag.replace(/[^a-zA-Z0-9._-]/g, '_') || 'captions';
+      const safeFilename = `${slug}-${source}-${safeLangTag}.${format}`.replace(
+        /[^a-zA-Z0-9._-]/g,
+        '_'
+      );
+
+      res.setHeader(
+        'Content-Type',
+        format === 'vtt' ? 'text/vtt; charset=utf-8' : 'application/x-subrip; charset=utf-8'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeFilename}"`
+      );
+      res.send(content);
+    } catch (err) {
+      console.error('Erro em /subtitles/export:', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao exportar legendas.',
+      });
     }
-    const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
-    const format = req.query.format === 'vtt' ? 'vtt' : 'srt';
-    const rawSource = String(req.query.source || 'auto');
-    const source: 'auto' | 'translated' | 'original' | 'bilingual' =
-      rawSource === 'translated' || rawSource === 'original' || rawSource === 'bilingual'
-        ? rawSource
-        : 'auto';
-    const language =
-      typeof req.query.language === 'string' && req.query.language.trim()
-        ? req.query.language.trim()
-        : undefined;
-
-    const baseSegments = transcript?.segments ?? [];
-    const content =
-      format === 'vtt'
-        ? formatSubtitlesVtt({ clip, baseSegments, source, language })
-        : formatSubtitlesSrt({ clip, baseSegments, source, language });
-
-    const slug =
-      clip.title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') || clip.id;
-    const langTag =
-      language ||
-      (source === 'original'
-        ? clip.captionTranslation?.detectedLanguage || 'original'
-        : clip.captionTranslation?.targetLanguage || 'captions');
-
-    res.setHeader(
-      'Content-Type',
-      format === 'vtt' ? 'text/vtt; charset=utf-8' : 'application/x-subrip; charset=utf-8'
-    );
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${slug}-${source}-${langTag}.${format}"`
-    );
-    res.send(content);
   });
 
   // Multi-Language Clip Versions (Mode 4)
@@ -7263,116 +7310,367 @@ async function bootstrap() {
     res.json({ clip });
   });
 
-  app.get('/api/v1/clips/:id/download', async (req, res) => {
-    const state = db.get();
-    const clip = state.clips.find((c) => c.id === req.params.id);
-    if (!clip) {
-      res.status(404).json({ error: 'Corte não encontrado.' });
-      return;
+  const exportPrepTasks = new Map<
+    string,
+    { status: 'pending' | 'ready' | 'error'; error?: string; updatedAt: number }
+  >();
+  const exportPrepListeners = new Map<
+    string,
+    Set<(task: { status: 'pending' | 'ready' | 'error'; error?: string; updatedAt: number }) => void>
+  >();
+
+  function setExportPrepTask(
+    taskKey: string,
+    task: { status: 'pending' | 'ready' | 'error'; error?: string; updatedAt: number }
+  ): void {
+    exportPrepTasks.set(taskKey, task);
+    const listeners = exportPrepListeners.get(taskKey);
+    if (listeners) {
+      for (const listener of listeners) {
+        try {
+          listener(task);
+        } catch {
+          // Ignore listener write errors
+        }
+      }
+      if (task.status !== 'pending') {
+        exportPrepListeners.delete(taskKey);
+      }
     }
-    const rawSubSource = typeof req.query.subtitleSource === 'string' ? req.query.subtitleSource : '';
-    const rawAudioMode = typeof req.query.audioMode === 'string' ? req.query.audioMode : '';
-    const rawLang = typeof req.query.language === 'string' ? req.query.language.trim() : '';
+  }
 
-    const slug =
-      clip.title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') || clip.id;
-
-    const wantsBaseOriginalOnly =
-      !rawLang &&
-      (!rawSubSource || rawSubSource === 'original' || rawSubSource === 'auto') &&
-      (!rawAudioMode || rawAudioMode === 'original' || rawAudioMode === 'auto');
-
-    const baseRenderMatchesOriginal =
-      !clip.voiceDubbing?.enabled &&
-      !clip.captionTranslation?.enabled &&
-      !clip.activeLocalizedLanguage;
-
-    if (
-      wantsBaseOriginalOnly &&
-      baseRenderMatchesOriginal &&
-      clip.renderStatus === 'ready' &&
-      clip.relativeVideoPath &&
-      storage.fileExists(clip.relativeVideoPath)
-    ) {
-      const suffix = [rawSubSource, rawAudioMode].filter(Boolean).join('-');
-      const downloadName = suffix ? `${slug}-${suffix}.mp4` : `${slug}.mp4`;
-      streamVideoWithRange(
-        req,
-        res,
-        storage.getFilePath(clip.relativeVideoPath),
-        downloadName
-      );
-      return;
-    }
-
-    if (rawSubSource || rawAudioMode || rawLang) {
+  app.post('/api/v1/clips/:id/export/prepare', (req, res) => {
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
       const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
       if (!media) {
         res.status(404).json({ error: 'Mídia associada não encontrada.' });
         return;
       }
       const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+
+      const body = (req.body ?? {}) as {
+        subtitleSource?: string;
+        audioMode?: string;
+        language?: string;
+        forceRender?: boolean;
+      };
+      const forceRender = Boolean(body.forceRender);
+      const rawSubSource = typeof body.subtitleSource === 'string' ? body.subtitleSource : '';
+      const rawAudioMode = typeof body.audioMode === 'string' ? body.audioMode : '';
+      const rawLang = typeof body.language === 'string' ? body.language.trim() : '';
+
+      const wantsBaseOriginalOnly =
+        !rawLang &&
+        (!rawSubSource || rawSubSource === 'original' || rawSubSource === 'auto') &&
+        (!rawAudioMode || rawAudioMode === 'original' || rawAudioMode === 'auto');
+
+      const baseRenderMatchesOriginal =
+        !clip.voiceDubbing?.enabled &&
+        !clip.captionTranslation?.enabled &&
+        !clip.activeLocalizedLanguage;
+
+      if (
+        !forceRender &&
+        ((!rawSubSource && !rawAudioMode && !rawLang && clip.renderStatus === 'ready' && clip.relativeVideoPath && storage.fileExists(clip.relativeVideoPath)) ||
+          (wantsBaseOriginalOnly && baseRenderMatchesOriginal && clip.renderStatus === 'ready' && clip.relativeVideoPath && storage.fileExists(clip.relativeVideoPath)))
+      ) {
+        res.json({ status: 'ready' });
+        return;
+      }
+
       const subtitleSource: 'auto' | 'original' | 'translated' | 'bilingual' =
         rawSubSource === 'original' || rawSubSource === 'translated' || rawSubSource === 'bilingual'
           ? rawSubSource
           : 'auto';
       const audioMode: 'auto' | 'original' | 'dubbed' =
         rawAudioMode === 'original' || rawAudioMode === 'dubbed' ? rawAudioMode : 'auto';
-      try {
-        const variantPath = await renderLocalizedClipVariant({
-          clip,
-          media,
-          transcript,
-          subtitleSource,
-          audioMode,
-          language: rawLang || undefined,
-        });
-        const suffix = [subtitleSource, audioMode, rawLang].filter(Boolean).join('-');
-        streamVideoWithRange(req, res, variantPath, `${slug}-${suffix}.mp4`);
-      } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Falha ao exportar versão localizada.',
-        });
+      const needsVariant = Boolean(rawSubSource || rawAudioMode || rawLang);
+      const taskKey = needsVariant
+        ? `${clip.id}:${subtitleSource}:${audioMode}:${rawLang || 'active'}`
+        : `${clip.id}:base`;
+
+      if (needsVariant && !forceRender) {
+        const safeLang = (rawLang || 'active').replace(/[^a-zA-Z0-9_-]/g, '');
+        const variantRelPath = path.join(
+          'clips',
+          clip.projectId,
+          `${clip.id}-${subtitleSource}-${audioMode}-${safeLang}.mp4`
+        );
+        const variantAbsPath = storage.getFilePath(variantRelPath);
+        if (fs.existsSync(variantAbsPath)) {
+          try {
+            const st = fs.statSync(variantAbsPath);
+            const clipUpdatedMs = Date.parse(clip.updatedAt || clip.renderedAt || '');
+            if (
+              st.size > 1024 &&
+              (!Number.isFinite(clipUpdatedMs) || st.mtimeMs >= clipUpdatedMs)
+            ) {
+              res.json({ status: 'ready', taskKey });
+              return;
+            }
+          } catch {
+            // proceed to render
+          }
+        }
       }
+
+      const existing = exportPrepTasks.get(taskKey);
+      if (existing && existing.status === 'pending' && Date.now() - existing.updatedAt < 10 * 60 * 1000) {
+        res.status(202).json({ status: 'pending', taskKey });
+        return;
+      }
+
+      setExportPrepTask(taskKey, { status: 'pending', updatedAt: Date.now() });
+
+      void (async () => {
+        try {
+          if (needsVariant) {
+            await renderLocalizedClipVariant({
+              clip,
+              media,
+              transcript,
+              subtitleSource,
+              audioMode,
+              language: rawLang || undefined,
+            });
+          } else {
+            await renderClipAsset(clip, media, transcript);
+          }
+          setExportPrepTask(taskKey, { status: 'ready', updatedAt: Date.now() });
+        } catch (err) {
+          setExportPrepTask(taskKey, {
+            status: 'error',
+            error: err instanceof Error ? err.message : 'Falha ao preparar vídeo para exportação.',
+            updatedAt: Date.now(),
+          });
+        }
+      })();
+
+      res.status(202).json({ status: 'pending', taskKey });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao preparar exportação.',
+      });
+    }
+  });
+
+  app.get('/api/v1/clips/:id/export/status', (req, res) => {
+    const taskKey = typeof req.query.taskKey === 'string' ? req.query.taskKey : '';
+    const task = taskKey ? exportPrepTasks.get(taskKey) : undefined;
+    if (!task) {
+      const clip = db.get().clips.find((c) => c.id === req.params.id);
+      if (
+        (!taskKey || taskKey.endsWith(':base')) &&
+        clip?.renderStatus === 'ready' &&
+        clip.relativeVideoPath &&
+        storage.fileExists(clip.relativeVideoPath)
+      ) {
+        res.json({ status: 'ready' });
+        return;
+      }
+      res.status(404).json({
+        status: 'error',
+        error: 'Preparação de exportação não encontrada. Tente exportar novamente.',
+      });
+      return;
+    }
+    res.json({ status: task.status, error: task.error });
+  });
+
+  app.get('/api/v1/clips/:id/export/events', (req, res) => {
+    const taskKey = typeof req.query.taskKey === 'string' ? req.query.taskKey : '';
+    const task = taskKey ? exportPrepTasks.get(taskKey) : undefined;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: { status: 'pending' | 'ready' | 'error'; error?: string }) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    if (!task) {
+      const clip = db.get().clips.find((c) => c.id === req.params.id);
+      if (
+        (!taskKey || taskKey.endsWith(':base')) &&
+        clip?.renderStatus === 'ready' &&
+        clip.relativeVideoPath &&
+        storage.fileExists(clip.relativeVideoPath)
+      ) {
+        writeEvent({ status: 'ready' });
+        res.end();
+        return;
+      }
+      writeEvent({
+        status: 'error',
+        error: 'Preparação de exportação não encontrada. Tente exportar novamente.',
+      });
+      res.end();
       return;
     }
 
-    if (!clip.relativeVideoPath || !storage.fileExists(clip.relativeVideoPath)) {
-      const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
-      if (!media) {
-        res.status(404).json({ error: 'Mídia associada não encontrada.' });
-        return;
-      }
-      const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
-      try {
-        const rendered = await renderClipAsset(clip, media, transcript);
-        if (rendered.relativeVideoPath && storage.fileExists(rendered.relativeVideoPath)) {
-          streamVideoWithRange(
-            req,
-            res,
-            storage.getFilePath(rendered.relativeVideoPath),
-            `${slug}.mp4`
-          );
-          return;
-        }
-      } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Falha ao renderizar vídeo para exportação.',
-        });
-        return;
-      }
-      res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
+    writeEvent({ status: task.status, error: task.error });
+    if (task.status !== 'pending') {
+      res.end();
       return;
     }
-    streamVideoWithRange(
-      req,
-      res,
-      storage.getFilePath(clip.relativeVideoPath),
-      `${slug}.mp4`
-    );
+
+    let listeners = exportPrepListeners.get(taskKey);
+    if (!listeners) {
+      listeners = new Set();
+      exportPrepListeners.set(taskKey, listeners);
+    }
+
+    const onUpdate = (updated: { status: 'pending' | 'ready' | 'error'; error?: string }) => {
+      writeEvent({ status: updated.status, error: updated.error });
+      if (updated.status !== 'pending') {
+        clearInterval(keepAlive);
+        listeners?.delete(onUpdate);
+        res.end();
+      }
+    };
+    listeners.add(onUpdate);
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 12000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      listeners?.delete(onUpdate);
+      if (listeners && listeners.size === 0) {
+        exportPrepListeners.delete(taskKey);
+      }
+    });
+  });
+
+  app.get('/api/v1/clips/:id/download', async (req, res) => {
+    try {
+      const state = db.get();
+      const clip = state.clips.find((c) => c.id === req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Corte não encontrado.' });
+        return;
+      }
+      const rawSubSource = typeof req.query.subtitleSource === 'string' ? req.query.subtitleSource : '';
+      const rawAudioMode = typeof req.query.audioMode === 'string' ? req.query.audioMode : '';
+      const rawLang = typeof req.query.language === 'string' ? req.query.language.trim() : '';
+
+      const slug =
+        clip.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || clip.id;
+
+      const wantsBaseOriginalOnly =
+        !rawLang &&
+        (!rawSubSource || rawSubSource === 'original' || rawSubSource === 'auto') &&
+        (!rawAudioMode || rawAudioMode === 'original' || rawAudioMode === 'auto');
+
+      const baseRenderMatchesOriginal =
+        !clip.voiceDubbing?.enabled &&
+        !clip.captionTranslation?.enabled &&
+        !clip.activeLocalizedLanguage;
+
+      if (
+        wantsBaseOriginalOnly &&
+        baseRenderMatchesOriginal &&
+        clip.renderStatus === 'ready' &&
+        clip.relativeVideoPath &&
+        storage.fileExists(clip.relativeVideoPath)
+      ) {
+        const suffix = [rawSubSource, rawAudioMode].filter(Boolean).join('-');
+        const downloadName = suffix ? `${slug}-${suffix}.mp4` : `${slug}.mp4`;
+        streamVideoWithRange(
+          req,
+          res,
+          storage.getFilePath(clip.relativeVideoPath),
+          downloadName
+        );
+        return;
+      }
+
+      if (rawSubSource || rawAudioMode || rawLang) {
+        const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+        if (!media) {
+          res.status(404).json({ error: 'Mídia associada não encontrada.' });
+          return;
+        }
+        const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+        const subtitleSource: 'auto' | 'original' | 'translated' | 'bilingual' =
+          rawSubSource === 'original' || rawSubSource === 'translated' || rawSubSource === 'bilingual'
+            ? rawSubSource
+            : 'auto';
+        const audioMode: 'auto' | 'original' | 'dubbed' =
+          rawAudioMode === 'original' || rawAudioMode === 'dubbed' ? rawAudioMode : 'auto';
+        try {
+          const variantPath = await renderLocalizedClipVariant({
+            clip,
+            media,
+            transcript,
+            subtitleSource,
+            audioMode,
+            language: rawLang || undefined,
+          });
+          const suffix = [subtitleSource, audioMode, rawLang].filter(Boolean).join('-');
+          streamVideoWithRange(req, res, variantPath, `${slug}-${suffix}.mp4`);
+        } catch (err) {
+          res.status(500).json({
+            error: err instanceof Error ? err.message : 'Falha ao exportar versão localizada.',
+          });
+        }
+        return;
+      }
+
+      if (!clip.relativeVideoPath || !storage.fileExists(clip.relativeVideoPath)) {
+        const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
+        if (!media) {
+          res.status(404).json({ error: 'Mídia associada não encontrada.' });
+          return;
+        }
+        const transcript = state.transcripts.find((t) => t.projectId === clip.projectId);
+        try {
+          const rendered = await renderClipAsset(clip, media, transcript);
+          if (rendered.relativeVideoPath && storage.fileExists(rendered.relativeVideoPath)) {
+            streamVideoWithRange(
+              req,
+              res,
+              storage.getFilePath(rendered.relativeVideoPath),
+              `${slug}.mp4`
+            );
+            return;
+          }
+        } catch (err) {
+          res.status(500).json({
+            error: err instanceof Error ? err.message : 'Falha ao renderizar vídeo para exportação.',
+          });
+          return;
+        }
+        res.status(404).json({ error: 'Vídeo renderizado não disponível.' });
+        return;
+      }
+      streamVideoWithRange(
+        req,
+        res,
+        storage.getFilePath(clip.relativeVideoPath),
+        `${slug}.mp4`
+      );
+    } catch (err) {
+      console.error('Erro em /download:', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha interna ao exportar vídeo.',
+        });
+      }
+    }
   });
 
   app.post('/api/v1/projects/:id/clips/batch-export', async (req, res) => {

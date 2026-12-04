@@ -2118,6 +2118,14 @@ export async function renderLocalizedClipVariant(params: {
     pipVideoPath,
     pipOverlayCacheDir,
   });
+
+  if (clipHasTimelineMedia(clip)) {
+    await applyTimelineMediaComposition({
+      clip,
+      mainClipAbsPath: outAbsPath,
+      outClipAbsPath: outAbsPath,
+    });
+  }
   return outAbsPath;
 }
 
