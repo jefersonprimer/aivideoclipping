@@ -47,6 +47,7 @@ import type {
   MusicLibraryTrack,
   PipOverlayConfig,
   TimelineAudioOverlayItem,
+  TimelineMainSourceConfig,
   TimelineMediaOverlayItem,
   TimelineMediaSequenceConfig,
   ProcessingJob,
@@ -553,6 +554,7 @@ export const api = {
         talkingEdit?: Partial<TalkingEditClipMetadata>;
         pipOverlay?: Partial<PipOverlayConfig> | null;
         manualCrop?: MediaCropRect | null;
+        mainSource?: TimelineMainSourceConfig | null;
         mediaOverlays?: TimelineMediaOverlayItem[];
         audioOverlays?: TimelineAudioOverlayItem[];
         mediaSequence?: TimelineMediaSequenceConfig;
@@ -761,7 +763,7 @@ export const api = {
   media: {
     getFilmstrip: (
       id: string,
-      options?: { start?: number; end?: number; count?: number }
+      options?: { start?: number; end?: number; count?: number; relativePath?: string }
     ) => {
       const params = new URLSearchParams();
       if (typeof options?.start === 'number' && Number.isFinite(options.start)) {
@@ -772,6 +774,9 @@ export const api = {
       }
       if (typeof options?.count === 'number' && Number.isFinite(options.count)) {
         params.set('count', String(Math.round(options.count)));
+      }
+      if (typeof options?.relativePath === 'string' && options.relativePath.trim().length > 0) {
+        params.set('relativePath', options.relativePath.trim());
       }
       const qs = params.toString();
       return dedupedGet<{ frames: string[] }>(

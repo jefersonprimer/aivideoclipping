@@ -66,7 +66,9 @@ import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayo
 import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
 import {
   probeMediaLibraryAsset,
+  sanitizeAllowedClipAssetPath,
   sanitizeAudioOverlays,
+  sanitizeMainSource,
   sanitizeMediaCropRect,
   sanitizeMediaOverlays,
   sanitizeMediaSequence,
@@ -1038,7 +1040,27 @@ async function bootstrap() {
       res.status(404).json({ error: 'Mídia não encontrada.' });
       return;
     }
-    const videoPath = storage.getFilePath(media.relativePath);
+
+    const rawRel =
+      typeof req.query.relativePath === 'string' && req.query.relativePath.trim()
+        ? req.query.relativePath.trim()
+        : undefined;
+    let videoPath = storage.getFilePath(media.relativePath);
+    let effectiveDuration = media.durationSec;
+    let sourceKey = media.id;
+
+    if (rawRel && rawRel !== media.relativePath) {
+      const safeRel = sanitizeAllowedClipAssetPath(rawRel, media.projectId);
+      if (!safeRel) {
+        res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
+        return;
+      }
+      videoPath = storage.getFilePath(safeRel);
+      sourceKey = crypto.createHash('sha1').update(safeRel).digest('hex').slice(0, 12);
+      const probed = await probeMediaLibraryAsset(videoPath, 'video').catch(() => undefined);
+      effectiveDuration = Math.max(1, probed?.durationSec ?? media.durationSec);
+    }
+
     if (!fs.existsSync(videoPath)) {
       res.status(404).json({ error: 'Arquivo de vídeo não encontrado.' });
       return;
@@ -1051,23 +1073,23 @@ async function bootstrap() {
         : 8;
 
     const rawStart = req.query.start !== undefined ? Number(req.query.start) : 0;
-    const rawEnd = req.query.end !== undefined ? Number(req.query.end) : media.durationSec;
+    const rawEnd = req.query.end !== undefined ? Number(req.query.end) : effectiveDuration;
     const hasCustomRange =
       (req.query.start !== undefined || req.query.end !== undefined) &&
       Number.isFinite(rawStart) &&
       Number.isFinite(rawEnd);
 
     const startSec = hasCustomRange
-      ? Math.max(0, Math.min(media.durationSec - 0.5, rawStart))
+      ? Math.max(0, Math.min(Math.max(0, effectiveDuration - 0.5), rawStart))
       : 0;
     const endSec = hasCustomRange
-      ? Math.max(startSec + 0.5, Math.min(media.durationSec, rawEnd))
-      : media.durationSec;
+      ? Math.max(startSec + 0.4, Math.min(effectiveDuration, rawEnd))
+      : effectiveDuration;
 
     const isDefaultFullStrip = !hasCustomRange && frameCount === 8;
     const filePrefix = isDefaultFullStrip
-      ? media.id
-      : `${media.id}-r${Math.round(startSec * 10)}-${Math.round(endSec * 10)}-n${frameCount}`;
+      ? sourceKey
+      : `${sourceKey}-r${Math.round(startSec * 10)}-${Math.round(endSec * 10)}-n${frameCount}`;
 
     try {
       let task = filmstripTasks.get(filePrefix);
@@ -1077,7 +1099,7 @@ async function bootstrap() {
           videoPath,
           thumbDir,
           filePrefix,
-          media.durationSec,
+          effectiveDuration,
           frameCount,
           startSec,
           endSec
@@ -2637,7 +2659,6 @@ async function bootstrap() {
     }
 
     const media = state.mediaFiles.find((m) => m.id === clip.mediaId);
-    const maxDur = media?.durationSec ?? 36000;
 
     const body = req.body as {
       title?: string;
@@ -2670,10 +2691,27 @@ async function bootstrap() {
       talkingEdit?: Partial<TalkingEditClipMetadata>;
       pipOverlay?: Partial<PipOverlayConfig> | null;
       manualCrop?: unknown;
+      mainSource?: unknown;
       mediaOverlays?: unknown;
       audioOverlays?: unknown;
       mediaSequence?: unknown;
     };
+
+    if (body.mainSource === null) {
+      clip.mainSource = undefined;
+    } else if (body.mainSource !== undefined) {
+      const sanitizedMain = sanitizeMainSource(body.mainSource, clip.projectId);
+      clip.mainSource =
+        sanitizedMain && media && sanitizedMain.relativePath === media.relativePath
+          ? undefined
+          : sanitizedMain;
+    }
+
+    const maxDur = clip.mainSource
+      ? clip.mainSource.kind === 'image'
+        ? 36000
+        : Math.max(0.5, clip.mainSource.durationSec ?? 36000)
+      : (media?.durationSec ?? 36000);
 
     const prevStart = clip.startTime;
     const prevEnd = clip.endTime;
@@ -2754,11 +2792,11 @@ async function bootstrap() {
       }
     }
     if (typeof body.startTime === 'number' && Number.isFinite(body.startTime)) {
-      clip.startTime = Math.max(0, Math.min(maxDur - 1, Number(body.startTime.toFixed(2))));
+      clip.startTime = Math.max(0, Math.min(Math.max(0, maxDur - 0.5), Number(body.startTime.toFixed(2))));
     }
     if (typeof body.endTime === 'number' && Number.isFinite(body.endTime)) {
       clip.endTime = Math.max(
-        clip.startTime + 1,
+        clip.startTime + 0.4,
         Math.min(maxDur, Number(body.endTime.toFixed(2)))
       );
     }
@@ -6071,21 +6109,29 @@ async function bootstrap() {
     }
 
     try {
+      const hasSwappedVideoMain = Boolean(
+        clip.mainSource?.kind === 'video' && storage.fileExists(clip.mainSource.relativePath)
+      );
+      const effectiveMaxDur = hasSwappedVideoMain
+        ? (clip.mainSource?.durationSec ?? media.durationSec)
+        : media.durationSec;
       const body = (req.body ?? {}) as {
         startTime?: number;
         endTime?: number;
       };
       if (typeof body.startTime === 'number' && Number.isFinite(body.startTime)) {
-        clip.startTime = Math.max(0, Math.min(media.durationSec - 1, Number(body.startTime.toFixed(2))));
+        clip.startTime = Math.max(0, Math.min(Math.max(0, effectiveMaxDur - 0.5), Number(body.startTime.toFixed(2))));
       }
       if (typeof body.endTime === 'number' && Number.isFinite(body.endTime)) {
         clip.endTime = Math.max(
-          clip.startTime + 1,
-          Math.min(media.durationSec, Number(body.endTime.toFixed(2)))
+          clip.startTime + 0.5,
+          Math.min(effectiveMaxDur, Number(body.endTime.toFixed(2)))
         );
       }
 
-      const originalPath = storage.getFilePath(media.relativePath);
+      const originalPath = hasSwappedVideoMain
+        ? storage.getFilePath(clip.mainSource!.relativePath)
+        : storage.getFilePath(media.relativePath);
       const detected = await detectSplitScreenTracks(
         originalPath,
         clip.startTime,
@@ -6133,14 +6179,22 @@ async function bootstrap() {
       };
       const base = clip.smartLayout ?? createDefaultSmartLayout(clip.endTime - clip.startTime);
       const camera = body.camera ?? base.camera;
-      const transcript = state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
+      const hasSwappedVideoMain = Boolean(
+        clip.mainSource?.kind === 'video' && storage.fileExists(clip.mainSource.relativePath)
+      );
+      const activeMainPath = hasSwappedVideoMain
+        ? storage.getFilePath(clip.mainSource!.relativePath)
+        : storage.getFilePath(media.relativePath);
+      const transcript = hasSwappedVideoMain
+        ? undefined
+        : state.transcripts.find((item) => item.projectId === clip.projectId && item.mediaId === media.id);
       const targetAspect = body.targetAspectRatio ?? clip.aspectRatio;
       const clipDur = Math.max(0.5, clip.endTime - clip.startTime);
       const requestedPreset = body.preset ?? base.preset ?? 'auto';
       const commonOptions = {
-        hasAudio: media.hasAudio,
-        srcWidth: media.width,
-        srcHeight: media.height,
+        hasAudio: hasSwappedVideoMain ? Boolean(clip.mainSource?.hasAudio && !clip.mainSource?.muted) : media.hasAudio,
+        srcWidth: hasSwappedVideoMain ? (clip.mainSource?.srcWidth ?? media.width) : media.width,
+        srcHeight: hasSwappedVideoMain ? (clip.mainSource?.srcHeight ?? media.height) : media.height,
         respectUserCameraBox: Boolean(body.respectUserCameraBox),
         preset: requestedPreset,
         targetAspectRatio: targetAspect,
@@ -6165,7 +6219,7 @@ async function bootstrap() {
         const segStart = Math.max(0, Math.min(clipDur - 0.4, body.segmentRange.start));
         const segEnd = Math.max(segStart + 0.4, Math.min(clipDur, body.segmentRange.end));
         const segmentLayout = await suggestSmartLayout(
-          storage.getFilePath(media.relativePath),
+          activeMainPath,
           clip.startTime + segStart,
           clip.startTime + segEnd,
           transcript?.segments ?? [],
@@ -6204,7 +6258,7 @@ async function bootstrap() {
         };
       } else {
         const nextLayout = await suggestSmartLayout(
-          storage.getFilePath(media.relativePath),
+          activeMainPath,
           clip.startTime,
           clip.endTime,
           transcript?.segments ?? [],

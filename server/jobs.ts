@@ -1,8 +1,10 @@
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { promisify } from 'util';
 import {
   analyzeAudioEnergyForClips,
   analyzeTranscriptForClips,
@@ -28,7 +30,11 @@ import {
 import {
   applyTimelineMediaComposition,
   clipHasTimelineMedia,
+  probeMediaLibraryAsset,
 } from './timelineMedia.ts';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
 import { detectSplitScreenTracks } from './splitScreen.ts';
 import { analyzeAdaptiveFraming, type AdaptiveFramingPlan } from './adaptiveFraming.ts';
 import { localSpeakerProvider } from './providers.ts';
@@ -1344,6 +1350,120 @@ async function runPipeline(
   }
 }
 
+async function resolveEffectiveClipMainMedia(
+  clip: Clip,
+  media: MediaFile
+): Promise<{
+  mediaPath: string;
+  startTime: number;
+  endTime: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  isSwapped: boolean;
+  selectedAiLayoutOverride?: AiAvailableLayoutId;
+}> {
+  const originalPath = storage.getFilePath(media.relativePath);
+  const swapped = clip.mainSource;
+  if (!swapped || !storage.fileExists(swapped.relativePath) || swapped.relativePath === media.relativePath) {
+    return {
+      mediaPath: originalPath,
+      startTime: clip.startTime,
+      endTime: clip.endTime,
+      width: media.width,
+      height: media.height,
+      hasAudio: media.hasAudio,
+      isSwapped: false,
+      selectedAiLayoutOverride: clip.selectedAiLayout,
+    };
+  }
+
+  const assetPath = storage.getFilePath(swapped.relativePath);
+  const selectedAiLayoutOverride =
+    swapped.fitMode === 'contain' && !clip.manualCrop
+      ? 'fit'
+      : clip.selectedAiLayout;
+
+  if (swapped.kind === 'image') {
+    const probed = await probeMediaLibraryAsset(assetPath, 'image').catch(() => undefined);
+    const rawW = probed?.width ?? swapped.srcWidth ?? media.width;
+    const rawH = probed?.height ?? swapped.srcHeight ?? media.height;
+    const width = Math.max(16, rawW - (rawW % 2));
+    const height = Math.max(16, rawH - (rawH % 2));
+    const dur = Math.max(0.5, clip.endTime - clip.startTime);
+
+    const cacheDir = storage.getFilePath(path.join('media_library', clip.projectId, '.cache'));
+    await fs.promises.mkdir(cacheDir, { recursive: true });
+    const hash = crypto
+      .createHash('sha1')
+      .update(`${assetPath}|${dur.toFixed(2)}`)
+      .digest('hex')
+      .slice(0, 14);
+    const cachedMp4 = path.join(cacheDir, `main-img-${hash}.mp4`);
+    const exists =
+      fs.existsSync(cachedMp4) &&
+      (await fs.promises.stat(cachedMp4).then((s) => s.size > 1024).catch(() => false));
+    if (!exists) {
+      const tmpMp4 = `${cachedMp4}.tmp.mp4`;
+      await execFileAsync(
+        FFMPEG_PATH,
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-i',
+          assetPath,
+          '-t',
+          dur.toFixed(3),
+          '-vf',
+          'scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          tmpMp4,
+        ],
+        { maxBuffer: 20 * 1024 * 1024 }
+      );
+      await fs.promises.rename(tmpMp4, cachedMp4);
+    }
+
+    return {
+      mediaPath: cachedMp4,
+      startTime: 0,
+      endTime: dur,
+      width,
+      height,
+      hasAudio: false,
+      isSwapped: true,
+      selectedAiLayoutOverride,
+    };
+  }
+
+  const probed = await probeMediaLibraryAsset(assetPath, 'video').catch(() => undefined);
+  const durCap = Math.max(0.5, probed?.durationSec ?? swapped.durationSec ?? clip.endTime);
+  const startTime = Math.max(0, Math.min(Math.max(0, durCap - 0.5), clip.startTime));
+  const endTime = Math.max(startTime + 0.4, Math.min(durCap, clip.endTime));
+  const width = probed?.width ?? swapped.srcWidth ?? media.width;
+  const height = probed?.height ?? swapped.srcHeight ?? media.height;
+  const hasAudio = swapped.muted ? false : Boolean(probed?.hasAudio ?? swapped.hasAudio);
+
+  return {
+    mediaPath: assetPath,
+    startTime,
+    endTime,
+    width,
+    height,
+    hasAudio,
+    isSwapped: true,
+    selectedAiLayoutOverride,
+  };
+}
+
 export async function renderClipAsset(
   clip: Clip,
   media: MediaFile,
@@ -1355,20 +1475,27 @@ export async function renderClipAsset(
 
   try {
     storage.ensureProjectDirs(clip.projectId);
-    const originalPath = storage.getFilePath(media.relativePath);
+    const effMain = await resolveEffectiveClipMainMedia(clip, media);
+    const originalPath = effMain.mediaPath;
+    const effStart = effMain.startTime;
+    const effEnd = effMain.endTime;
+    const effWidth = effMain.width;
+    const effHeight = effMain.height;
+    const effHasAudio = effMain.hasAudio;
     let adaptiveFraming: AdaptiveFramingPlan | undefined;
     let speakerTurns: Array<{ start: number; end: number; speaker: string }> | undefined;
 
-    const clipTranscript = transcript?.segments.filter((segment) => segment.end > clip.startTime && segment.start < clip.endTime) ?? [];
-    if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true' && transcript &&
+    const effectiveTranscript = effMain.isSwapped ? undefined : transcript;
+    const clipTranscript = effectiveTranscript?.segments.filter((segment) => segment.end > effStart && segment.start < effEnd) ?? [];
+    if (process.env.SPEAKER_DIARIZATION_ENABLED === 'true' && effectiveTranscript &&
         !clipTranscript.some((segment) => segment.speaker || segment.speakers?.length)) {
       const rangeAudioPath = storage.getFilePath(path.join('audio', clip.projectId, `.diarize-${crypto.randomUUID()}.mp3`));
       try {
-        await extractAudio(originalPath, rangeAudioPath, clip.startTime, clip.endTime - clip.startTime);
+        await extractAudio(originalPath, rangeAudioPath, effStart, effEnd - effStart);
         const localTurns = await localSpeakerProvider.diarize(rangeAudioPath);
-        speakerTurns = localTurns.map((turn) => ({ ...turn, start: turn.start + clip.startTime, end: turn.end + clip.startTime }));
-        applySpeakerLabelsToSegments(transcript.segments, speakerTurns);
-        transcript.updatedAt = new Date().toISOString();
+        speakerTurns = localTurns.map((turn) => ({ ...turn, start: turn.start + effStart, end: turn.end + effStart }));
+        applySpeakerLabelsToSegments(effectiveTranscript.segments, speakerTurns);
+        effectiveTranscript.updatedAt = new Date().toISOString();
         db.commit();
       } catch (error) {
         console.warn('Diarização do transcript existente ignorada:', error instanceof Error ? error.message : error);
@@ -1379,17 +1506,17 @@ export async function renderClipAsset(
 
     if (clip.framingMode === 'smart_layout' && !clip.smartLayout) {
       try {
-        const defaults = createDefaultSmartLayout(clip.endTime - clip.startTime);
+        const defaults = createDefaultSmartLayout(effEnd - effStart);
         clip.smartLayout = await suggestSmartLayout(
           originalPath,
-          clip.startTime,
-          clip.endTime,
-          transcript?.segments ?? [],
+          effStart,
+          effEnd,
+          effectiveTranscript?.segments ?? [],
           defaults.camera,
           {
-            hasAudio: media.hasAudio,
-            srcWidth: media.width,
-            srcHeight: media.height,
+            hasAudio: effHasAudio,
+            srcWidth: effWidth,
+            srcHeight: effHeight,
             targetAspectRatio: clip.aspectRatio,
             allowedAiLayouts: clip.aiLayouts,
             fitCropRatio: clip.fitCropRatio,
@@ -1398,7 +1525,7 @@ export async function renderClipAsset(
         db.commit();
       } catch (error) {
         console.warn('Sugestão automática do Smart Layout ignorada:', error instanceof Error ? error.message : error);
-        clip.smartLayout = createDefaultSmartLayout(clip.endTime - clip.startTime);
+        clip.smartLayout = createDefaultSmartLayout(effEnd - effStart);
       }
     }
 
@@ -1408,10 +1535,10 @@ export async function renderClipAsset(
         const res = await analyzeClipForAutoZoom({
           clip,
           mediaPath: originalPath,
-          srcWidth: media.width,
-          srcHeight: media.height,
-          hasAudio: media.hasAudio,
-          segments: transcript?.segments ?? [],
+          srcWidth: effWidth,
+          srcHeight: effHeight,
+          hasAudio: effHasAudio,
+          segments: effectiveTranscript?.segments ?? [],
           speakerTurns,
         });
         sharedTracking = res.tracking;
@@ -1421,7 +1548,7 @@ export async function renderClipAsset(
             ? baseCfg.keyframes
             : generateAutoZoomKeyframes({
                 analysis: res.analysis,
-                clipDuration: Math.max(0.5, clip.endTime - clip.startTime),
+                clipDuration: Math.max(0.5, effEnd - effStart),
                 aspectRatio: clip.aspectRatio,
                 framingMode: clip.framingMode,
                 config: baseCfg,
@@ -1446,13 +1573,13 @@ export async function renderClipAsset(
       if (sharedTracking) {
         adaptiveFraming = buildAdaptiveFramingFromUnifiedTracking(sharedTracking);
       }
-      if (!adaptiveFraming && transcript?.segments.some((segment) => segment.speaker || segment.speakers?.length)) {
+      if (!adaptiveFraming && effectiveTranscript?.segments.some((segment) => segment.speaker || segment.speakers?.length)) {
         try {
           adaptiveFraming = await analyzeAdaptiveFraming(
             originalPath,
-            clip.startTime,
-            clip.endTime,
-            transcript.segments,
+            effStart,
+            effEnd,
+            effectiveTranscript.segments,
             speakerTurns
           );
         } catch (error) {
@@ -1462,8 +1589,8 @@ export async function renderClipAsset(
       if (!adaptiveFraming && (!clip.splitScreen || !clip.splitScreen.autoDetected)) {
         clip.splitScreen = await detectSplitScreenTracks(
           originalPath,
-          clip.startTime,
-          clip.endTime,
+          effStart,
+          effEnd,
           clip.splitScreen
         );
         db.commit();
@@ -1473,12 +1600,13 @@ export async function renderClipAsset(
     const subRelPath = path.join('subtitles', clip.projectId, `${clip.id}.ass`);
     const subAbsPath = storage.getFilePath(subRelPath);
 
-    let activeTranscript = transcript;
+    let activeTranscript = effectiveTranscript;
     let renderSegments = activeTranscript?.segments ?? [];
 
     const wantsCaptionTranslation = Boolean(
-      clip.captionTranslation?.enabled ||
-        (clip.enhancements?.captionTranslation && clip.enhancements.captionTranslationLanguage)
+      !effMain.isSwapped &&
+      (clip.captionTranslation?.enabled ||
+        (clip.enhancements?.captionTranslation && clip.enhancements.captionTranslationLanguage))
     );
     if (wantsCaptionTranslation) {
       if (!clip.captionTranslation || clip.captionTranslation.segments.length === 0) {
@@ -1518,7 +1646,8 @@ export async function renderClipAsset(
     let dubAudioPath: string | undefined;
     let dubIsPreMixed = false;
     const wantsVoiceDubbing = Boolean(
-      media.hasAudio &&
+      !effMain.isSwapped &&
+      effHasAudio &&
         (clip.voiceDubbing?.enabled ||
           (clip.enhancements?.voiceDubbing && clip.enhancements.voiceDubbingLanguage))
     );
@@ -1588,14 +1717,14 @@ export async function renderClipAsset(
     let enhancedAudioPath: string | undefined;
     if (
       !dubAudioPath &&
-      media.hasAudio &&
+      effHasAudio &&
       (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)
     ) {
       try {
         const enhancedRes = await ensureEnhancedAudioForClip({
           clip,
           mediaPath: originalPath,
-          hasAudio: media.hasAudio,
+          hasAudio: effHasAudio,
         });
         if (enhancedRes) {
           enhancedAudioPath = enhancedRes.wavPath;
@@ -1610,15 +1739,15 @@ export async function renderClipAsset(
     }
 
     if (clip.talkingEdit) {
-      const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
+      const clipDuration = Math.max(0.5, effEnd - effStart);
       const keptIntervals = clip.talkingEdit.smartCuts.enabled
         ? getKeptIntervals(clip.talkingEdit.smartCuts.segments, clipDuration)
         : [{ sourceStart: 0, sourceEnd: clipDuration, editedStart: 0, editedEnd: clipDuration }];
 
       const { segments: remappedSegs, editedDuration } = remapSegmentsAfterCuts(
         renderSegments,
-        clip.startTime,
-        clip.endTime,
+        effStart,
+        effEnd,
         keptIntervals
       );
 
@@ -1678,11 +1807,11 @@ export async function renderClipAsset(
         originalPath,
         outClipPath: clipAbsPath,
         assPath: subAbsPath,
-        startTime: clip.startTime,
-        endTime: clip.endTime,
-        srcWidth: media.width,
-        srcHeight: media.height,
-        hasAudio: media.hasAudio,
+        startTime: effStart,
+        endTime: effEnd,
+        srcWidth: effWidth,
+        srcHeight: effHeight,
+        hasAudio: effHasAudio,
         aspectRatio: clip.aspectRatio,
         framingMode: clip.framingMode,
         cropOffsetX: clip.cropOffsetX,
@@ -1695,7 +1824,7 @@ export async function renderClipAsset(
             }
           : undefined,
         subtitleEnabled:
-          clip.subtitleStyle.enabled ||
+          (!effMain.isSwapped && clip.subtitleStyle.enabled) ||
           Boolean(hookConfigForRender?.enabled) ||
           Boolean(clip.motionGraphics?.enabled),
         subtitlePosition: clip.subtitleStyle.position,
@@ -1747,18 +1876,18 @@ export async function renderClipAsset(
     const effectiveHookTitle = clip.autoHook?.headlineText?.trim() || clip.title;
     const scRemap = remapTranscriptWithSpeechCleanup({
       segments: renderSegments,
-      clipStart: clip.startTime,
-      clipEnd: clip.endTime,
+      clipStart: effStart,
+      clipEnd: effEnd,
       speechCleanup: clip.speechCleanup,
     });
-    const effectiveEndTimeForAss = clip.startTime + scRemap.editedDuration;
+    const effectiveEndTimeForAss = effStart + scRemap.editedDuration;
 
     const emojiOverlays: EmojiOverlayPlacement[] = [];
     const assContent = generateAssContent(
       scRemap.segments,
       clip.subtitleStyle,
       clip.aspectRatio,
-      clip.startTime,
+      effStart,
       effectiveEndTimeForAss,
       clip.autoHook,
       effectiveHookTitle,
@@ -1792,21 +1921,21 @@ export async function renderClipAsset(
       originalPath,
       outClipPath: clipAbsPath,
       assPath: subAbsPath,
-      startTime: clip.startTime,
-      endTime: clip.endTime,
-      srcWidth: media.width,
-      srcHeight: media.height,
-      hasAudio: media.hasAudio,
+      startTime: effStart,
+      endTime: effEnd,
+      srcWidth: effWidth,
+      srcHeight: effHeight,
+      hasAudio: effHasAudio,
       aspectRatio: clip.aspectRatio,
       cropOffsetX: clip.cropOffsetX,
       framingMode: clip.framingMode,
-      selectedAiLayout: clip.selectedAiLayout,
+      selectedAiLayout: effMain.selectedAiLayoutOverride,
       fitCropRatio: clip.fitCropRatio,
       splitScreen: clip.splitScreen,
       smartLayout: clip.smartLayout,
       adaptiveFraming,
       subtitleEnabled:
-        clip.subtitleStyle.enabled ||
+        (!effMain.isSwapped && clip.subtitleStyle.enabled) ||
         Boolean(clip.autoHook?.enabled) ||
         Boolean(clip.motionGraphics?.enabled),
       subtitlePosition: clip.subtitleStyle.position,
@@ -1885,7 +2014,13 @@ export async function renderLocalizedClipVariant(params: {
   } = params;
 
   storage.ensureProjectDirs(clip.projectId);
-  const originalPath = storage.getFilePath(media.relativePath);
+  const effMain = await resolveEffectiveClipMainMedia(clip, media);
+  const originalPath = effMain.mediaPath;
+  const effStart = effMain.startTime;
+  const effEnd = effMain.endTime;
+  const effWidth = effMain.width;
+  const effHeight = effMain.height;
+  const effHasAudio = effMain.hasAudio;
   const safeLang = (language || 'active').replace(/[^a-zA-Z0-9_-]/g, '');
   const variantTag = `${subtitleSource}-${audioMode}-${safeLang}`;
   const outRelPath = path.join('clips', clip.projectId, `${clip.id}-${variantTag}.mp4`);
@@ -1908,12 +2043,14 @@ export async function renderLocalizedClipVariant(params: {
     }
   }
 
-  const renderSegments = resolveClipExportTranscriptSegments({
-    clip,
-    baseSegments: transcript?.segments ?? [],
-    source: subtitleSource,
-    language,
-  });
+  const renderSegments = effMain.isSwapped
+    ? []
+    : resolveClipExportTranscriptSegments({
+        clip,
+        baseSegments: transcript?.segments ?? [],
+        source: subtitleSource,
+        language,
+      });
 
   const targetVersionDub = language
     ? clip.localizedVersions?.[language]?.voiceDubbing
@@ -1923,7 +2060,8 @@ export async function renderLocalizedClipVariant(params: {
   let dubAudioPath: string | undefined;
   let dubIsPreMixed = false;
   if (
-    media.hasAudio &&
+    !effMain.isSwapped &&
+    effHasAudio &&
     audioMode !== 'original' &&
     (audioMode === 'dubbed' || effectiveDubCfg?.enabled) &&
     effectiveDubCfg
@@ -1948,26 +2086,26 @@ export async function renderLocalizedClipVariant(params: {
   }
 
   const enhancedAudioPath =
-    !dubAudioPath && media.hasAudio && (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)
+    !dubAudioPath && effHasAudio && (clip.enhanceAudio?.enabled || clip.enhancements?.enhanceAudio)
       ? (
           await ensureEnhancedAudioForClip({
             clip,
             mediaPath: originalPath,
-            hasAudio: media.hasAudio,
+            hasAudio: effHasAudio,
           }).catch(() => undefined)
         )?.wavPath
       : undefined;
 
   if (clip.talkingEdit) {
-    const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
+    const clipDuration = Math.max(0.5, effEnd - effStart);
     const keptIntervals = clip.talkingEdit.smartCuts.enabled
       ? getKeptIntervals(clip.talkingEdit.smartCuts.segments, clipDuration)
       : [{ sourceStart: 0, sourceEnd: clipDuration, editedStart: 0, editedEnd: clipDuration }];
 
     const { segments: remappedSegs, editedDuration } = remapSegmentsAfterCuts(
       renderSegments,
-      clip.startTime,
-      clip.endTime,
+      effStart,
+      effEnd,
       keptIntervals
     );
 
@@ -2002,20 +2140,21 @@ export async function renderLocalizedClipVariant(params: {
       originalPath,
       outClipPath: outAbsPath,
       assPath: subAbsPath,
-      startTime: clip.startTime,
-      endTime: clip.endTime,
-      srcWidth: media.width,
-      srcHeight: media.height,
-      hasAudio: media.hasAudio,
+      startTime: effStart,
+      endTime: effEnd,
+      srcWidth: effWidth,
+      srcHeight: effHeight,
+      hasAudio: effHasAudio,
       aspectRatio: clip.aspectRatio,
       framingMode: clip.framingMode,
       cropOffsetX: clip.cropOffsetX,
       splitScreen: clip.splitScreen,
       smartLayout: clip.smartLayout,
       subtitleEnabled:
-        clip.subtitleStyle.enabled ||
-        subtitleSource === 'translated' ||
-        subtitleSource === 'bilingual' ||
+        (!effMain.isSwapped &&
+          (clip.subtitleStyle.enabled ||
+            subtitleSource === 'translated' ||
+            subtitleSource === 'bilingual')) ||
         Boolean(clip.autoHook?.enabled) ||
         Boolean(clip.motionGraphics?.enabled),
       subtitlePosition: clip.subtitleStyle.position,
@@ -2039,17 +2178,17 @@ export async function renderLocalizedClipVariant(params: {
   const effectiveHookTitle = clip.autoHook?.headlineText?.trim() || clip.title;
   const scRemap = remapTranscriptWithSpeechCleanup({
     segments: renderSegments,
-    clipStart: clip.startTime,
-    clipEnd: clip.endTime,
+    clipStart: effStart,
+    clipEnd: effEnd,
     speechCleanup: clip.speechCleanup,
   });
-  const effectiveEndTimeForAss = clip.startTime + scRemap.editedDuration;
+  const effectiveEndTimeForAss = effStart + scRemap.editedDuration;
   const emojiOverlays: EmojiOverlayPlacement[] = [];
   const assContent = generateAssContent(
     scRemap.segments,
     clip.subtitleStyle,
     clip.aspectRatio,
-    clip.startTime,
+    effStart,
     effectiveEndTimeForAss,
     clip.autoHook,
     effectiveHookTitle,
@@ -2080,22 +2219,23 @@ export async function renderLocalizedClipVariant(params: {
     originalPath,
     outClipPath: outAbsPath,
     assPath: subAbsPath,
-    startTime: clip.startTime,
-    endTime: clip.endTime,
-    srcWidth: media.width,
-    srcHeight: media.height,
-    hasAudio: media.hasAudio,
+    startTime: effStart,
+    endTime: effEnd,
+    srcWidth: effWidth,
+    srcHeight: effHeight,
+    hasAudio: effHasAudio,
     aspectRatio: clip.aspectRatio,
     cropOffsetX: clip.cropOffsetX,
     framingMode: clip.framingMode,
-    selectedAiLayout: clip.selectedAiLayout,
+    selectedAiLayout: effMain.selectedAiLayoutOverride,
     fitCropRatio: clip.fitCropRatio,
     splitScreen: clip.splitScreen,
     smartLayout: clip.smartLayout,
     subtitleEnabled:
-      clip.subtitleStyle.enabled ||
-      subtitleSource === 'translated' ||
-      subtitleSource === 'bilingual' ||
+      (!effMain.isSwapped &&
+        (clip.subtitleStyle.enabled ||
+          subtitleSource === 'translated' ||
+          subtitleSource === 'bilingual')) ||
       Boolean(clip.autoHook?.enabled) ||
       Boolean(clip.motionGraphics?.enabled),
     subtitlePosition: clip.subtitleStyle.position,

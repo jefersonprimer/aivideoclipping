@@ -15,6 +15,8 @@ import type {
   MediaLibraryKind,
   PipOverlayAspectRatio,
   TimelineAudioOverlayItem,
+  TimelineLayerFramingMode,
+  TimelineMainSourceConfig,
   TimelineMediaOverlayFit,
   TimelineMediaOverlayItem,
   TimelineMediaSequenceConfig,
@@ -131,6 +133,24 @@ function buildTimelineAssetCropFilterPrefix(
   return `crop=w='max(2,floor(iw*${w}/2)*2)':h='max(2,floor(ih*${h}/2)*2)':x='min(iw-ow,max(0,floor(iw*${x})))':y='min(ih-oh,max(0,floor(ih*${y})))',`;
 }
 
+function buildCoverCropFilter(
+  targetW: number,
+  targetH: number,
+  framingMode?: TimelineLayerFramingMode,
+  cropOffsetX?: number,
+  cropOffsetY?: number
+): string {
+  if (framingMode !== 'manual') {
+    return `crop=${targetW}:${targetH}`;
+  }
+  const ox = clamp(Number(cropOffsetX ?? 0.5), 0, 1, 0.5);
+  const oy = clamp(Number(cropOffsetY ?? 0.5), 0, 1, 0.5);
+  if (Math.abs(ox - 0.5) < 0.005 && Math.abs(oy - 0.5) < 0.005) {
+    return `crop=${targetW}:${targetH}`;
+  }
+  return `crop=${targetW}:${targetH}:x='(iw-ow)*${ox.toFixed(3)}':y='(ih-oh)*${oy.toFixed(3)}'`;
+}
+
 export interface MediaAssetProbeResult {
   durationSec?: number;
   width?: number;
@@ -233,6 +253,42 @@ export function sanitizeAllowedClipAssetPath(
   return osPath;
 }
 
+export function sanitizeMainSource(
+  raw: unknown,
+  projectId: string
+): TimelineMainSourceConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<TimelineMainSourceConfig>;
+  const cleanRel = sanitizeAllowedClipAssetPath(obj.relativePath, projectId);
+  if (!cleanRel) return undefined;
+  const kind: 'image' | 'video' = obj.kind === 'image' ? 'image' : 'video';
+  return {
+    libraryItemId:
+      typeof obj.libraryItemId === 'string' && obj.libraryItemId.trim()
+        ? obj.libraryItemId.trim().slice(0, 64)
+        : undefined,
+    kind,
+    relativePath: cleanRel,
+    originalFilename: String(obj.originalFilename || path.basename(cleanRel)).slice(0, 140),
+    fitMode: obj.fitMode === 'contain' ? 'contain' : 'cover',
+    muted: Boolean(obj.muted),
+    volume: Number(clamp(Number(obj.volume ?? 1), 0, 1, 1).toFixed(2)),
+    srcWidth:
+      typeof obj.srcWidth === 'number' && Number.isFinite(obj.srcWidth)
+        ? obj.srcWidth
+        : undefined,
+    srcHeight:
+      typeof obj.srcHeight === 'number' && Number.isFinite(obj.srcHeight)
+        ? obj.srcHeight
+        : undefined,
+    durationSec:
+      typeof obj.durationSec === 'number' && Number.isFinite(obj.durationSec)
+        ? obj.durationSec
+        : undefined,
+    hasAudio: typeof obj.hasAudio === 'boolean' ? obj.hasAudio : undefined,
+  };
+}
+
 export function sanitizeMediaOverlays(
   rawList: unknown,
   projectId: string,
@@ -257,6 +313,10 @@ export function sanitizeMediaOverlays(
     const mode = item.mode === 'fullscreen' ? 'fullscreen' : 'overlay';
     const fitMode: TimelineMediaOverlayFit =
       item.fitMode === 'contain' ? 'contain' : 'cover';
+    const framingMode: TimelineLayerFramingMode =
+      item.framingMode === 'manual' ? 'manual' : 'center';
+    const cropOffsetX = Number(clamp(Number(item.cropOffsetX ?? 0.5), 0, 1, 0.5).toFixed(3));
+    const cropOffsetY = Number(clamp(Number(item.cropOffsetY ?? 0.5), 0, 1, 0.5).toFixed(3));
 
     out.push({
       id: typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `mov-${crypto.randomUUID().slice(0, 8)}`,
@@ -268,6 +328,9 @@ export function sanitizeMediaOverlays(
       endSec,
       mode,
       fitMode,
+      framingMode,
+      cropOffsetX,
+      cropOffsetY,
       x: Number(clamp(Number(item.x ?? 0.56), 0, 0.92, 0.56).toFixed(3)),
       y: Number(clamp(Number(item.y ?? 0.08), 0, 0.92, 0.08).toFixed(3)),
       width: Number(clamp(Number(item.width ?? 0.36), 0.14, 1, 0.36).toFixed(3)),
@@ -292,6 +355,16 @@ export function sanitizeMediaOverlays(
       durationSec:
         typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
           ? item.durationSec
+          : undefined,
+      sourceStartSec:
+        typeof item.sourceStartSec === 'number' && Number.isFinite(item.sourceStartSec) && item.sourceStartSec >= 0
+          ? Number(item.sourceStartSec.toFixed(2))
+          : undefined,
+      sourceEndSec:
+        typeof item.sourceEndSec === 'number' &&
+        Number.isFinite(item.sourceEndSec) &&
+        item.sourceEndSec > (typeof item.sourceStartSec === 'number' && Number.isFinite(item.sourceStartSec) ? item.sourceStartSec : 0) + 0.1
+          ? Number(item.sourceEndSec.toFixed(2))
           : undefined,
       hasAudio: typeof item.hasAudio === 'boolean' ? item.hasAudio : undefined,
     });
@@ -365,6 +438,9 @@ function sanitizeSequenceItems(
           ? item.sourceDurationSec
           : undefined,
       fitMode: item.fitMode === 'contain' ? 'contain' : 'cover',
+      framingMode: item.framingMode === 'manual' ? 'manual' : 'center',
+      cropOffsetX: Number(clamp(Number(item.cropOffsetX ?? 0.5), 0, 1, 0.5).toFixed(3)),
+      cropOffsetY: Number(clamp(Number(item.cropOffsetY ?? 0.5), 0, 1, 0.5).toFixed(3)),
       muted: Boolean(item.muted),
       volume: Number(clamp(Number(item.volume ?? 1), 0, 1, 1).toFixed(2)),
       crop: sanitizeMediaCropRect(item.crop),
@@ -503,8 +579,15 @@ export async function applyTimelineMediaComposition(params: {
         `[bgs_${tag}][fgs_${tag}]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,setsar=1${vLabel}`
       );
     } else {
+      const seqCoverCrop = buildCoverCropFilter(
+        outW,
+        outH,
+        item.framingMode,
+        item.cropOffsetX,
+        item.cropOffsetY
+      );
       filters.push(
-        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},fps=${fps},format=yuv420p,setsar=1${vLabel}`
+        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${seqCoverCrop},fps=${fps},format=yuv420p,setsar=1${vLabel}`
       );
     }
 
@@ -616,10 +699,56 @@ export async function applyTimelineMediaComposition(params: {
     if (ov.kind === 'image') {
       inputArgs.push('-loop', '1', '-t', dur.toFixed(3), '-i', abs);
     } else {
+      let effectiveOvAbs = abs;
+      const srcDur = probe.durationSec ?? ov.durationSec ?? dur;
+      const rawSrcStart = typeof ov.sourceStartSec === 'number' ? Math.max(0, ov.sourceStartSec) : 0;
+      const rawSrcEnd =
+        typeof ov.sourceEndSec === 'number' && ov.sourceEndSec > rawSrcStart + 0.15
+          ? Math.min(srcDur, ov.sourceEndSec)
+          : srcDur;
+      const needsSubSlice = rawSrcStart > 0.05 || rawSrcEnd < srcDur - 0.15;
+      if (needsSubSlice) {
+        const subSpan = Math.max(0.3, rawSrcEnd - rawSrcStart);
+        await fs.promises.mkdir(cacheDir, { recursive: true });
+        const hash = crypto
+          .createHash('sha1')
+          .update(`${abs}|${rawSrcStart.toFixed(2)}|${subSpan.toFixed(2)}`)
+          .digest('hex')
+          .slice(0, 14);
+        const slicePath = path.join(cacheDir, `ov-slice-${hash}.mp4`);
+        const cachedOk =
+          fs.existsSync(slicePath) &&
+          (await fs.promises.stat(slicePath).then((s) => s.size > 512).catch(() => false));
+        if (!cachedOk) {
+          const tmpSlice = `${slicePath}.tmp.mp4`;
+          const sliceArgs = [
+            '-y',
+            '-ss',
+            rawSrcStart.toFixed(3),
+            '-t',
+            subSpan.toFixed(3),
+            '-i',
+            abs,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '20',
+            '-pix_fmt',
+            'yuv420p',
+            ...(probe.hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
+            tmpSlice,
+          ];
+          await execFileAsync(FFMPEG_PATH, sliceArgs, { maxBuffer: 20 * 1024 * 1024 });
+          await fs.promises.rename(tmpSlice, slicePath);
+        }
+        effectiveOvAbs = slicePath;
+      }
       if (ov.loopVideo !== false) {
         inputArgs.push('-stream_loop', '-1');
       }
-      inputArgs.push('-t', dur.toFixed(3), '-i', abs);
+      inputArgs.push('-t', dur.toFixed(3), '-i', effectiveOvAbs);
     }
 
     const nextVLabel = `[v_ov_${i}]`;
@@ -639,8 +768,15 @@ export async function applyTimelineMediaComposition(params: {
           `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       } else {
+        const fsCoverCrop = buildCoverCropFilter(
+          outW,
+          outH,
+          ov.framingMode,
+          ov.cropOffsetX,
+          ov.cropOffsetY
+        );
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       }
       filters.push(
@@ -690,8 +826,15 @@ export async function applyTimelineMediaComposition(params: {
           `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
         );
       } else {
+        const winCoverCrop = buildCoverCropFilter(
+          dims.pipW,
+          dims.pipH,
+          ov.framingMode,
+          ov.cropOffsetX,
+          ov.cropOffsetY
+        );
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
         );
       }
 

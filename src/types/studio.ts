@@ -1883,6 +1883,7 @@ export interface MediaLibraryItem {
 
 export type TimelineMediaOverlayMode = 'overlay' | 'fullscreen';
 export type TimelineMediaOverlayFit = 'cover' | 'contain';
+export type TimelineLayerFramingMode = 'center' | 'manual';
 export type MediaCropAspectPreset = 'free' | 'original' | '9:16' | '16:9' | '1:1' | '4:5';
 
 export interface MediaCropRect {
@@ -1904,6 +1905,9 @@ export interface TimelineMediaOverlayItem {
   endSec: number;
   mode: TimelineMediaOverlayMode;
   fitMode: TimelineMediaOverlayFit;
+  framingMode?: TimelineLayerFramingMode;
+  cropOffsetX?: number;
+  cropOffsetY?: number;
   x: number;
   y: number;
   width: number;
@@ -1914,6 +1918,22 @@ export interface TimelineMediaOverlayItem {
   volume: number;
   loopVideo: boolean;
   crop?: MediaCropRect;
+  srcWidth?: number;
+  srcHeight?: number;
+  durationSec?: number;
+  sourceStartSec?: number;
+  sourceEndSec?: number;
+  hasAudio?: boolean;
+}
+
+export interface TimelineMainSourceConfig {
+  libraryItemId?: string;
+  kind: 'image' | 'video';
+  relativePath: string;
+  originalFilename: string;
+  fitMode?: TimelineMediaOverlayFit;
+  muted?: boolean;
+  volume?: number;
   srcWidth?: number;
   srcHeight?: number;
   durationSec?: number;
@@ -1940,6 +1960,9 @@ export interface TimelineSequenceItem {
   durationSec: number;
   sourceDurationSec?: number;
   fitMode: TimelineMediaOverlayFit;
+  framingMode?: TimelineLayerFramingMode;
+  cropOffsetX?: number;
+  cropOffsetY?: number;
   muted: boolean;
   volume: number;
   crop?: MediaCropRect;
@@ -2056,6 +2079,7 @@ export interface Clip {
   activeLocalizedLanguage?: string;
   pipOverlay?: PipOverlayConfig;
   manualCrop?: MediaCropRect | null;
+  mainSource?: TimelineMainSourceConfig | null;
   mediaOverlays?: TimelineMediaOverlayItem[];
   audioOverlays?: TimelineAudioOverlayItem[];
   mediaSequence?: TimelineMediaSequenceConfig;

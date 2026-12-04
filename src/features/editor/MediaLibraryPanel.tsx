@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   ArrowUp,
   Copy,
@@ -15,6 +16,7 @@ import {
   Music,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   Volume2,
@@ -87,6 +89,10 @@ interface MediaLibraryPanelProps {
   selectedOverlayLayerInfo?: { index: number; total: number } | null;
   onMoveOverlayLayer?: (id: string, direction: 'up' | 'down') => void;
   onDuplicateOverlay?: (id: string) => void;
+  onMakeOverlayMain?: (overlayId: string) => void;
+  onUseItemAsMain?: (item: MediaLibraryItem) => void;
+  hasActiveSwappedMain?: boolean;
+  onRestoreOriginalMain?: () => void;
   onOpenCropLayer?: (
     target:
       | { kind: 'overlay'; id: string }
@@ -142,6 +148,10 @@ export function MediaLibraryPanel({
   selectedOverlayLayerInfo,
   onMoveOverlayLayer,
   onDuplicateOverlay,
+  onMakeOverlayMain,
+  onUseItemAsMain,
+  hasActiveSwappedMain,
+  onRestoreOriginalMain,
   onOpenCropLayer,
 }: MediaLibraryPanelProps) {
   const [filter, setFilter] = useState<FilterTab>('all');
@@ -239,9 +249,19 @@ export function MediaLibraryPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={selectedOverlayLayerInfo.index <= 0}
-                    onClick={() => onMoveOverlayLayer(selectedOverlay.id, 'down')}
-                    title="Descer camada (renderizar atrás)"
+                    disabled={selectedOverlayLayerInfo.index <= 0 && !onMakeOverlayMain}
+                    onClick={() => {
+                      if (selectedOverlayLayerInfo.index <= 0 && onMakeOverlayMain) {
+                        onMakeOverlayMain(selectedOverlay.id);
+                      } else {
+                        onMoveOverlayLayer(selectedOverlay.id, 'down');
+                      }
+                    }}
+                    title={
+                      selectedOverlayLayerInfo.index <= 0 && onMakeOverlayMain
+                        ? 'Descer para Principal (trocar com Main)'
+                        : 'Descer camada (renderizar atrás)'
+                    }
                     className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
@@ -305,25 +325,115 @@ export function MediaLibraryPanel({
             </button>
           </div>
 
-          {/* Fit mode: Cover vs Contain */}
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-zinc-400">Enquadramento</span>
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#0F0F12] p-0.5">
-              {(['cover', 'contain'] as TimelineMediaOverlayFit[]).map((fit) => (
+          {/* Fit mode: Cover (Center / Manual) vs Contain */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-zinc-400">Enquadramento</span>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#0F0F12] p-0.5">
                 <button
-                  key={fit}
                   type="button"
-                  onClick={() => onUpdateOverlay(selectedOverlay.id, { fitMode: fit })}
-                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                    selectedOverlay.fitMode === fit
+                  onClick={() =>
+                    onUpdateOverlay(selectedOverlay.id, {
+                      fitMode: 'cover',
+                      framingMode: 'center',
+                      cropOffsetX: 0.5,
+                      cropOffsetY: 0.5,
+                      crop: undefined,
+                    })
+                  }
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    selectedOverlay.fitMode === 'cover' &&
+                    selectedOverlay.framingMode !== 'manual' &&
+                    !selectedOverlay.crop
                       ? 'bg-zinc-800 text-white'
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  {fit === 'cover' ? 'Preencher' : 'Ajustar'}
+                  Centro
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateOverlay(selectedOverlay.id, {
+                      fitMode: 'cover',
+                      framingMode: 'manual',
+                      crop: undefined,
+                    })
+                  }
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    selectedOverlay.fitMode === 'cover' &&
+                    selectedOverlay.framingMode === 'manual' &&
+                    !selectedOverlay.crop
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Manual
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateOverlay(selectedOverlay.id, { fitMode: 'contain' })
+                  }
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    selectedOverlay.fitMode === 'contain'
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Ajustar
+                </button>
+              </div>
             </div>
+
+            {selectedOverlay.fitMode === 'cover' &&
+              selectedOverlay.framingMode === 'manual' &&
+              !selectedOverlay.crop && (
+                <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-white/[0.06] bg-[#0F0F12] p-2.5">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Posição X</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        {Math.round((selectedOverlay.cropOffsetX ?? 0.5) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={selectedOverlay.cropOffsetX ?? 0.5}
+                      onChange={(e) =>
+                        onUpdateOverlay(selectedOverlay.id, {
+                          cropOffsetX: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-white"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Posição Y</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        {Math.round((selectedOverlay.cropOffsetY ?? 0.5) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={selectedOverlay.cropOffsetY ?? 0.5}
+                      onChange={(e) =>
+                        onUpdateOverlay(selectedOverlay.id, {
+                          cropOffsetY: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-white"
+                    />
+                  </div>
+                </div>
+              )}
           </div>
 
           {onOpenCropLayer && (
@@ -568,6 +678,33 @@ export function MediaLibraryPanel({
               )}
             </div>
           )}
+
+          {onMakeOverlayMain && (
+            <div className="border-t border-white/[0.06] pt-2.5">
+              <button
+                type="button"
+                onClick={() => onMakeOverlayMain(selectedOverlay.id)}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0F0F12] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-white/25 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+              >
+                <ArrowLeftRight className="h-3 w-3" />
+                Trocar com Principal (Main)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasActiveSwappedMain && onRestoreOriginalMain && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/25 bg-amber-500/[0.08] px-3 py-2 text-[11px] text-amber-100">
+          <span className="truncate font-medium">Fundo Principal trocado</span>
+          <button
+            type="button"
+            onClick={onRestoreOriginalMain}
+            className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30 transition-colors shrink-0 cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Restaurar original
+          </button>
         </div>
       )}
 
@@ -689,30 +826,130 @@ export function MediaLibraryPanel({
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-zinc-400">Enquadramento</span>
-              <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#0F0F12] p-0.5">
-                {(['cover', 'contain'] as TimelineMediaOverlayFit[]).map((fit) => (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-zinc-400">Enquadramento</span>
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#0F0F12] p-0.5">
                   <button
-                    key={fit}
                     type="button"
                     onClick={() =>
                       onUpdateSequenceItem(
                         selectedSequenceItem.edge,
                         selectedSequenceItem.item.id,
-                        { fitMode: fit }
+                        {
+                          fitMode: 'cover',
+                          framingMode: 'center',
+                          cropOffsetX: 0.5,
+                          cropOffsetY: 0.5,
+                          crop: undefined,
+                        }
                       )
                     }
-                    className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                      selectedSequenceItem.item.fitMode === fit
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      selectedSequenceItem.item.fitMode === 'cover' &&
+                      selectedSequenceItem.item.framingMode !== 'manual' &&
+                      !selectedSequenceItem.item.crop
                         ? 'bg-zinc-800 text-white'
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    {fit === 'cover' ? 'Preencher' : 'Ajustar'}
+                    Centro
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSequenceItem(
+                        selectedSequenceItem.edge,
+                        selectedSequenceItem.item.id,
+                        {
+                          fitMode: 'cover',
+                          framingMode: 'manual',
+                          crop: undefined,
+                        }
+                      )
+                    }
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      selectedSequenceItem.item.fitMode === 'cover' &&
+                      selectedSequenceItem.item.framingMode === 'manual' &&
+                      !selectedSequenceItem.item.crop
+                        ? 'bg-zinc-800 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Manual
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSequenceItem(
+                        selectedSequenceItem.edge,
+                        selectedSequenceItem.item.id,
+                        { fitMode: 'contain' }
+                      )
+                    }
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      selectedSequenceItem.item.fitMode === 'contain'
+                        ? 'bg-zinc-800 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Ajustar
+                  </button>
+                </div>
               </div>
+
+              {selectedSequenceItem.item.fitMode === 'cover' &&
+                selectedSequenceItem.item.framingMode === 'manual' &&
+                !selectedSequenceItem.item.crop && (
+                  <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-white/[0.06] bg-[#0F0F12] p-2.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                        <span>Posição X</span>
+                        <span className="font-mono text-zinc-200 tabular-nums">
+                          {Math.round((selectedSequenceItem.item.cropOffsetX ?? 0.5) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={selectedSequenceItem.item.cropOffsetX ?? 0.5}
+                        onChange={(e) =>
+                          onUpdateSequenceItem(
+                            selectedSequenceItem.edge,
+                            selectedSequenceItem.item.id,
+                            { cropOffsetX: Number(e.target.value) }
+                          )
+                        }
+                        className="w-full accent-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                        <span>Posição Y</span>
+                        <span className="font-mono text-zinc-200 tabular-nums">
+                          {Math.round((selectedSequenceItem.item.cropOffsetY ?? 0.5) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={selectedSequenceItem.item.cropOffsetY ?? 0.5}
+                        onChange={(e) =>
+                          onUpdateSequenceItem(
+                            selectedSequenceItem.edge,
+                            selectedSequenceItem.item.id,
+                            { cropOffsetY: Number(e.target.value) }
+                          )
+                        }
+                        className="w-full accent-white"
+                      />
+                    </div>
+                  </div>
+                )}
             </div>
 
             {onOpenCropLayer && (
@@ -1096,6 +1333,19 @@ export function MediaLibraryPanel({
                         >
                           Sobrepor
                         </button>
+                        {onUseItemAsMain && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUseItemAsMain(item);
+                            }}
+                            title="Definir como timeline Principal (Main)"
+                            className="pointer-events-auto rounded bg-indigo-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-400 cursor-pointer whitespace-nowrap"
+                          >
+                            Main
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={(e) => {

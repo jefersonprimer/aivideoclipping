@@ -344,6 +344,48 @@ function makeLayerId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export function getTimelineLayerObjectPosition(item: {
+  fitMode: TimelineMediaOverlayFit;
+  framingMode?: 'center' | 'manual';
+  cropOffsetX?: number;
+  cropOffsetY?: number;
+}): string {
+  if (item.fitMode === 'contain' || item.framingMode !== 'manual') {
+    return '50% 50%';
+  }
+  const ox = clamp(Number(item.cropOffsetX ?? 0.5), 0, 1, 0.5);
+  const oy = clamp(Number(item.cropOffsetY ?? 0.5), 0, 1, 0.5);
+  return `${Math.round(ox * 100)}% ${Math.round(oy * 100)}%`;
+}
+
+export function getTimelineOverlayLayoutLabel(
+  ov: Pick<
+    TimelineMediaOverlayItem,
+    'mode' | 'fitMode' | 'framingMode' | 'crop' | 'aspectRatio'
+  >
+): string {
+  const modeLabel = ov.mode === 'fullscreen' ? 'Tela Cheia' : 'Janela';
+  if (ov.crop) {
+    return `${modeLabel} · Crop`;
+  }
+  if (ov.fitMode === 'contain') {
+    return `${modeLabel} · Ajustar`;
+  }
+  if (ov.framingMode === 'manual') {
+    return `${modeLabel} · Manual`;
+  }
+  return `${modeLabel} · Preencher`;
+}
+
+export function getTimelineSequenceLayoutLabel(
+  item: Pick<TimelineSequenceItem, 'fitMode' | 'framingMode' | 'crop'>
+): string {
+  if (item.crop) return 'Crop Manual';
+  if (item.fitMode === 'contain') return 'Ajustar';
+  if (item.framingMode === 'manual') return 'Posição Manual';
+  return 'Preencher';
+}
+
 export function createDefaultMediaOverlayFromItem(
   item: MediaLibraryItem,
   atSec: number,
@@ -370,6 +412,9 @@ export function createDefaultMediaOverlayFromItem(
     endSec: Math.max(startSec + 0.5, endSec),
     mode,
     fitMode: 'cover',
+    framingMode: 'center',
+    cropOffsetX: 0.5,
+    cropOffsetY: 0.5,
     x: 0.3,
     y: 0.08,
     width: 0.42,
@@ -403,6 +448,9 @@ export function createDefaultSequenceItemFromItem(
     durationSec: defaultDur,
     sourceDurationSec: item.durationSec,
     fitMode: 'cover',
+    framingMode: 'center',
+    cropOffsetX: 0.5,
+    cropOffsetY: 0.5,
     muted: false,
     volume: 1,
     srcWidth: item.width,
