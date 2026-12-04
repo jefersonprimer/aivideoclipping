@@ -1,8 +1,11 @@
+import type React from 'react';
 import type {
   AspectRatio,
+  MediaCropRect,
   MediaLibraryItem,
   PipOverlayAspectRatio,
   TimelineAudioOverlayItem,
+  TimelineMediaOverlayFit,
   TimelineMediaOverlayItem,
   TimelineMediaOverlayMode,
   TimelineMediaSequenceConfig,
@@ -192,6 +195,110 @@ export interface ComputedTimelineOverlayLayout {
   heightPct: number;
 }
 
+export function isFullFrameCrop(crop?: Partial<MediaCropRect> | null): boolean {
+  if (!crop) return true;
+  const x = Number(crop.x ?? 0);
+  const y = Number(crop.y ?? 0);
+  const w = Number(crop.width ?? 1);
+  const h = Number(crop.height ?? 1);
+  return x <= 0.002 && y <= 0.002 && w >= 0.996 && h >= 0.996;
+}
+
+export function sanitizeClientMediaCropRect(
+  crop?: Partial<MediaCropRect> | null
+): MediaCropRect | undefined {
+  if (!crop) return undefined;
+  const x = Number(clamp(Number(crop.x ?? 0), 0, 0.95, 0).toFixed(4));
+  const y = Number(clamp(Number(crop.y ?? 0), 0, 0.95, 0).toFixed(4));
+  const width = Number(
+    clamp(Number(crop.width ?? 1), 0.05, Math.max(0.05, 1 - x), 1).toFixed(4)
+  );
+  const height = Number(
+    clamp(Number(crop.height ?? 1), 0.05, Math.max(0.05, 1 - y), 1).toFixed(4)
+  );
+  if (isFullFrameCrop({ x, y, width, height })) return undefined;
+  return {
+    x,
+    y,
+    width,
+    height,
+    ...(crop.aspectPreset ? { aspectPreset: crop.aspectPreset } : {}),
+    ...(crop.fitMode ? { fitMode: crop.fitMode } : {}),
+  };
+}
+
+export function getCroppedMediaAspect(
+  srcWidth?: number,
+  srcHeight?: number,
+  crop?: MediaCropRect | null
+): number {
+  const safeW = srcWidth && srcWidth > 0 ? srcWidth : 16;
+  const safeH = srcHeight && srcHeight > 0 ? srcHeight : 9;
+  const cropW = crop ? clamp(crop.width, 0.05, 1, 1) : 1;
+  const cropH = crop ? clamp(crop.height, 0.05, 1, 1) : 1;
+  return Math.max(0.15, (safeW * cropW) / Math.max(0.01, safeH * cropH));
+}
+
+export function computeCroppedInnerElementStyle(
+  crop?: MediaCropRect | null
+): React.CSSProperties | undefined {
+  if (!crop || isFullFrameCrop(crop)) return undefined;
+  const w = clamp(crop.width, 0.05, 1, 1);
+  const h = clamp(crop.height, 0.05, 1, 1);
+  const x = clamp(crop.x, 0, 0.95, 0);
+  const y = clamp(crop.y, 0, 0.95, 0);
+  return {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    maxWidth: 'none',
+    maxHeight: 'none',
+    width: `${(1 / w) * 100}%`,
+    height: `${(1 / h) * 100}%`,
+    objectFit: 'fill',
+    transform: `translate3d(${-x * 100}%, ${-y * 100}%, 0)`,
+  };
+}
+
+export function computeCroppedViewportBoxStyle(params: {
+  containerAspect: number;
+  croppedSourceAspect: number;
+  fitMode: TimelineMediaOverlayFit;
+}): React.CSSProperties {
+  const { containerAspect, croppedSourceAspect, fitMode } = params;
+  const c = Math.max(0.15, containerAspect);
+  const s = Math.max(0.15, croppedSourceAspect);
+
+  if (Math.abs(s - c) < 0.015) {
+    return { width: '100%', height: '100%' };
+  }
+
+  if (fitMode === 'contain') {
+    if (s >= c) {
+      return {
+        width: '100%',
+        height: `${(c / s) * 100}%`,
+      };
+    }
+    return {
+      height: '100%',
+      width: `${(s / c) * 100}%`,
+    };
+  }
+
+  // cover
+  if (s >= c) {
+    return {
+      height: '100%',
+      width: `${(s / c) * 100}%`,
+    };
+  }
+  return {
+    width: '100%',
+    height: `${(c / s) * 100}%`,
+  };
+}
+
 export function computeTimelineOverlayBoxLayout(params: {
   overlay: TimelineMediaOverlayItem;
   aspectRatio: AspectRatio;
@@ -200,8 +307,10 @@ export function computeTimelineOverlayBoxLayout(params: {
 }): ComputedTimelineOverlayLayout {
   const { overlay, aspectRatio, fallbackSrcWidth, fallbackSrcHeight } = params;
   const canvasRatio = getCanvasAspectNumeric(aspectRatio);
-  const srcW = overlay.srcWidth ?? fallbackSrcWidth;
-  const srcH = overlay.srcHeight ?? fallbackSrcHeight;
+  const rawW = overlay.srcWidth ?? fallbackSrcWidth;
+  const rawH = overlay.srcHeight ?? fallbackSrcHeight;
+  const srcW = rawW && overlay.crop ? Math.max(16, rawW * clamp(overlay.crop.width, 0.05, 1, 1)) : rawW;
+  const srcH = rawH && overlay.crop ? Math.max(16, rawH * clamp(overlay.crop.height, 0.05, 1, 1)) : rawH;
   const ovRatio = Math.max(
     0.25,
     getPipAspectNumeric(overlay.aspectRatio as PipOverlayAspectRatio, srcW, srcH)

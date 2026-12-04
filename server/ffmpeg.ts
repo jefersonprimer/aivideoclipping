@@ -20,6 +20,7 @@ import type {
   EnhancementOptions,
   FitLayoutCropRatio,
   FramingMode,
+  MediaCropRect,
   MotionGraphicsConfig,
   PipOverlayConfig,
   SplitScreenConfig,
@@ -28,6 +29,7 @@ import type {
   SubtitleStyle,
   TranscriptSegment,
 } from './types.ts';
+import { computeEvenCropPixels } from './timelineMedia.ts';
 import {
   buildFfmpegPipOverlayPlan,
   type PipFfmpegOverlayPlan,
@@ -595,6 +597,7 @@ export interface RenderClipParams {
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
   pipOverlay?: PipOverlayConfig;
+  manualCrop?: MediaCropRect | null;
   pipVideoPath?: string;
   pipOverlayCacheDir?: string;
   pipSrcWidth?: number;
@@ -1485,7 +1488,31 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     }
 
     let baseFilters: string[];
-    if (params.selectedAiLayout === 'fit') {
+    if (params.manualCrop) {
+      const { cropW: mcW, cropH: mcH, cropX: mcX, cropY: mcY } = computeEvenCropPixels(
+        params.manualCrop,
+        srcWidth,
+        srcHeight
+      );
+      const mcRatio = mcW / Math.max(1, mcH);
+      const ratioMatches = Math.abs(mcRatio - targetRatio) < 0.025;
+      if (params.manualCrop.fitMode === 'cover') {
+        baseFilters = [
+          `${vSourceLabel}crop=${mcW}:${mcH}:${mcX}:${mcY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1[vbase]`,
+        ];
+      } else if (ratioMatches) {
+        baseFilters = [
+          `${vSourceLabel}crop=${mcW}:${mcH}:${mcX}:${mcY},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`,
+        ];
+      } else {
+        baseFilters = [
+          `${vSourceLabel}crop=${mcW}:${mcH}:${mcX}:${mcY},split=2[vcrop_bg_src][vcrop_fg_src]`,
+          `[vcrop_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.2,setsar=1[vcrop_bg]`,
+          `[vcrop_fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[vcrop_fg]`,
+          `[vcrop_bg][vcrop_fg]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]`,
+        ];
+      }
+    } else if (params.selectedAiLayout === 'fit') {
       const innerRatioMap: Record<Exclude<FitLayoutCropRatio, 'original'>, number> = {
         '16:9': 16 / 9,
         '4:3': 4 / 3,

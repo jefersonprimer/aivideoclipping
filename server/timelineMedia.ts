@@ -10,6 +10,8 @@ import {
 import { storage } from './storage.ts';
 import type {
   Clip,
+  MediaCropAspectPreset,
+  MediaCropRect,
   MediaLibraryKind,
   PipOverlayAspectRatio,
   TimelineAudioOverlayItem,
@@ -31,8 +33,102 @@ const ALLOWED_RATIOS = new Set<PipOverlayAspectRatio>([
   '4:5',
 ]);
 
+const ALLOWED_CROP_PRESETS = new Set<MediaCropAspectPreset>([
+  'free',
+  'original',
+  '9:16',
+  '16:9',
+  '1:1',
+  '4:5',
+]);
+
 function clamp(value: number, min: number, max: number, fallback: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+export function sanitizeMediaCropRect(rawCrop: unknown): MediaCropRect | undefined {
+  if (!rawCrop || typeof rawCrop !== 'object') return undefined;
+  const obj = rawCrop as Partial<MediaCropRect>;
+  const rawX = Number(obj.x ?? 0);
+  const rawY = Number(obj.y ?? 0);
+  const rawW = Number(obj.width ?? 1);
+  const rawH = Number(obj.height ?? 1);
+  if (
+    !Number.isFinite(rawX) ||
+    !Number.isFinite(rawY) ||
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawH)
+  ) {
+    return undefined;
+  }
+  const x = Number(clamp(rawX, 0, 0.95, 0).toFixed(4));
+  const y = Number(clamp(rawY, 0, 0.95, 0).toFixed(4));
+  const width = Number(clamp(rawW, 0.05, Math.max(0.05, 1 - x), 1).toFixed(4));
+  const height = Number(clamp(rawH, 0.05, Math.max(0.05, 1 - y), 1).toFixed(4));
+
+  const isFullFrame = x <= 0.002 && y <= 0.002 && width >= 0.996 && height >= 0.996;
+  if (isFullFrame) return undefined;
+
+  const aspectPreset =
+    obj.aspectPreset && ALLOWED_CROP_PRESETS.has(obj.aspectPreset)
+      ? obj.aspectPreset
+      : undefined;
+  const fitMode: TimelineMediaOverlayFit | undefined =
+    obj.fitMode === 'cover' || obj.fitMode === 'contain' ? obj.fitMode : undefined;
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    ...(aspectPreset ? { aspectPreset } : {}),
+    ...(fitMode ? { fitMode } : {}),
+  };
+}
+
+export function computeEvenCropPixels(
+  crop: MediaCropRect,
+  srcWidth: number,
+  srcHeight: number
+): { cropW: number; cropH: number; cropX: number; cropY: number } {
+  const evenSrcW = Math.max(2, srcWidth - (srcWidth % 2));
+  const evenSrcH = Math.max(2, srcHeight - (srcHeight % 2));
+  const minDimW = Math.min(evenSrcW, 16);
+  const minDimH = Math.min(evenSrcH, 16);
+
+  const x = Math.max(0, Math.min(0.95, crop.x));
+  const y = Math.max(0, Math.min(0.95, crop.y));
+  const w = Math.max(0.05, Math.min(1 - x, crop.width));
+  const h = Math.max(0.05, Math.min(1 - y, crop.height));
+
+  let cropW = Math.floor((evenSrcW * w) / 2) * 2;
+  cropW = Math.max(minDimW, Math.min(evenSrcW, cropW));
+  let cropH = Math.floor((evenSrcH * h) / 2) * 2;
+  cropH = Math.max(minDimH, Math.min(evenSrcH, cropH));
+
+  let cropX = Math.round((evenSrcW * x) / 2) * 2;
+  cropX = Math.max(0, Math.min(evenSrcW - cropW, cropX));
+  let cropY = Math.round((evenSrcH * y) / 2) * 2;
+  cropY = Math.max(0, Math.min(evenSrcH - cropH, cropY));
+
+  return { cropW, cropH, cropX, cropY };
+}
+
+function buildTimelineAssetCropFilterPrefix(
+  crop?: MediaCropRect,
+  srcWidth?: number,
+  srcHeight?: number
+): string {
+  if (!crop) return '';
+  if (srcWidth && srcHeight && srcWidth >= 16 && srcHeight >= 16) {
+    const { cropW, cropH, cropX, cropY } = computeEvenCropPixels(crop, srcWidth, srcHeight);
+    return `crop=${cropW}:${cropH}:${cropX}:${cropY},`;
+  }
+  const w = clamp(crop.width, 0.05, 1, 1).toFixed(4);
+  const h = clamp(crop.height, 0.05, 1, 1).toFixed(4);
+  const x = clamp(crop.x, 0, 0.95, 0).toFixed(4);
+  const y = clamp(crop.y, 0, 0.95, 0).toFixed(4);
+  return `crop=w='max(2,floor(iw*${w}/2)*2)':h='max(2,floor(ih*${h}/2)*2)':x='min(iw-ow,max(0,floor(iw*${x})))':y='min(ih-oh,max(0,floor(ih*${y})))',`;
 }
 
 export interface MediaAssetProbeResult {
@@ -184,6 +280,7 @@ export function sanitizeMediaOverlays(
       muted: item.muted !== false,
       volume: Number(clamp(Number(item.volume ?? 0.8), 0, 1, 0.8).toFixed(2)),
       loopVideo: item.loopVideo !== false,
+      crop: sanitizeMediaCropRect(item.crop),
       srcWidth:
         typeof item.srcWidth === 'number' && Number.isFinite(item.srcWidth)
           ? item.srcWidth
@@ -270,6 +367,7 @@ function sanitizeSequenceItems(
       fitMode: item.fitMode === 'contain' ? 'contain' : 'cover',
       muted: Boolean(item.muted),
       volume: Number(clamp(Number(item.volume ?? 1), 0, 1, 1).toFixed(2)),
+      crop: sanitizeMediaCropRect(item.crop),
       srcWidth:
         typeof item.srcWidth === 'number' && Number.isFinite(item.srcWidth)
           ? item.srcWidth
@@ -391,17 +489,22 @@ export async function applyTimelineMediaComposition(params: {
 
     const vLabel = `[v_${tag}]`;
     const aLabel = `[a_${tag}]`;
+    const seqCropPrefix = buildTimelineAssetCropFilterPrefix(
+      item.crop,
+      probe.width ?? item.srcWidth,
+      probe.height ?? item.srcHeight
+    );
 
     if (item.fitMode === 'contain') {
       filters.push(
-        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,split=2[bg_${tag}][fg_${tag}]`,
+        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}split=2[bg_${tag}][fg_${tag}]`,
         `[bg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[bgs_${tag}]`,
         `[fg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fgs_${tag}]`,
         `[bgs_${tag}][fgs_${tag}]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,setsar=1${vLabel}`
       );
     } else {
       filters.push(
-        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},fps=${fps},format=yuv420p,setsar=1${vLabel}`
+        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},fps=${fps},format=yuv420p,setsar=1${vLabel}`
       );
     }
 
@@ -520,19 +623,24 @@ export async function applyTimelineMediaComposition(params: {
     }
 
     const nextVLabel = `[v_ov_${i}]`;
+    const rawOvW = probe.width ?? ov.srcWidth;
+    const rawOvH = probe.height ?? ov.srcHeight;
+    const ovCropPrefix = buildTimelineAssetCropFilterPrefix(ov.crop, rawOvW, rawOvH);
+    const effOvW = rawOvW && ov.crop ? Math.max(16, Math.round(rawOvW * ov.crop.width)) : rawOvW;
+    const effOvH = rawOvH && ov.crop ? Math.max(16, Math.round(rawOvH * ov.crop.height)) : rawOvH;
 
     if (ov.mode === 'fullscreen') {
       const scaledLabel = `[ov_fs_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,split=2[ov_bg_${i}][ov_fg_${i}]`,
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
           `[ov_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[ov_bgs_${i}]`,
           `[ov_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ov_fgs_${i}]`,
           `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       } else {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       }
       filters.push(
@@ -557,13 +665,13 @@ export async function applyTimelineMediaComposition(params: {
           cycleDurationSec: 10,
           topY: ov.y,
           bottomY: ov.y,
-          srcWidth: probe.width ?? ov.srcWidth,
-          srcHeight: probe.height ?? ov.srcHeight,
+          srcWidth: effOvW,
+          srcHeight: effOvH,
         },
         outW,
         outH,
-        pipSrcW: probe.width ?? ov.srcWidth,
-        pipSrcH: probe.height ?? ov.srcHeight,
+        pipSrcW: effOvW,
+        pipSrcH: effOvH,
       });
 
       const { maskPngPath } = await ensurePipOverlayPngAssets({
@@ -579,11 +687,11 @@ export async function applyTimelineMediaComposition(params: {
       const scaledBase = `[ov_win_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
         );
       } else {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba${scaledBase}`
         );
       }
 

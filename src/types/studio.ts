@@ -1883,6 +1883,16 @@ export interface MediaLibraryItem {
 
 export type TimelineMediaOverlayMode = 'overlay' | 'fullscreen';
 export type TimelineMediaOverlayFit = 'cover' | 'contain';
+export type MediaCropAspectPreset = 'free' | 'original' | '9:16' | '16:9' | '1:1' | '4:5';
+
+export interface MediaCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  aspectPreset?: MediaCropAspectPreset;
+  fitMode?: TimelineMediaOverlayFit;
+}
 
 export interface TimelineMediaOverlayItem {
   id: string;
@@ -1903,6 +1913,7 @@ export interface TimelineMediaOverlayItem {
   muted: boolean;
   volume: number;
   loopVideo: boolean;
+  crop?: MediaCropRect;
   srcWidth?: number;
   srcHeight?: number;
   durationSec?: number;
@@ -1931,6 +1942,7 @@ export interface TimelineSequenceItem {
   fitMode: TimelineMediaOverlayFit;
   muted: boolean;
   volume: number;
+  crop?: MediaCropRect;
   srcWidth?: number;
   srcHeight?: number;
   hasAudio?: boolean;
@@ -2043,6 +2055,7 @@ export interface Clip {
   localizedVersions?: Record<string, ClipLocalizedVersion>;
   activeLocalizedLanguage?: string;
   pipOverlay?: PipOverlayConfig;
+  manualCrop?: MediaCropRect | null;
   mediaOverlays?: TimelineMediaOverlayItem[];
   audioOverlays?: TimelineAudioOverlayItem[];
   mediaSequence?: TimelineMediaSequenceConfig;

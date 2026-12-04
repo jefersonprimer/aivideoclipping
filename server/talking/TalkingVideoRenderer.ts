@@ -13,6 +13,7 @@ import type {
   AutoTransitionConfig,
   AutoZoomConfig,
   FramingMode,
+  MediaCropRect,
   MotionGraphicsConfig,
   SmartLayoutConfig,
   SplitScreenConfig,
@@ -21,6 +22,7 @@ import type {
   TalkingExportCodec,
   TalkingExportResolution,
 } from '../types.ts';
+import { computeEvenCropPixels } from '../timelineMedia.ts';
 import {
   buildAutoSfxFilterGraph,
   resolveEffectiveAutoSfxEvents,
@@ -115,6 +117,7 @@ export interface RenderTalkingClipParams {
   dubIsPreMixed?: boolean;
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
+  manualCrop?: MediaCropRect | null;
 }
 
 function buildFramingBaseFilter(params: {
@@ -129,6 +132,7 @@ function buildFramingBaseFilter(params: {
   cropOffsetX: number;
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
+  manualCrop?: MediaCropRect | null;
 }): string[] {
   const {
     inLabel,
@@ -142,6 +146,7 @@ function buildFramingBaseFilter(params: {
     cropOffsetX,
     splitScreen,
     smartLayout,
+    manualCrop,
   } = params;
 
   if (framingMode === 'split_screen' && aspectRatio === '9:16') {
@@ -156,6 +161,28 @@ function buildFramingBaseFilter(params: {
       `[ts_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=${outW}:${halfH}:flags=lanczos,setsar=1[vtop]`,
       `[ts_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=${outW}:${outH - halfH}:flags=lanczos,setsar=1[vbot]`,
       `[vtop][vbot]vstack=inputs=2,setsar=1${outLabel}`,
+    ];
+  }
+
+  if (manualCrop && framingMode !== 'smart_layout') {
+    const { cropW, cropH, cropX, cropY } = computeEvenCropPixels(manualCrop, srcWidth, srcHeight);
+    const mcRatio = cropW / Math.max(1, cropH);
+    const targetRatio = outW / outH;
+    if (manualCrop.fitMode === 'cover') {
+      return [
+        `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${outLabel}`,
+      ];
+    }
+    if (Math.abs(mcRatio - targetRatio) < 0.025) {
+      return [
+        `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
+      ];
+    }
+    return [
+      `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},split=2[tcrop_bg_src][tcrop_fg_src]`,
+      `[tcrop_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.2,setsar=1[tcrop_bg]`,
+      `[tcrop_fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[tcrop_fg]`,
+      `[tcrop_bg][tcrop_fg]overlay=(W-w)/2:(H-h)/2,setsar=1${outLabel}`,
     ];
   }
 
@@ -416,6 +443,7 @@ export async function renderTalkingEditVideo(
         cropOffsetX,
         splitScreen,
         smartLayout,
+        manualCrop: params.manualCrop,
       })
     );
   }

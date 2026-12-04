@@ -39,6 +39,7 @@ import type {
   FramingMode,
   GamingConfig,
   LongVideoConfig,
+  MediaCropRect,
   MediaFile,
   MediaLibraryItem,
   MotionGraphicsConfig,
@@ -551,6 +552,7 @@ export const api = {
         captionTranslation?: Partial<CaptionTranslationConfig>;
         talkingEdit?: Partial<TalkingEditClipMetadata>;
         pipOverlay?: Partial<PipOverlayConfig> | null;
+        manualCrop?: MediaCropRect | null;
         mediaOverlays?: TimelineMediaOverlayItem[];
         audioOverlays?: TimelineAudioOverlayItem[];
         mediaSequence?: TimelineMediaSequenceConfig;

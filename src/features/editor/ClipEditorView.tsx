@@ -11,6 +11,7 @@ import {
   ChevronRight,
   ChevronUp,
   Coins,
+  Crop,
   Crosshair,
   Download,
   Eye,
@@ -69,21 +70,27 @@ import {
 import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
 import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
 import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
+import { CropStageOverlay } from './CropStageOverlay';
 import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
 import { PipOverlayPanel } from './PipOverlayPanel';
 import {
   computePipBoxLayout,
   createDefaultClientPipOverlay,
+  getCanvasAspectNumeric,
+  getPipAspectNumeric,
   resolvePipStreamUrl,
 } from './pipOverlayUtils';
 import {
   MEDIA_DND_MIME,
   computeComposedTimelineMetrics,
+  computeCroppedInnerElementStyle,
+  computeCroppedViewportBoxStyle,
   computeTimelineOverlayBoxLayout,
   createDefaultAudioOverlayFromItem,
   createDefaultMediaOverlayFromItem,
   createDefaultSequenceItemFromItem,
   createEmptyMediaSequence,
+  getCroppedMediaAspect,
   resolveComposedPlaybackSegment,
   sanitizeClientMediaSequence,
 } from './timelineMediaUtils';
@@ -180,6 +187,7 @@ import {
   type EnhanceAudioConfig,
   type FramingMode,
   type GeneratedTitleSuggestion,
+  type MediaCropRect,
   type MediaFile,
   type MediaLibraryItem,
   type MotionGraphicsConfig,
@@ -566,6 +574,13 @@ export function ClipEditorView({
     null
   );
   const [replacingOverlayId, setReplacingOverlayId] = useState<string | null>(null);
+  const [manualCrop, setManualCrop] = useState<MediaCropRect | null>(null);
+  const [cropEditorTarget, setCropEditorTarget] = useState<
+    | { kind: 'main' }
+    | { kind: 'overlay'; id: string }
+    | { kind: 'sequence'; edge: 'before' | 'after'; id: string }
+    | null
+  >(null);
   const [composedTimeSec, setComposedTimeSec] = useState(0);
   const sequenceVideoRef = useRef<HTMLVideoElement | null>(null);
   const overlayVideoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
@@ -787,6 +802,8 @@ export function ClipEditorView({
           });
       setCaptionTranslation(loadedCaptionTranslation);
       setPipOverlay(createDefaultClientPipOverlay(data.clip.pipOverlay));
+      setManualCrop(data.clip.manualCrop ?? null);
+      setCropEditorTarget(null);
       const loadedOverlays = Array.isArray(data.clip.mediaOverlays)
         ? data.clip.mediaOverlays
         : [];
@@ -2043,6 +2060,7 @@ export function ClipEditorView({
     try {
       const { clip: updated } = await api.clips.applySmartCrop(clip.id, nextMode);
       setClip(updated);
+      setManualCrop(updated.manualCrop ?? null);
       setSmartCropMode(updated.smartCropMode ?? nextMode);
       setFramingMode(updated.framingMode);
       setAspectRatio(updated.aspectRatio);
@@ -2105,11 +2123,13 @@ export function ClipEditorView({
         captionTranslation,
         talkingEdit: talkingEdit ?? undefined,
         pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
+        manualCrop: manualCrop ?? null,
         mediaOverlays,
         audioOverlays,
         mediaSequence,
       });
       setClip(updated);
+      setManualCrop(updated.manualCrop ?? null);
       if (updated.pipOverlay) {
         setPipOverlay(createDefaultClientPipOverlay(updated.pipOverlay));
       } else if (!pipOverlay.videoRelativePath) {
@@ -5123,6 +5143,50 @@ export function ClipEditorView({
 
             <button
               type="button"
+              onClick={() => {
+                if (cropEditorTarget) {
+                  setCropEditorTarget(null);
+                  return;
+                }
+                if (isPlaying) togglePlay();
+                if (
+                  selectedMediaLayer?.kind === 'overlay' &&
+                  mediaOverlays.some((o) => o.id === selectedMediaLayer.id)
+                ) {
+                  setCropEditorTarget({ kind: 'overlay', id: selectedMediaLayer.id });
+                  return;
+                }
+                if (activeComposedSegment.kind !== 'main') {
+                  setCropEditorTarget({
+                    kind: 'sequence',
+                    edge: activeComposedSegment.kind,
+                    id: activeComposedSegment.item.id,
+                  });
+                  return;
+                }
+                setCropEditorTarget({ kind: 'main' });
+              }}
+              title={
+                cropEditorTarget
+                  ? 'Fechar recorte (Crop)'
+                  : selectedMediaLayer?.kind === 'overlay'
+                    ? 'Recortar camada selecionada (Crop)'
+                    : 'Recortar área do vídeo (Crop)'
+              }
+              aria-label="Recortar área (Crop)"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+                cropEditorTarget
+                  ? 'bg-white text-zinc-950'
+                  : manualCrop
+                    ? 'bg-white/[0.12] text-white hover:bg-white/[0.18]'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <Crop className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => openInspectorTool('media')}
               title="Mídia e camadas"
               aria-label="Mídia e camadas"
@@ -5198,8 +5262,97 @@ export function ClipEditorView({
             )}
           </div>
 
-          {/* Aspect Ratio Video Frame */}
+          {/* Aspect Ratio Video Frame OR Interactive Crop Studio */}
           <div className="flex flex-1 min-h-[240px] items-center justify-center p-3 sm:p-5 overflow-hidden">
+            {cropEditorTarget ? (() => {
+              if (cropEditorTarget.kind === 'overlay') {
+                const targetOv = mediaOverlays.find((o) => o.id === cropEditorTarget.id);
+                const ovUrl = targetOv
+                  ? getMediaLibraryAssetUrl(targetOv.relativePath, media.id)
+                  : undefined;
+                if (targetOv && ovUrl) {
+                  return (
+                    <CropStageOverlay
+                      title={`Recortar camada · ${targetOv.originalFilename}`}
+                      srcUrl={ovUrl}
+                      kind={targetOv.kind}
+                      srcWidth={targetOv.srcWidth}
+                      srcHeight={targetOv.srcHeight}
+                      initialCrop={targetOv.crop}
+                      canvasAspectRatio={aspectRatio}
+                      allowFitModeToggle={false}
+                      defaultFitMode={targetOv.fitMode}
+                      onApply={(nextCrop) => {
+                        handleUpdateOverlay(targetOv.id, {
+                          crop: nextCrop ?? undefined,
+                        });
+                        setCropEditorTarget(null);
+                      }}
+                      onCancel={() => setCropEditorTarget(null)}
+                    />
+                  );
+                }
+              } else if (cropEditorTarget.kind === 'sequence') {
+                const targetSeq = mediaSequence[cropEditorTarget.edge].find(
+                  (s) => s.id === cropEditorTarget.id
+                );
+                const seqUrl = targetSeq
+                  ? getMediaLibraryAssetUrl(targetSeq.relativePath, media.id)
+                  : undefined;
+                if (targetSeq && seqUrl) {
+                  return (
+                    <CropStageOverlay
+                      title={`Recortar mídia · ${targetSeq.originalFilename}`}
+                      srcUrl={seqUrl}
+                      kind={targetSeq.kind}
+                      srcWidth={targetSeq.srcWidth}
+                      srcHeight={targetSeq.srcHeight}
+                      initialCrop={targetSeq.crop}
+                      canvasAspectRatio={aspectRatio}
+                      allowFitModeToggle={false}
+                      defaultFitMode={targetSeq.fitMode}
+                      onApply={(nextCrop) => {
+                        handleUpdateSequenceItem(
+                          cropEditorTarget.edge,
+                          targetSeq.id,
+                          { crop: nextCrop ?? undefined }
+                        );
+                        setCropEditorTarget(null);
+                      }}
+                      onCancel={() => setCropEditorTarget(null)}
+                    />
+                  );
+                }
+              }
+
+              return (
+                <CropStageOverlay
+                  title="Selecionar área do vídeo (Crop)"
+                  srcUrl={`/api/v1/media/${media.id}/stream`}
+                  kind="video"
+                  srcWidth={media.width}
+                  srcHeight={media.height}
+                  initialCrop={manualCrop}
+                  canvasAspectRatio={aspectRatio}
+                  allowFitModeToggle={true}
+                  defaultFitMode="contain"
+                  initialTimeSec={currentTime}
+                  clipStartTime={startTime}
+                  clipEndTime={endTime}
+                  onApply={(nextCrop) => {
+                    setManualCrop(nextCrop);
+                    if (nextCrop) {
+                      setFramingMode('manual');
+                      setSmartCropMode('manual');
+                    }
+                    setPreviewMode('live');
+                    setCompareView('after');
+                    setCropEditorTarget(null);
+                  }}
+                  onCancel={() => setCropEditorTarget(null)}
+                />
+              );
+            })() : (
             <div
               ref={pipPreviewContainerRef}
               className={`relative overflow-hidden rounded-xl border border-white/[0.12] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)] ${
@@ -5640,6 +5793,106 @@ export function ClipEditorView({
                 </>
               ) : (
                 <>
+                  {manualCrop ? (() => {
+                    const canvasAspect = getCanvasAspectNumeric(aspectRatio);
+                    const croppedAspect = getCroppedMediaAspect(
+                      media.width,
+                      media.height,
+                      manualCrop
+                    );
+                    const viewportStyle = computeCroppedViewportBoxStyle({
+                      containerAspect: canvasAspect,
+                      croppedSourceAspect: croppedAspect,
+                      fitMode: manualCrop.fitMode ?? 'contain',
+                    });
+                    const innerVideoStyle = computeCroppedInnerElementStyle(manualCrop);
+                    return (
+                      <div
+                        onClick={togglePlay}
+                        style={{
+                          background:
+                            'radial-gradient(circle at center, rgba(39,39,42,0.42), rgba(0,0,0,0.98))',
+                        }}
+                        className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black cursor-pointer"
+                      >
+                        <div
+                          className="relative overflow-hidden shrink-0"
+                          style={{
+                            ...viewportStyle,
+                            ...composedLiveTransformStyle,
+                          }}
+                        >
+                          <video
+                            ref={videoRef}
+                            playsInline
+                            preload="auto"
+                            muted={
+                              usingDubbedAudioTrack ||
+                              usingEnhancedAudioTrack ||
+                              sfxMixTrackActive
+                            }
+                            src={`/api/v1/media/${media.id}/stream`}
+                            onLoadedMetadata={(event) => {
+                              event.currentTarget.currentTime = Math.max(
+                                startTime,
+                                Math.min(endTime, currentTime || startTime)
+                              );
+                            }}
+                            onPlay={() => {
+                              setIsPlaying(true);
+                              if (
+                                usingDubbedAudioTrack &&
+                                dubAudioRef.current &&
+                                videoRef.current
+                              ) {
+                                dubAudioRef.current.currentTime = Math.max(
+                                  0,
+                                  videoRef.current.currentTime - startTime
+                                );
+                                void dubAudioRef.current.play().catch(() => undefined);
+                              }
+                              if (
+                                usingEnhancedAudioTrack &&
+                                enhancedAudioRef.current &&
+                                videoRef.current
+                              ) {
+                                enhancedAudioRef.current.currentTime = Math.max(
+                                  0,
+                                  videoRef.current.currentTime - startTime
+                                );
+                                void enhancedAudioRef.current.play().catch(() => undefined);
+                              }
+                              if (
+                                sfxMixTrackActive &&
+                                sfxMixAudioRef.current &&
+                                videoRef.current
+                              ) {
+                                sfxMixAudioRef.current.currentTime = Math.max(
+                                  0,
+                                  videoRef.current.currentTime - startTime
+                                );
+                                void sfxMixAudioRef.current.play().catch(() => undefined);
+                              }
+                            }}
+                            onPause={() => {
+                              setIsPlaying(false);
+                              dubAudioRef.current?.pause();
+                              enhancedAudioRef.current?.pause();
+                              sfxMixAudioRef.current?.pause();
+                            }}
+                            onTimeUpdate={handleTimeUpdate}
+                            onError={(e) =>
+                              handleVideoElementError(e, 'o vídeo para reprodução')
+                            }
+                            style={{
+                              ...innerVideoStyle,
+                              filter: liveVideoCssFilter,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })() : (
                   <video
                     ref={videoRef}
                     playsInline
@@ -5679,6 +5932,7 @@ export function ClipEditorView({
                       ...composedLiveTransformStyle,
                     }}
                   />
+                  )}
 
                   {/* Live B-Roll Cutaway Preview Overlay */}
                   {activeBrollSlot && (
@@ -5884,6 +6138,18 @@ export function ClipEditorView({
                   const seqUrl = getMediaLibraryAssetUrl(seqItem.relativePath, media.id);
                   if (!seqUrl) return null;
                   const isContain = seqItem.fitMode === 'contain';
+                  const seqInnerCropStyle = computeCroppedInnerElementStyle(seqItem.crop);
+                  const seqViewportStyle = seqInnerCropStyle
+                    ? computeCroppedViewportBoxStyle({
+                        containerAspect: getCanvasAspectNumeric(aspectRatio),
+                        croppedSourceAspect: getCroppedMediaAspect(
+                          seqItem.srcWidth,
+                          seqItem.srcHeight,
+                          seqItem.crop
+                        ),
+                        fitMode: seqItem.fitMode,
+                      })
+                    : undefined;
                   return (
                     <div
                       onClick={(e) => {
@@ -5892,26 +6158,61 @@ export function ClipEditorView({
                       }}
                       className="absolute inset-0 z-[12] flex cursor-pointer items-center justify-center overflow-hidden bg-black"
                     >
-                      {seqItem.kind === 'image' ? (
-                        <>
-                          {isContain && (
+                      {isContain && (
+                        <img
+                          src={seqUrl}
+                          alt=""
+                          aria-hidden="true"
+                          referrerPolicy="no-referrer"
+                          className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                        />
+                      )}
+                      {seqInnerCropStyle && seqViewportStyle ? (
+                        <div
+                          className="relative overflow-hidden shrink-0"
+                          style={seqViewportStyle}
+                        >
+                          {seqItem.kind === 'image' ? (
                             <img
                               src={seqUrl}
-                              alt=""
-                              aria-hidden="true"
+                              alt={seqItem.originalFilename}
                               referrerPolicy="no-referrer"
-                              className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                              style={seqInnerCropStyle}
+                            />
+                          ) : (
+                            <video
+                              key={seqItem.id}
+                              ref={sequenceVideoRef}
+                              src={seqUrl}
+                              playsInline
+                              preload="auto"
+                              loop
+                              muted={seqItem.muted}
+                              onLoadedMetadata={(ev) => {
+                                const v = ev.currentTarget;
+                                v.muted = seqItem.muted;
+                                v.volume = Math.max(0, Math.min(1, seqItem.volume));
+                                const dur = v.duration || seqItem.sourceDurationSec || 0;
+                                if (dur > 0) {
+                                  v.currentTime = activeComposedSegment.localTimeSec % dur;
+                                }
+                                if (isPlaying) {
+                                  void v.play().catch(() => undefined);
+                                }
+                              }}
+                              style={seqInnerCropStyle}
                             />
                           )}
-                          <img
-                            src={seqUrl}
-                            alt={seqItem.originalFilename}
-                            referrerPolicy="no-referrer"
-                            className={`relative h-full w-full ${
-                              isContain ? 'object-contain' : 'object-cover'
-                            }`}
-                          />
-                        </>
+                        </div>
+                      ) : seqItem.kind === 'image' ? (
+                        <img
+                          src={seqUrl}
+                          alt={seqItem.originalFilename}
+                          referrerPolicy="no-referrer"
+                          className={`relative h-full w-full ${
+                            isContain ? 'object-contain' : 'object-cover'
+                          }`}
+                        />
                       ) : (
                         <video
                           key={seqItem.id}
@@ -5955,6 +6256,18 @@ export function ClipEditorView({
 
                   if (ov.mode === 'fullscreen') {
                     const isContain = ov.fitMode === 'contain';
+                    const fsCropStyle = computeCroppedInnerElementStyle(ov.crop);
+                    const fsViewportStyle = fsCropStyle
+                      ? computeCroppedViewportBoxStyle({
+                          containerAspect: getCanvasAspectNumeric(aspectRatio),
+                          croppedSourceAspect: getCroppedMediaAspect(
+                            ov.srcWidth,
+                            ov.srcHeight,
+                            ov.crop
+                          ),
+                          fitMode: ov.fitMode,
+                        })
+                      : undefined;
                     return (
                       <div
                         key={ov.id}
@@ -5966,29 +6279,53 @@ export function ClipEditorView({
                         }}
                         style={{ opacity: ov.opacity }}
                         className={`absolute inset-0 z-[16] flex cursor-pointer items-center justify-center overflow-hidden bg-black ${
-                          isSelected ? 'ring-2 ring-inset ring-indigo-400' : ''
+                          isSelected ? 'ring-2 ring-inset ring-white' : ''
                         }`}
                       >
-                        {ov.kind === 'image' ? (
-                          <>
-                            {isContain && (
+                        {isContain && ov.kind === 'image' && (
+                          <img
+                            src={assetUrl}
+                            alt=""
+                            aria-hidden="true"
+                            referrerPolicy="no-referrer"
+                            className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                          />
+                        )}
+                        {fsCropStyle && fsViewportStyle ? (
+                          <div
+                            className="relative overflow-hidden shrink-0"
+                            style={fsViewportStyle}
+                          >
+                            {ov.kind === 'image' ? (
                               <img
                                 src={assetUrl}
-                                alt=""
-                                aria-hidden="true"
+                                alt={ov.originalFilename}
                                 referrerPolicy="no-referrer"
-                                className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
+                                style={fsCropStyle}
+                              />
+                            ) : (
+                              <video
+                                ref={(el) => {
+                                  overlayVideoRefs.current[ov.id] = el;
+                                }}
+                                src={assetUrl}
+                                playsInline
+                                preload="auto"
+                                loop={ov.loopVideo}
+                                muted={ov.muted}
+                                style={fsCropStyle}
                               />
                             )}
-                            <img
-                              src={assetUrl}
-                              alt={ov.originalFilename}
-                              referrerPolicy="no-referrer"
-                              className={`relative h-full w-full ${
-                                isContain ? 'object-contain' : 'object-cover'
-                              }`}
-                            />
-                          </>
+                          </div>
+                        ) : ov.kind === 'image' ? (
+                          <img
+                            src={assetUrl}
+                            alt={ov.originalFilename}
+                            referrerPolicy="no-referrer"
+                            className={`relative h-full w-full ${
+                              isContain ? 'object-contain' : 'object-cover'
+                            }`}
+                          />
                         ) : (
                           <video
                             ref={(el) => {
@@ -6008,8 +6345,19 @@ export function ClipEditorView({
                         {isSelected && (
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-white/15 bg-zinc-950/95 p-1 shadow-2xl"
+                            className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-white/10 bg-[#1C1C20]/95 p-1 shadow-2xl"
                           >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isPlaying) togglePlay();
+                                setCropEditorTarget({ kind: 'overlay', id: ov.id });
+                              }}
+                              title="Recortar área (Crop)"
+                              className="rounded p-1.5 text-zinc-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              <Crop className="h-3.5 w-3.5" />
+                            </button>
                             <button
                               type="button"
                               onClick={() =>
@@ -6041,7 +6389,7 @@ export function ClipEditorView({
                                 setInspectorOpen(true);
                               }}
                               title="Substituir mídia"
-                              className="rounded p-1 text-zinc-200 hover:bg-white/10 cursor-pointer"
+                              className="rounded p-1.5 text-zinc-200 hover:bg-white/10 cursor-pointer"
                             >
                               <RefreshCw className="h-3.5 w-3.5" />
                             </button>
@@ -6049,7 +6397,7 @@ export function ClipEditorView({
                               type="button"
                               onClick={() => handleDeleteOverlay(ov.id)}
                               title="Remover camada"
-                              className="rounded p-1 text-red-400 hover:bg-red-500/15 cursor-pointer"
+                              className="rounded p-1.5 text-zinc-300 hover:bg-red-500/15 hover:text-red-400 cursor-pointer"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -6164,6 +6512,24 @@ export function ClipEditorView({
                     window.addEventListener('pointercancel', onUp);
                   };
 
+                  const ovInnerCropStyle = computeCroppedInnerElementStyle(ov.crop);
+                  const ovBoxRatio = getPipAspectNumeric(
+                    ov.aspectRatio,
+                    ov.srcWidth && ov.crop ? ov.srcWidth * ov.crop.width : ov.srcWidth ?? media.width,
+                    ov.srcHeight && ov.crop ? ov.srcHeight * ov.crop.height : ov.srcHeight ?? media.height
+                  );
+                  const ovViewportStyle = ovInnerCropStyle
+                    ? computeCroppedViewportBoxStyle({
+                        containerAspect: ovBoxRatio,
+                        croppedSourceAspect: getCroppedMediaAspect(
+                          ov.srcWidth ?? media.width,
+                          ov.srcHeight ?? media.height,
+                          ov.crop
+                        ),
+                        fitMode: ov.fitMode,
+                      })
+                    : undefined;
+
                   return (
                     <div
                       key={ov.id}
@@ -6185,13 +6551,40 @@ export function ClipEditorView({
                             Math.round(ov.borderRadius * 0.38)
                           )}px`,
                         }}
-                        className={`h-full w-full cursor-grab active:cursor-grabbing overflow-hidden bg-black shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
+                        className={`flex items-center justify-center h-full w-full cursor-grab active:cursor-grabbing overflow-hidden bg-black shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
                           isSelected
                             ? 'ring-2 ring-white'
                             : 'ring-1 ring-white/25 hover:ring-white/60'
                         }`}
                       >
-                        {ov.kind === 'image' ? (
+                        {ovInnerCropStyle && ovViewportStyle ? (
+                          <div
+                            className="relative overflow-hidden shrink-0 pointer-events-none"
+                            style={ovViewportStyle}
+                          >
+                            {ov.kind === 'image' ? (
+                              <img
+                                src={assetUrl}
+                                alt={ov.originalFilename}
+                                draggable={false}
+                                referrerPolicy="no-referrer"
+                                style={ovInnerCropStyle}
+                              />
+                            ) : (
+                              <video
+                                ref={(el) => {
+                                  overlayVideoRefs.current[ov.id] = el;
+                                }}
+                                src={assetUrl}
+                                playsInline
+                                preload="auto"
+                                loop={ov.loopVideo}
+                                muted={ov.muted}
+                                style={ovInnerCropStyle}
+                              />
+                            )}
+                          </div>
+                        ) : ov.kind === 'image' ? (
                           <img
                             src={assetUrl}
                             alt={ov.originalFilename}
@@ -6241,6 +6634,21 @@ export function ClipEditorView({
                             onClick={(e) => e.stopPropagation()}
                             className="absolute left-1/2 top-full mt-2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-white/10 bg-[#1C1C20]/95 p-1 shadow-2xl"
                           >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isPlaying) togglePlay();
+                                setCropEditorTarget({ kind: 'overlay', id: ov.id });
+                              }}
+                              title="Recortar área (Crop)"
+                              className={`rounded p-1.5 transition-colors cursor-pointer ${
+                                ov.crop
+                                  ? 'bg-white/15 text-white'
+                                  : 'text-zinc-200 hover:bg-white/10'
+                              }`}
+                            >
+                              <Crop className="h-3.5 w-3.5" />
+                            </button>
                             <button
                               type="button"
                               onClick={() =>
@@ -6764,6 +7172,7 @@ export function ClipEditorView({
                   </>
                 )}
           </div>
+            )}
         </div>
         </div>
 
@@ -7013,6 +7422,10 @@ export function ClipEditorView({
                   setPendingSequenceEdge(null);
                   setReplacingOverlayId(null);
                 }}
+                onOpenCropLayer={(target) => {
+                  if (isPlaying) togglePlay();
+                  setCropEditorTarget(target);
+                }}
               />
             )}
 
@@ -7156,6 +7569,7 @@ export function ClipEditorView({
                     <button
                       type="button"
                       onClick={() => {
+                        setManualCrop(null);
                         setFramingMode('center');
                         setSmartCropMode('manual');
                         setCropOffsetX(0.5);
@@ -7185,6 +7599,7 @@ export function ClipEditorView({
                     <button
                       type="button"
                       onClick={() => {
+                        setManualCrop(null);
                         setFramingMode('split_screen');
                         setSmartCropMode('multiple_speakers');
                         setAspectRatio('9:16');
@@ -7203,6 +7618,7 @@ export function ClipEditorView({
                     <button
                       type="button"
                       onClick={() => {
+                        setManualCrop(null);
                         setFramingMode('smart_layout');
                         setSmartCropMode('smart_dynamic');
                       }}
@@ -7214,7 +7630,35 @@ export function ClipEditorView({
                     </button>
                   </div>
 
-                  {framingMode === 'manual' && (
+                  <div className="mt-3 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isPlaying) togglePlay();
+                        setCropEditorTarget({ kind: 'main' });
+                      }}
+                      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                        manualCrop
+                          ? 'border-white/30 bg-white/[0.1] text-white'
+                          : 'border-zinc-800 bg-[#09090B] text-zinc-200 hover:bg-zinc-900'
+                      }`}
+                    >
+                      <Crop className="h-3.5 w-3.5" />
+                      {manualCrop ? 'Editar área recortada (Crop)' : 'Selecionar área (Crop)'}
+                    </button>
+                    {manualCrop && (
+                      <button
+                        type="button"
+                        onClick={() => setManualCrop(null)}
+                        title="Remover recorte manual"
+                        className="rounded-lg border border-zinc-800 bg-[#09090B] px-2.5 py-2 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+
+                  {framingMode === 'manual' && !manualCrop && (
                     <div className="mt-3 space-y-1.5">
                       <div className="flex items-center justify-between text-xs text-zinc-400">
                         <span>Deslocamento horizontal</span>

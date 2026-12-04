@@ -67,6 +67,7 @@ import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
 import {
   probeMediaLibraryAsset,
   sanitizeAudioOverlays,
+  sanitizeMediaCropRect,
   sanitizeMediaOverlays,
   sanitizeMediaSequence,
 } from './server/timelineMedia.ts';
@@ -2642,6 +2643,7 @@ async function bootstrap() {
       captionTranslation?: Partial<CaptionTranslationConfig>;
       talkingEdit?: Partial<TalkingEditClipMetadata>;
       pipOverlay?: Partial<PipOverlayConfig> | null;
+      manualCrop?: unknown;
       mediaOverlays?: unknown;
       audioOverlays?: unknown;
       mediaSequence?: unknown;
@@ -3033,6 +3035,12 @@ async function bootstrap() {
         }
       }
       clip.pipOverlay = sanitizePipOverlayPatch(incoming, clip.pipOverlay);
+    }
+
+    if (body.manualCrop === null) {
+      clip.manualCrop = undefined;
+    } else if (body.manualCrop !== undefined) {
+      clip.manualCrop = sanitizeMediaCropRect(body.manualCrop);
     }
 
     const baseClipDur = Math.max(1, clip.endTime - clip.startTime);
@@ -6432,6 +6440,9 @@ async function bootstrap() {
       clip.framingMode = plan.framingMode;
       clip.aspectRatio = plan.aspectRatio;
       clip.cropOffsetX = plan.cropOffsetX;
+      if (plan.framingMode !== 'manual') {
+        clip.manualCrop = undefined;
+      }
       if (plan.splitScreen) clip.splitScreen = plan.splitScreen;
       if (plan.smartLayout) clip.smartLayout = plan.smartLayout;
       if (clip.longVideo) clip.longVideo.smartCropMode = plan.smartCropMode;

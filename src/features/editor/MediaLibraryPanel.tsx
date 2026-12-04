@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Crop,
   Film,
   Image as ImageIcon,
   Layers,
@@ -80,6 +81,11 @@ interface MediaLibraryPanelProps {
   onUpdateAudioOverlay: (id: string, patch: Partial<TimelineAudioOverlayItem>) => void;
   onDeleteAudioOverlay: (id: string) => void;
   onClearSelection: () => void;
+  onOpenCropLayer?: (
+    target:
+      | { kind: 'overlay'; id: string }
+      | { kind: 'sequence'; edge: 'before' | 'after'; id: string }
+  ) => void;
 }
 
 type FilterTab = 'all' | MediaLibraryKind;
@@ -127,6 +133,7 @@ export function MediaLibraryPanel({
   onUpdateAudioOverlay,
   onDeleteAudioOverlay,
   onClearSelection,
+  onOpenCropLayer,
 }: MediaLibraryPanelProps) {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [dropActive, setDropActive] = useState(false);
@@ -269,6 +276,33 @@ export function MediaLibraryPanel({
               ))}
             </div>
           </div>
+
+          {onOpenCropLayer && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenCropLayer({ kind: 'overlay', id: selectedOverlay.id })
+                }
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0F0F12] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-[#1E1E24] hover:text-white transition-colors cursor-pointer"
+              >
+                <Crop className="h-3.5 w-3.5" />
+                {selectedOverlay.crop ? 'Editar recorte (Crop)' : 'Recortar área (Crop)'}
+              </button>
+              {selectedOverlay.crop && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateOverlay(selectedOverlay.id, { crop: undefined })
+                  }
+                  title="Remover recorte"
+                  className="rounded-lg border border-white/[0.08] bg-[#0F0F12] px-2 py-1.5 text-[11px] text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Timing Start / End */}
           <div className="grid grid-cols-2 gap-2">
@@ -631,6 +665,43 @@ export function MediaLibraryPanel({
                 ))}
               </div>
             </div>
+
+            {onOpenCropLayer && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenCropLayer({
+                      kind: 'sequence',
+                      edge: selectedSequenceItem.edge,
+                      id: selectedSequenceItem.item.id,
+                    })
+                  }
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0F0F12] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-[#1E1E24] hover:text-white transition-colors cursor-pointer"
+                >
+                  <Crop className="h-3.5 w-3.5" />
+                  {selectedSequenceItem.item.crop
+                    ? 'Editar recorte (Crop)'
+                    : 'Recortar área (Crop)'}
+                </button>
+                {selectedSequenceItem.item.crop && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSequenceItem(
+                        selectedSequenceItem.edge,
+                        selectedSequenceItem.item.id,
+                        { crop: undefined }
+                      )
+                    }
+                    title="Remover recorte"
+                    className="rounded-lg border border-white/[0.08] bg-[#0F0F12] px-2 py-1.5 text-[11px] text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            )}
 
             {selectedSequenceItem.item.kind === 'video' && (
               <div className="space-y-2 border-t border-white/[0.06] pt-2.5">

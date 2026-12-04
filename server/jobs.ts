@@ -1711,6 +1711,7 @@ export async function renderClipAsset(
         dubIsPreMixed,
         enhancedAudioPath,
         emojiOverlays,
+        manualCrop: clip.manualCrop,
       });
 
       let finalDurationSec = renderRes.editedDurationSec;
@@ -1824,6 +1825,7 @@ export async function renderClipAsset(
       enhancedAudioPath,
       emojiOverlays,
       pipOverlay: clip.pipOverlay,
+      manualCrop: clip.manualCrop,
       pipVideoPath,
       pipOverlayCacheDir,
     });
@@ -2029,6 +2031,7 @@ export async function renderLocalizedClipVariant(params: {
       dubIsPreMixed,
       enhancedAudioPath,
       emojiOverlays,
+      manualCrop: clip.manualCrop,
     });
     return outAbsPath;
   }
@@ -2111,6 +2114,7 @@ export async function renderLocalizedClipVariant(params: {
     enhancedAudioPath,
     emojiOverlays,
     pipOverlay: clip.pipOverlay,
+    manualCrop: clip.manualCrop,
     pipVideoPath,
     pipOverlayCacheDir,
   });
