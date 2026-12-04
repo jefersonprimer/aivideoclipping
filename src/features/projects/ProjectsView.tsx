@@ -71,6 +71,12 @@ function formatShortDate(iso: string): string {
   }
 }
 
+function formatDotDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()}`;
+}
+
 export function ProjectsView({
   projects,
   loading,
@@ -159,7 +165,7 @@ export function ProjectsView({
   };
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8 space-y-6">
+    <div className="mx-auto max-w-7xl px-6 py-8 space-y-6">
       {/* Header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
@@ -274,12 +280,13 @@ export function ProjectsView({
 
       {/* Content */}
       {loading ? (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {[1, 2, 3, 4, 5, 6].map((idx) => (
-            <div
-              key={idx}
-              className="h-64 rounded-xl border border-zinc-800 bg-[#111114] animate-pulse"
-            />
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((idx) => (
+            <div key={idx} className="space-y-2.5 animate-pulse">
+              <div className="aspect-video rounded-xl bg-[#111114]" />
+              <div className="h-4 w-3/4 rounded bg-[#18181C]" />
+              <div className="h-3 w-1/2 rounded bg-[#141418]" />
+            </div>
           ))}
         </div>
       ) : filteredAndSorted.length === 0 ? (
@@ -317,11 +324,11 @@ export function ProjectsView({
           )}
         </div>
       ) : layoutMode === 'grid' ? (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
           {filteredAndSorted.map((project) => {
             const thumb = getThumbnailUrl(project.media?.thumbnailRelativePath);
             const status = getProjectStatusLabel(project);
-            const createdLabel = formatShortDate(project.createdAt);
+            const dotDate = formatDotDate(project.createdAt || project.updatedAt);
 
             return (
               <div
@@ -335,31 +342,76 @@ export function ProjectsView({
                     onOpenProject(project.id);
                   }
                 }}
-                className="group flex flex-col overflow-hidden rounded-xl border border-zinc-800 bg-[#111114] hover:border-zinc-700 hover:bg-[#141418] transition-colors cursor-pointer"
+                className="group flex flex-col cursor-pointer"
               >
-                <div className="relative aspect-video w-full overflow-hidden bg-zinc-950 border-b border-zinc-800/80 flex items-center justify-center">
+                <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-950 ring-1 ring-white/[0.08] group-hover:ring-zinc-500/70 transition">
                   {thumb ? (
                     <img
                       src={thumb}
                       alt={project.name}
                       referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                     />
                   ) : (
-                    <div className="flex flex-col items-center gap-2 text-zinc-600">
+                    <div className="flex h-full w-full items-center justify-center bg-zinc-950 text-zinc-700">
                       <Film className="h-7 w-7" />
-                      <span className="text-xs">Sem mídia</span>
                     </div>
                   )}
 
-                  {project.media && (
-                    <span className="absolute bottom-2 right-2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-zinc-100 tabular-nums">
-                      {formatTimecode(project.media.durationSec)}
+                  {/* Top-right cancel & delete */}
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                    {status.tone === 'active' && project.latestJob && onCancelJob && (
+                      <button
+                        type="button"
+                        disabled={cancellingJobId === project.latestJob.id}
+                        onClick={(e) => void handleCancel(e, project.latestJob!.id)}
+                        className="rounded-md bg-black/75 px-2 py-0.5 text-[10px] font-medium text-zinc-300 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-950/90 hover:text-red-300 disabled:opacity-50 transition-opacity cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={deletingId === project.id}
+                      onClick={(e) => void handleDelete(e, project.id)}
+                      aria-label={`Excluir projeto ${project.name}`}
+                      className="rounded-md bg-black/75 p-1 text-zinc-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-950/90 hover:text-red-300 disabled:opacity-50 transition-opacity cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Full-width centered status badge at bottom of thumbnail */}
+                  <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1.5 bg-zinc-950/85 px-3 py-1.5 text-[11px] font-medium backdrop-blur-sm tabular-nums">
+                    {status.tone === 'success' && (
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                    )}
+                    {status.tone === 'error' && (
+                      <AlertCircle className="h-3 w-3 shrink-0 text-red-400" />
+                    )}
+                    {status.tone === 'active' && (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-400" />
+                    )}
+                    {status.tone === 'neutral' && (
+                      <Clock className="h-3 w-3 shrink-0 text-amber-400" />
+                    )}
+                    <span
+                      className={`truncate ${
+                        status.tone === 'success'
+                          ? 'text-emerald-300'
+                          : status.tone === 'error'
+                            ? 'text-red-300'
+                            : status.tone === 'active'
+                              ? 'text-indigo-300'
+                              : 'text-amber-300'
+                      }`}
+                    >
+                      {status.label}
                     </span>
-                  )}
+                  </div>
 
                   {status.tone === 'active' && typeof status.progress === 'number' && (
-                    <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-900/90">
+                    <div className="absolute inset-x-0 bottom-0 h-0.5 bg-zinc-900">
                       <div
                         className="h-full bg-indigo-500 transition-all duration-300"
                         style={{ width: `${status.progress}%` }}
@@ -368,116 +420,24 @@ export function ProjectsView({
                   )}
                 </div>
 
-                <div className="flex flex-1 flex-col justify-between p-4 space-y-3">
-                  <div className="space-y-1.5 min-w-0">
-                    <h3 className="truncate text-sm font-semibold text-zinc-100">
-                      {project.name}
-                    </h3>
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400 tabular-nums">
-                      <span>{project.language}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {project.clipsCount}{' '}
-                        {project.clipsCount === 1 ? 'corte' : 'cortes'}
-                      </span>
-                      {project.media && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">
-                            {project.media.width}×{project.media.height}
-                          </span>
-                        </>
-                      )}
-                      {createdLabel && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{createdLabel}</span>
-                        </>
-                      )}
-                    </div>
-                    {status.tone === 'active' && status.detail ? (
-                      <p className="truncate text-[11px] text-indigo-300/80 pt-0.5">
-                        {status.detail}
-                      </p>
-                    ) : project.description ? (
-                      <p className="truncate text-xs text-zinc-500 pt-0.5">
-                        {project.description}
-                      </p>
-                    ) : null}
-                  </div>
-
-                  <div className="space-y-2 border-t border-zinc-800/80 pt-3">
-                    {status.tone === 'active' && typeof status.progress === 'number' && (
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                        <div
-                          className="h-full bg-indigo-500 transition-all duration-300"
-                          style={{ width: `${status.progress}%` }}
-                        />
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-medium min-w-0 tabular-nums">
-                        {status.tone === 'success' && (
-                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                        )}
-                        {status.tone === 'error' && (
-                          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
-                        )}
-                        {status.tone === 'active' && (
-                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
-                        )}
-                        {status.tone === 'neutral' && (
-                          <Clock className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                        )}
-                        <span
-                          className={`truncate ${
-                            status.tone === 'success'
-                              ? 'text-emerald-400'
-                              : status.tone === 'error'
-                                ? 'text-red-400'
-                                : status.tone === 'active'
-                                  ? 'text-indigo-300'
-                                  : 'text-zinc-400'
-                          }`}
-                        >
-                          {status.label}
+                {/* Title & meta below thumbnail (no card background) */}
+                <div className="pt-2.5">
+                  <h3 className="truncate text-sm font-semibold text-zinc-100 group-hover:text-white transition-colors">
+                    {project.name}
+                  </h3>
+                  <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
+                    <span>
+                      {project.clipsCount}{' '}
+                      {project.clipsCount === 1 ? 'corte' : 'cortes'}
+                    </span>
+                    {dotDate && (
+                      <>
+                        <span className="text-zinc-600" aria-hidden="true">
+                          |
                         </span>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {status.tone === 'active' && project.latestJob && onCancelJob && (
-                          <button
-                            type="button"
-                            disabled={cancellingJobId === project.latestJob.id}
-                            onClick={(e) => void handleCancel(e, project.latestJob!.id)}
-                            className="inline-flex items-center rounded-lg border border-zinc-800 px-2 py-1.5 text-[11px] font-medium text-zinc-400 hover:border-red-900/60 hover:bg-red-950/30 hover:text-red-300 disabled:opacity-50 transition-colors cursor-pointer"
-                          >
-                            Cancelar
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenProject(project.id);
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5" />
-                          Abrir
-                        </button>
-                        <button
-                          type="button"
-                          disabled={deletingId === project.id}
-                          onClick={(e) => handleDelete(e, project.id)}
-                          aria-label={`Excluir projeto ${project.name}`}
-                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-950/50 hover:text-red-400 disabled:opacity-50 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
+                        <span className="text-zinc-500">{dotDate}</span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>

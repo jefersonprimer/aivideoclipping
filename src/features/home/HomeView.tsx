@@ -87,28 +87,13 @@ export function HomeView({
 }: HomeViewProps) {
   return (
     <div className="min-h-full bg-[#050507] text-zinc-100">
-      {/* Subtle Top Studio Announcement Strip (matching editorial dark layout) */}
-      <div className="border-b border-white/[0.06] bg-gradient-to-r from-[#0B0B0E] via-[#13141A] to-[#0B0B0E] px-4 py-2 text-center text-xs text-zinc-300">
-        <button
-          type="button"
-          onClick={() => {
-            const el = document.getElementById('localizacao');
-            el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }}
-          className="inline-flex items-center gap-2 hover:text-white transition-colors cursor-pointer"
-        >
-          <span>
-            Voice Dubbing com autorização de voz e Tradução de Legendas em 10 idiomas disponíveis no editor
-          </span>
-          <ArrowRight className="h-3.5 w-3.5 text-zinc-400" />
-        </button>
-      </div>
+ 
 
       {/* Hero Section */}
-      <section className="relative overflow-hidden border-b border-white/[0.06]">
+      <section className="relative overflow-x-clip border-b border-white/[0.06]">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[440px] bg-[radial-gradient(ellipse_70%_55%_at_50%_0%,rgba(255,255,255,0.075),transparent_72%)]"
+          className="pointer-events-none absolute inset-x-0 -top-16 h-[500px] bg-[radial-gradient(ellipse_70%_55%_at_50%_14%,rgba(255,255,255,0.075),transparent_72%)]"
         />
 
         <div className="relative mx-auto flex min-h-[calc(100vh-8.5rem)] max-w-5xl flex-col items-center justify-center px-6 py-16 text-center">
@@ -116,7 +101,7 @@ export function HomeView({
             Editor e gerador automático de cortes com inteligência artificial
           </p>
 
-          <h1 className="mt-5 max-w-4xl font-display text-[clamp(2.35rem,5.2vw,4.25rem)] font-semibold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
+          <h1 className="mt-5 max-w-4xl font-display text-[clamp(2.35rem,5.2vw,60px)] font-semibold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
             Transforme qualquer vídeo em{' '}
             <span className="mt-2 inline-flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
               <span className="inline-flex items-center rounded-full border border-white/15 bg-[radial-gradient(115%_140%_at_50%_45%,rgba(230,196,174,0.44)_0%,rgba(130,158,176,0.34)_52%,rgba(40,50,62,0.68)_100%)] px-6 py-1 text-white shadow-[inset_0_1px_1px_rgba(255,255,255,0.28),0_14px_38px_rgba(0,0,0,0.65)]">
@@ -126,7 +111,7 @@ export function HomeView({
             </span>
           </h1>
 
-          <p className="mt-6 max-w-2xl text-base sm:text-lg leading-relaxed text-zinc-400 [text-wrap:balance]">
+          <p className="mt-6 max-w-4xl text-base sm:text-lg leading-relaxed text-zinc-400 [text-wrap:balance]">
             Cole um link ou envie uma gravação bruta. O AI Video Clipper identifica os melhores momentos, cria legendas dinâmicas, dubla vozes e ajusta o formato em um clique.
           </p>
 
@@ -140,28 +125,7 @@ export function HomeView({
             />
           </div>
 
-          {/* Secondary workspace links — unboxed typography */}
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs font-medium text-zinc-400">
-         
-            {projectsCount > 0 && (
-              <>
-                <span aria-hidden="true" className="text-zinc-700">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={onGoToDashboard}
-                  className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
-                >
-                  <span>
-                    Abrir dashboard ({projectsCount}{' '}
-                    {projectsCount === 1 ? 'projeto' : 'projetos'})
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
-          </div>
+    
         </div>
       </section>
 

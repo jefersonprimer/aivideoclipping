@@ -27,6 +27,10 @@ import type {
   CaptionTranslationConfig,
   CaptionTranslationProgressEvent,
   Clip,
+  ClipExportCodec,
+  ClipExportFormat,
+  ClipExportFrameRate,
+  ClipExportQuality,
   ClipLocalizedVersion,
   ClipTitleGeneratorState,
   DubbedDialogueSegment,
@@ -61,6 +65,7 @@ import type {
   SubtitleStyle,
   TalkingEditClipMetadata,
   TalkingEditConfig,
+  TalkingExportResolution,
   TitleToneMode,
   Transcript,
   TranscriptSegment,
@@ -633,14 +638,26 @@ export const api = {
       id: string,
       opts?: {
         subtitleSource?: 'auto' | 'original' | 'translated' | 'bilingual';
-        audioMode?: 'original' | 'dubbed';
+        audioMode?: 'auto' | 'original' | 'dubbed';
         language?: string;
+        resolution?: TalkingExportResolution;
+        fps?: ClipExportFrameRate;
+        format?: ClipExportFormat;
+        codec?: ClipExportCodec;
+        quality?: ClipExportQuality;
+        filename?: string;
       }
     ) => {
       const params = new URLSearchParams();
       if (opts?.subtitleSource) params.set('subtitleSource', opts.subtitleSource);
       if (opts?.audioMode) params.set('audioMode', opts.audioMode);
       if (opts?.language) params.set('language', opts.language);
+      if (opts?.resolution) params.set('resolution', opts.resolution);
+      if (opts?.fps) params.set('fps', opts.fps);
+      if (opts?.format) params.set('format', opts.format);
+      if (opts?.codec) params.set('codec', opts.codec);
+      if (opts?.quality) params.set('quality', opts.quality);
+      if (opts?.filename) params.set('filename', opts.filename);
       const qs = params.toString();
       return `/api/v1/clips/${id}/download${qs ? `?${qs}` : ''}`;
     },
@@ -1741,7 +1758,8 @@ function parseDownloadFilename(
 function waitForExportViaSse(
   clipId: string,
   taskKey: string,
-  timeoutMs: number
+  timeoutMs: number,
+  onProgress?: (ev: { message?: string; progressPct?: number }) => void
 ): Promise<'ready' | 'fallback'> {
   if (typeof EventSource === 'undefined') {
     return Promise.resolve('fallback');
@@ -1764,8 +1782,16 @@ function waitForExportViaSse(
       try {
         const parsed = JSON.parse(event.data) as {
           status?: 'pending' | 'ready' | 'error';
+          message?: string;
+          progressPct?: number;
           error?: string;
         };
+        if (parsed.message || typeof parsed.progressPct === 'number') {
+          onProgress?.({
+            message: parsed.message,
+            progressPct: parsed.progressPct,
+          });
+        }
         if (parsed.status === 'ready') {
           settled = true;
           window.clearTimeout(timer);
@@ -1800,9 +1826,19 @@ async function prepareClipExportAndWait(
     subtitleSource?: string;
     audioMode?: string;
     language?: string;
+    resolution?: string;
+    fps?: string;
+    format?: string;
+    codec?: string;
+    quality?: string;
     forceRender?: boolean;
+    onProgress?: (ev: { message?: string; progressPct?: number }) => void;
   }
 ): Promise<void> {
+  options?.onProgress?.({
+    message: 'Verificando alterações e iniciando renderização...',
+    progressPct: 12,
+  });
   const prepRes = await fetchWithRetry(
     `/api/v1/clips/${encodeURIComponent(clipId)}/export/prepare`,
     {
@@ -1813,6 +1849,11 @@ async function prepareClipExportAndWait(
         subtitleSource: options?.subtitleSource || undefined,
         audioMode: options?.audioMode || undefined,
         language: options?.language || undefined,
+        resolution: options?.resolution || undefined,
+        fps: options?.fps || undefined,
+        format: options?.format || undefined,
+        codec: options?.codec || undefined,
+        quality: options?.quality || undefined,
         forceRender: options?.forceRender ? true : undefined,
       }),
     },
@@ -1831,8 +1872,17 @@ async function prepareClipExportAndWait(
   const prepData = (await prepRes.json().catch(() => ({}))) as {
     status?: 'ready' | 'pending' | 'error';
     taskKey?: string;
+    message?: string;
+    progressPct?: number;
     error?: string;
   };
+
+  if (prepData.message || typeof prepData.progressPct === 'number') {
+    options?.onProgress?.({
+      message: prepData.message,
+      progressPct: prepData.progressPct,
+    });
+  }
 
   if (prepData.status === 'ready') return;
   if (prepData.status === 'error') {
@@ -1844,7 +1894,12 @@ async function prepareClipExportAndWait(
   const maxWaitMs = 10 * 60 * 1000;
 
   // Prefer single persistent SSE stream to avoid tripping proxy HTTP 429 rate limits
-  const sseOutcome = await waitForExportViaSse(clipId, taskKey, 120000);
+  const sseOutcome = await waitForExportViaSse(
+    clipId,
+    taskKey,
+    180000,
+    options?.onProgress
+  );
   if (sseOutcome === 'ready') {
     return;
   }
@@ -1900,8 +1955,17 @@ async function prepareClipExportAndWait(
 
     const statusData = (await statusRes.json().catch(() => ({}))) as {
       status?: 'ready' | 'pending' | 'error';
+      message?: string;
+      progressPct?: number;
       error?: string;
     };
+
+    if (statusData.message || typeof statusData.progressPct === 'number') {
+      options?.onProgress?.({
+        message: statusData.message,
+        progressPct: statusData.progressPct,
+      });
+    }
 
     if (statusData.status === 'ready') {
       return;
@@ -1960,7 +2024,8 @@ async function fetchBinaryChunkWithRetry(
 
 export async function downloadFileFromApi(
   url: string,
-  fallbackFilename: string
+  fallbackFilename: string,
+  onProgress?: (ev: { message?: string; progressPct?: number }) => void
 ): Promise<void> {
   const downloadMatch = url.match(
     /^\/api\/v1\/clips\/([^/?]+)\/download(?:\?(.*))?$/
@@ -1972,8 +2037,16 @@ export async function downloadFileFromApi(
       subtitleSource: params.get('subtitleSource') || undefined,
       audioMode: params.get('audioMode') || undefined,
       language: params.get('language') || undefined,
+      resolution: params.get('resolution') || undefined,
+      fps: params.get('fps') || undefined,
+      format: params.get('format') || undefined,
+      codec: params.get('codec') || undefined,
+      quality: params.get('quality') || undefined,
+      onProgress,
     });
   }
+
+  onProgress?.({ message: 'Baixando arquivo final...', progressPct: 86 });
 
   const supportsRangeChunks = /^\/api\/v1\/clips\/[^/?]+\/(?:download|stream)(?:\?|$)/.test(
     url
@@ -1996,7 +2069,7 @@ export async function downloadFileFromApi(
 
   if (firstContentType.includes('text/html')) {
     throw new Error(
-      'O servidor retornou HTML em vez do vídeo. Clique em Renderizar MP4 primeiro e tente exportar novamente.'
+      'O servidor retornou HTML em vez do vídeo. Tente exportar novamente.'
     );
   }
 
@@ -2021,6 +2094,8 @@ export async function downloadFileFromApi(
 
     let offset = chunkEnd + 1;
     while (offset < totalBytes) {
+      const pct = Math.min(98, 86 + Math.round((offset / Math.max(1, totalBytes)) * 12));
+      onProgress?.({ message: 'Baixando arquivo final...', progressPct: pct });
       await sleepMs(120);
       const nextEnd = Math.min(totalBytes - 1, offset + EXPORT_CHUNK_BYTES - 1);
       const chunkRes = await fetchBinaryChunkWithRetry(
@@ -2063,6 +2138,7 @@ export async function downloadFileFromApi(
   if (blob.size === 0) {
     throw new Error('O arquivo exportado está vazio.');
   }
+  onProgress?.({ message: 'Exportação concluída!', progressPct: 100 });
   const blobUrl = URL.createObjectURL(blob);
   try {
     const link = document.createElement('a');

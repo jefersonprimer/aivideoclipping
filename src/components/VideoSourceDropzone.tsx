@@ -213,20 +213,7 @@ export function VideoSourceDropzone({
           )}
         </div>
 
-        {hasManualFlow && (
-          <div className="flex items-center justify-center">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onCreateDemo}
-              className="text-xs text-zinc-500 hover:text-zinc-300 disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {creatingDemo
-                ? 'Gerando vídeo de demonstração...'
-                : 'Sem vídeo agora? Testar com vídeo demo'}
-            </button>
-          </div>
-        )}
+        
 
         {uploading && (
           <div className="mx-auto w-full max-w-md overflow-hidden rounded-full bg-zinc-800 h-1.5">

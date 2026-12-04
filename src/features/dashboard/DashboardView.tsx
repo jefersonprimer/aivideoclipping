@@ -11,7 +11,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { formatJobProgressWithEta, formatTimecode, getThumbnailUrl } from '../../lib/api';
+import { formatJobProgressWithEta, getThumbnailUrl } from '../../lib/api';
 import type { EnrichedProject } from '../../types/studio';
 import {
   BUILTIN_RECIPES,
@@ -64,6 +64,12 @@ function getRecentStatus(project: EnrichedProject): {
     tone: 'active',
     progress: Math.max(2, Math.min(100, job.progress ?? 0)),
   };
+}
+
+function formatDotDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()}`;
 }
 
 export function DashboardView({
@@ -254,7 +260,7 @@ export function DashboardView({
   };
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8 space-y-9">
+    <div className="mx-auto max-w-7xl px-6 py-8 space-y-9">
       {/* Main Hero Recipe & Quick Upload Container */}
       <section className="rounded-[28px] border border-zinc-800/80 bg-[#121215] px-5 py-7 sm:px-9 sm:py-9">
         <input
@@ -372,24 +378,7 @@ export function DashboardView({
               <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
             </button>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleDemo()}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              {creatingDemo ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>Gerando demo...</span>
-                </>
-              ) : (
-                <>
-                  <Wand2 className="h-3.5 w-3.5 text-indigo-400" />
-                  <span>Auto-editar demo</span>
-                </>
-              )}
-            </button>
+       
           </div>
         </div>
 
@@ -471,12 +460,13 @@ export function DashboardView({
         </div>
 
         {loading ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
             {[1, 2, 3, 4].map((idx) => (
-              <div
-                key={idx}
-                className="aspect-video rounded-xl border border-zinc-800 bg-[#111114] animate-pulse"
-              />
+              <div key={idx} className="space-y-2.5 animate-pulse">
+                <div className="aspect-video rounded-xl bg-[#111114]" />
+                <div className="h-4 w-3/4 rounded bg-[#18181C]" />
+                <div className="h-3 w-1/2 rounded bg-[#141418]" />
+              </div>
             ))}
           </div>
         ) : recentProjects.length === 0 ? (
@@ -492,10 +482,11 @@ export function DashboardView({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
             {recentProjects.map((project) => {
               const thumb = getThumbnailUrl(project.media?.thumbnailRelativePath);
               const status = getRecentStatus(project);
+              const dotDate = formatDotDate(project.createdAt || project.updatedAt);
 
               return (
                 <div
@@ -509,45 +500,37 @@ export function DashboardView({
                       onOpenProject(project.id);
                     }
                   }}
-                  className="group relative aspect-video overflow-hidden rounded-xl border border-zinc-800 bg-[#111114] hover:border-zinc-600 transition-colors cursor-pointer"
+                  className="group flex flex-col cursor-pointer"
                 >
-                  {thumb ? (
-                    <img
-                      src={thumb}
-                      alt={project.name}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center bg-zinc-950 text-zinc-700">
-                      <Film className="h-7 w-7" />
-                    </div>
-                  )}
-
-                  {/* Top-right duration & delete */}
-                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
-                    {project.media && (
-                      <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200 tabular-nums">
-                        {formatTimecode(project.media.durationSec)}
-                      </span>
+                  <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-950 ring-1 ring-white/[0.08] group-hover:ring-zinc-500/70 transition">
+                    {thumb ? (
+                      <img
+                        src={thumb}
+                        alt={project.name}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-zinc-950 text-zinc-700">
+                        <Film className="h-7 w-7" />
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      disabled={deletingId === project.id}
-                      onClick={(e) => void handleDelete(e, project.id)}
-                      aria-label={`Excluir projeto ${project.name}`}
-                      className="rounded-md bg-black/75 p-1 text-zinc-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-950/90 hover:text-red-300 disabled:opacity-50 transition-opacity cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
 
-                  {/* Measured Contrast Scrim Bottom Overlay */}
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3.5 pt-8 pb-3">
-                    <h3 className="truncate text-sm font-semibold text-white">
-                      {project.name}
-                    </h3>
-                    <div className="mt-1 flex items-center gap-1.5 text-[11px] tabular-nums">
+                    {/* Top-right delete */}
+                    <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingId === project.id}
+                        onClick={(e) => void handleDelete(e, project.id)}
+                        aria-label={`Excluir projeto ${project.name}`}
+                        className="rounded-md bg-black/75 p-1 text-zinc-400 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-red-950/90 hover:text-red-300 disabled:opacity-50 transition-opacity cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Full-width centered status badge at bottom of thumbnail */}
+                    <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1.5 bg-zinc-950/85 px-3 py-1.5 text-[11px] font-medium backdrop-blur-sm tabular-nums">
                       {status.tone === 'success' && (
                         <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
                       )}
@@ -561,7 +544,7 @@ export function DashboardView({
                         <Clock className="h-3 w-3 shrink-0 text-amber-400" />
                       )}
                       <span
-                        className={
+                        className={`truncate ${
                           status.tone === 'success'
                             ? 'text-emerald-300'
                             : status.tone === 'error'
@@ -569,28 +552,42 @@ export function DashboardView({
                               : status.tone === 'active'
                                 ? 'text-indigo-300'
                                 : 'text-amber-300'
-                        }
+                        }`}
                       >
                         {status.label}
                       </span>
-                      <span className="text-zinc-500" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="text-zinc-300">
+                    </div>
+
+                    {status.tone === 'active' && typeof status.progress === 'number' && (
+                      <div className="absolute inset-x-0 bottom-0 h-0.5 bg-zinc-900">
+                        <div
+                          className="h-full bg-indigo-500 transition-all duration-300"
+                          style={{ width: `${status.progress}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Title & meta below thumbnail (no card background) */}
+                  <div className="pt-2.5">
+                    <h3 className="truncate text-sm font-semibold text-zinc-100 group-hover:text-white transition-colors">
+                      {project.name}
+                    </h3>
+                    <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
+                      <span>
                         {project.clipsCount}{' '}
                         {project.clipsCount === 1 ? 'corte' : 'cortes'}
                       </span>
+                      {dotDate && (
+                        <>
+                          <span className="text-zinc-600" aria-hidden="true">
+                            |
+                          </span>
+                          <span className="text-zinc-500">{dotDate}</span>
+                        </>
+                      )}
                     </div>
                   </div>
-
-                  {status.tone === 'active' && typeof status.progress === 'number' && (
-                    <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-900">
-                      <div
-                        className="h-full bg-indigo-500 transition-all duration-300"
-                        style={{ width: `${status.progress}%` }}
-                      />
-                    </div>
-                  )}
                 </div>
               );
             })}

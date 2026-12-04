@@ -100,6 +100,11 @@ import type {
   AutoTransitionConfig,
   AutoZoomConfig,
   Clip,
+  ClipExportCodec,
+  ClipExportFormat,
+  ClipExportFrameRate,
+  ClipExportOptions,
+  ClipExportQuality,
   ClipTitleGeneratorState,
   EnhanceAudioConfig,
   FramingMode,
@@ -114,6 +119,7 @@ import type {
   SpeechCleanupConfig,
   SplitScreenConfig,
   TalkingEditClipMetadata,
+  TalkingExportResolution,
   Transcript,
   TranscriptSegment,
 } from './types.ts';
@@ -1866,9 +1872,10 @@ export async function renderClipAsset(
       if (fs.existsSync(thumbAbsPath)) {
         clip.relativeThumbnailPath = thumbRelPath;
       }
+      const finishedAt = new Date().toISOString();
       clip.renderStatus = 'ready';
-      clip.renderedAt = new Date().toISOString();
-      clip.updatedAt = new Date().toISOString();
+      clip.renderedAt = finishedAt;
+      clip.updatedAt = finishedAt;
       db.commit();
       return clip;
     }
@@ -1982,9 +1989,10 @@ export async function renderClipAsset(
     if (fs.existsSync(thumbAbsPath)) {
       clip.relativeThumbnailPath = thumbRelPath;
     }
+    const finishedAt = new Date().toISOString();
     clip.renderStatus = 'ready';
-    clip.renderedAt = new Date().toISOString();
-    clip.updatedAt = new Date().toISOString();
+    clip.renderedAt = finishedAt;
+    clip.updatedAt = finishedAt;
     db.commit();
     return clip;
   } catch (err) {
@@ -2268,4 +2276,210 @@ export async function renderLocalizedClipVariant(params: {
   }
   return outAbsPath;
 }
+
+export interface NormalizedClipExportOptions {
+  resolution: TalkingExportResolution;
+  fps: ClipExportFrameRate;
+  format: ClipExportFormat;
+  codec: ClipExportCodec;
+  quality: ClipExportQuality;
+}
+
+export function normalizeClipExportOptions(
+  raw?: ClipExportOptions,
+  clip?: Clip
+): NormalizedClipExportOptions {
+  const defaultRes: TalkingExportResolution =
+    clip?.talkingEdit?.exportSettings?.resolution ?? '1080p';
+  const defaultCodec: ClipExportCodec =
+    clip?.talkingEdit?.exportSettings?.codec ?? 'h264';
+
+  const resolution: TalkingExportResolution =
+    raw?.resolution === '720p' || raw?.resolution === '1080p' || raw?.resolution === '4k'
+      ? raw.resolution
+      : defaultRes;
+
+  const fps: ClipExportFrameRate =
+    raw?.fps === '24' || raw?.fps === '30' || raw?.fps === '60' || raw?.fps === 'original'
+      ? raw.fps
+      : 'original';
+
+  const format: ClipExportFormat =
+    raw?.format === 'mov' || raw?.format === 'webm' || raw?.format === 'mp4'
+      ? raw.format
+      : 'mp4';
+
+  let codec: ClipExportCodec =
+    raw?.codec === 'h265' || raw?.codec === 'vp9' || raw?.codec === 'h264'
+      ? raw.codec
+      : defaultCodec;
+
+  if (format === 'webm') {
+    codec = 'vp9';
+  } else if (codec === 'vp9') {
+    codec = 'h264';
+  }
+
+  const quality: ClipExportQuality =
+    raw?.quality === 'high' || raw?.quality === 'compact' || raw?.quality === 'balanced'
+      ? raw.quality
+      : 'balanced';
+
+  return { resolution, fps, format, codec, quality };
+}
+
+export function isDefaultMasterExport(
+  opts: NormalizedClipExportOptions,
+  clip?: Clip
+): boolean {
+  const masterRes = clip?.talkingEdit?.exportSettings?.resolution ?? '1080p';
+  const masterCodec = clip?.talkingEdit?.exportSettings?.codec ?? 'h264';
+  return (
+    opts.format === 'mp4' &&
+    opts.fps === 'original' &&
+    opts.quality === 'balanced' &&
+    opts.resolution === masterRes &&
+    opts.codec === masterCodec
+  );
+}
+
+export async function exportRenderedVideoVariant(params: {
+  clip: Clip;
+  sourceAbsPath: string;
+  options?: ClipExportOptions;
+}): Promise<{ filePath: string; format: ClipExportFormat; options: NormalizedClipExportOptions }> {
+  const { clip, sourceAbsPath } = params;
+  const opts = normalizeClipExportOptions(params.options, clip);
+
+  if (isDefaultMasterExport(opts, clip)) {
+    return { filePath: sourceAbsPath, format: 'mp4', options: opts };
+  }
+
+  const masterDims = resolveExportDimensions(
+    clip.aspectRatio,
+    clip.talkingEdit?.exportSettings?.resolution ?? '1080p'
+  );
+  const targetDims = resolveExportDimensions(clip.aspectRatio, opts.resolution);
+  const probed = await probeVideo(sourceAbsPath).catch(() => undefined);
+  const currentW = probed?.width ?? masterDims.width;
+  const currentH = probed?.height ?? masterDims.height;
+
+  const sourceStat = fs.statSync(sourceAbsPath);
+  const sig = crypto
+    .createHash('sha1')
+    .update(
+      JSON.stringify({
+        sourceAbsPath,
+        mtimeMs: Math.round(sourceStat.mtimeMs),
+        size: sourceStat.size,
+        opts,
+      })
+    )
+    .digest('hex')
+    .slice(0, 12);
+
+  const outRelPath = path.join(
+    'clips',
+    clip.projectId,
+    `${clip.id}-exp-${sig}.${opts.format}`
+  );
+  const outAbsPath = storage.getFilePath(outRelPath);
+
+  if (fs.existsSync(outAbsPath)) {
+    try {
+      const outStat = fs.statSync(outAbsPath);
+      if (outStat.size > 1024 && outStat.mtimeMs >= sourceStat.mtimeMs) {
+        return { filePath: outAbsPath, format: opts.format, options: opts };
+      }
+    } catch {
+      // Proceed to encode
+    }
+  }
+
+  await fs.promises.mkdir(path.dirname(outAbsPath), { recursive: true });
+
+  const args: string[] = ['-y', '-i', sourceAbsPath];
+
+  const vfParts: string[] = [];
+  if (currentW !== targetDims.width || currentH !== targetDims.height) {
+    vfParts.push(`scale=${targetDims.width}:${targetDims.height}:flags=lanczos,setsar=1`);
+  }
+  if (vfParts.length > 0) {
+    args.push('-vf', vfParts.join(','));
+  }
+
+  if (opts.fps !== 'original') {
+    args.push('-r', opts.fps);
+  }
+
+  const hasAudio = probed ? probed.hasAudio : true;
+
+  if (opts.format === 'webm') {
+    const vp9Crf = opts.quality === 'high' ? '24' : opts.quality === 'compact' ? '37' : '31';
+    args.push(
+      '-c:v',
+      'libvpx-vp9',
+      '-b:v',
+      '0',
+      '-crf',
+      vp9Crf,
+      '-deadline',
+      'realtime',
+      '-cpu-used',
+      '4',
+      '-row-mt',
+      '1',
+      '-pix_fmt',
+      'yuv420p'
+    );
+    if (hasAudio) {
+      args.push('-c:a', 'libopus', '-b:a', '128k');
+    } else {
+      args.push('-an');
+    }
+  } else {
+    if (opts.codec === 'h265') {
+      const crf = opts.quality === 'high' ? '20' : opts.quality === 'compact' ? '28' : '24';
+      args.push(
+        '-c:v',
+        'libx265',
+        '-preset',
+        'veryfast',
+        '-crf',
+        crf,
+        '-tag:v',
+        'hvc1',
+        '-pix_fmt',
+        'yuv420p'
+      );
+    } else {
+      const crf = opts.quality === 'high' ? '18' : opts.quality === 'compact' ? '27' : '22';
+      args.push(
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        crf,
+        '-pix_fmt',
+        'yuv420p'
+      );
+    }
+    if (hasAudio) {
+      args.push('-c:a', 'aac', '-b:a', '192k');
+    } else {
+      args.push('-an');
+    }
+    args.push('-movflags', '+faststart');
+  }
+
+  args.push(outAbsPath);
+
+  await execFileAsync(FFMPEG_PATH, args, {
+    maxBuffer: 1024 * 1024 * 20,
+  });
+
+  return { filePath: outAbsPath, format: opts.format, options: opts };
+}
+
 

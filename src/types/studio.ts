@@ -436,6 +436,18 @@ export type ColorEnhancementPreset =
   | 'studio';
 export type TalkingExportCodec = 'h264' | 'h265';
 export type TalkingExportResolution = '720p' | '1080p' | '4k';
+export type ClipExportFormat = 'mp4' | 'mov' | 'webm';
+export type ClipExportFrameRate = 'original' | '24' | '30' | '60';
+export type ClipExportCodec = 'h264' | 'h265' | 'vp9';
+export type ClipExportQuality = 'high' | 'balanced' | 'compact';
+
+export interface ClipExportOptions {
+  resolution?: TalkingExportResolution;
+  fps?: ClipExportFrameRate;
+  format?: ClipExportFormat;
+  codec?: ClipExportCodec;
+  quality?: ClipExportQuality;
+}
 
 export interface TalkingCutSegment {
   id: string;

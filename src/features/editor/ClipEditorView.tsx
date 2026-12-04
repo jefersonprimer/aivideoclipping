@@ -6,7 +6,6 @@ import {
   ArrowUpDown,
   AudioLines,
   Captions,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -77,6 +76,7 @@ import { VoiceDubbingPanel } from '../localization/VoiceDubbingPanel';
 import { CaptionTranslationPanel } from '../localization/CaptionTranslationPanel';
 import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
 import { CropStageOverlay } from './CropStageOverlay';
+import { ExportSidebar, type ExportSidebarPayload } from './ExportSidebar';
 import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
 import { PipOverlayPanel } from './PipOverlayPanel';
 import { StageAlignmentGuidesOverlay } from './StageAlignmentGuidesOverlay';
@@ -608,7 +608,11 @@ export function ClipEditorView({
   const [captionProgressMsg, setCaptionProgressMsg] = useState('');
   const [bilingualPreview, setBilingualPreview] = useState(false);
   const [savingLocalizedVersion, setSavingLocalizedVersion] = useState(false);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportSidebarOpen, setExportSidebarOpen] = useState(false);
+  const [exportProgressPct, setExportProgressPct] = useState(0);
+  const [exportProgressMsg, setExportProgressMsg] = useState('');
+  const [exportSuccessMsg, setExportSuccessMsg] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -725,8 +729,12 @@ export function ClipEditorView({
   const [editingTranscriptSegId, setEditingTranscriptSegId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
-  const [rendering, setRendering] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const pendingBaselineSyncRef = useRef(true);
+  const lastSavedClipSnapshotRef = useRef('');
+  const lastSavedSegmentsSnapshotRef = useRef('');
+  const saveInFlightRef = useRef<Promise<Clip | null> | null>(null);
   const [detectingSplit, setDetectingSplit] = useState(false);
   const [regeneratingTitles, setRegeneratingTitles] = useState(false);
   const [applyingSmartCrop, setApplyingSmartCrop] = useState(false);
@@ -749,6 +757,7 @@ export function ClipEditorView({
   const [clipFilmstripFrames, setClipFilmstripFrames] = useState<string[]>([]);
 
   const loadData = useCallback(async () => {
+    pendingBaselineSyncRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -2422,134 +2431,291 @@ export function ClipEditorView({
     }
   };
 
-  const handleSave = async (): Promise<Clip | null> => {
-    if (!clip) return null;
-    setSaving(true);
-    setError(null);
-    try {
-      if (transcript) {
-        await api.projects.updateTranscript(clip.projectId, segments);
-      }
-      const nextSuggestions =
-        titleSuggestions.length > 0
-          ? titleSuggestions.map((item, idx) =>
-              idx === selectedTitleIndex && title.trim() ? title.trim() : item
-            )
-          : undefined;
-      const { clip: updated } = await api.clips.update(clip.id, {
-        title,
-        selectedTitleIndex: nextSuggestions ? selectedTitleIndex : undefined,
-        selectedTitleId: titleGenerator?.selectedTitleId,
-        titleSuggestions: nextSuggestions,
-        titleGenerator: titleGenerator ?? undefined,
-        smartCropMode,
-        startTime,
-        endTime,
-        aspectRatio:
-          framingMode === 'split_screen'
-            ? '9:16'
-            : aspectRatio,
-        framingMode,
-        cropOffsetX,
-        splitScreen,
-        smartLayout,
-        subtitleStyle,
-        autoHook,
-        motionGraphics,
-        speechCleanup,
-        aiEmojiConfig,
-        enhanceAudio,
-        autoSfx,
-        autoZoom,
-        autoTransitions,
-        autoColor,
-        voiceDubbing,
-        captionTranslation,
-        talkingEdit: talkingEdit ?? undefined,
-        pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
-        mainSource: mainSource ?? null,
-        manualCrop: manualCrop ?? null,
-        mediaOverlays,
-        audioOverlays,
-        mediaSequence,
-      });
-      setClip(updated);
-      setMainSource(updated.mainSource ?? null);
-      setManualCrop(updated.manualCrop ?? null);
-      if (updated.pipOverlay) {
-        setPipOverlay(createDefaultClientPipOverlay(updated.pipOverlay));
-      } else if (!pipOverlay.videoRelativePath) {
-        setPipOverlay(createDefaultClientPipOverlay());
-      }
-      if (Array.isArray(updated.mediaOverlays)) {
-        setMediaOverlays(updated.mediaOverlays);
-      }
-      if (Array.isArray(updated.audioOverlays)) {
-        setAudioOverlays(updated.audioOverlays);
-      }
-      if (updated.mediaSequence) {
-        setMediaSequence(sanitizeClientMediaSequence(updated.mediaSequence));
-      }
-      if (updated.titleGenerator) {
-        setTitleGenerator(updated.titleGenerator);
-      }
-      if (updated.longVideo?.titleSuggestions) {
-        setTitleSuggestions(updated.longVideo.titleSuggestions);
-        setSelectedTitleIndex(updated.longVideo.selectedTitleIndex ?? 0);
-      }
-      if (updated.splitScreen) {
-        setSplitScreen(updated.splitScreen);
-      }
-      if (updated.talkingEdit) {
-        setTalkingEdit(updated.talkingEdit);
-      }
-      if (updated.autoHook) {
-        setAutoHook(buildClientAutoHookConfig(updated.autoHook.styleId, updated.autoHook));
-      }
-      if (updated.motionGraphics) {
-        setMotionGraphics(buildClientMotionGraphicsConfig(updated.motionGraphics));
-      }
-      if (updated.speechCleanup) {
-        const dur = Math.max(1, updated.endTime - updated.startTime);
-        setSpeechCleanup(buildClientSpeechCleanupConfig(dur, updated.speechCleanup));
-      }
-      if (updated.aiEmojiConfig) {
-        setAiEmojiConfig(sanitizeClientAiEmojiConfig(updated.aiEmojiConfig));
-      }
-      if (updated.enhanceAudio) {
-        setEnhanceAudio(createDefaultClientEnhanceAudioConfig(updated.enhanceAudio));
-      }
-      if (updated.autoSfx) {
-        setAutoSfx(createDefaultClientAutoSfxConfig(updated.autoSfx));
-      }
-      if (updated.autoZoom) {
-        setAutoZoom(createDefaultClientAutoZoomConfig(updated.autoZoom));
-      }
-      if (updated.autoTransitions) {
-        setAutoTransitions(createDefaultClientAutoTransitionConfig(updated.autoTransitions));
-      }
-      if (updated.autoColor) {
-        setAutoColor(createDefaultClientAutoColorConfig(updated.autoColor));
-      }
-      if (updated.voiceDubbing) {
-        setVoiceDubbing(createDefaultClientVoiceDubbingConfig(updated.voiceDubbing));
-      }
-      if (updated.captionTranslation) {
-        setCaptionTranslation(
-          createDefaultClientCaptionTranslationConfig(updated.captionTranslation)
-        );
-      }
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2000);
-      onClipUpdated();
-      return updated;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao salvar alterações.');
-      return null;
-    } finally {
-      setSaving(false);
-    }
+  const currentClipSavePayload = useMemo(() => {
+    const nextSuggestions =
+      titleSuggestions.length > 0
+        ? titleSuggestions.map((item, idx) =>
+            idx === selectedTitleIndex && title.trim() ? title.trim() : item
+          )
+        : undefined;
+    return {
+      title,
+      selectedTitleIndex: nextSuggestions ? selectedTitleIndex : undefined,
+      selectedTitleId: titleGenerator?.selectedTitleId,
+      titleSuggestions: nextSuggestions,
+      titleGenerator: titleGenerator ?? undefined,
+      smartCropMode,
+      startTime,
+      endTime,
+      aspectRatio: framingMode === 'split_screen' ? ('9:16' as AspectRatio) : aspectRatio,
+      framingMode,
+      cropOffsetX,
+      splitScreen,
+      smartLayout,
+      subtitleStyle,
+      autoHook,
+      motionGraphics,
+      speechCleanup,
+      aiEmojiConfig,
+      enhanceAudio,
+      autoSfx,
+      autoZoom,
+      autoTransitions,
+      autoColor,
+      voiceDubbing,
+      captionTranslation,
+      talkingEdit: talkingEdit ?? undefined,
+      pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
+      mainSource: mainSource ?? null,
+      manualCrop: manualCrop ?? null,
+      mediaOverlays,
+      audioOverlays,
+      mediaSequence,
+    };
+  }, [
+    title,
+    selectedTitleIndex,
+    titleGenerator,
+    titleSuggestions,
+    smartCropMode,
+    startTime,
+    endTime,
+    aspectRatio,
+    framingMode,
+    cropOffsetX,
+    splitScreen,
+    smartLayout,
+    subtitleStyle,
+    autoHook,
+    motionGraphics,
+    speechCleanup,
+    aiEmojiConfig,
+    enhanceAudio,
+    autoSfx,
+    autoZoom,
+    autoTransitions,
+    autoColor,
+    voiceDubbing,
+    captionTranslation,
+    talkingEdit,
+    pipOverlay,
+    mainSource,
+    manualCrop,
+    mediaOverlays,
+    audioOverlays,
+    mediaSequence,
+  ]);
+
+  const clipPayloadSnapshot = useMemo(
+    () => JSON.stringify(currentClipSavePayload),
+    [currentClipSavePayload]
+  );
+  const segmentsSnapshot = useMemo(() => JSON.stringify(segments), [segments]);
+
+  const latestSaveRef = useRef({
+    clip,
+    transcript,
+    segments,
+    segmentsSnapshot,
+    clipPayload: currentClipSavePayload,
+    clipPayloadSnapshot,
+  });
+  latestSaveRef.current = {
+    clip,
+    transcript,
+    segments,
+    segmentsSnapshot,
+    clipPayload: currentClipSavePayload,
+    clipPayloadSnapshot,
   };
+
+  const handleSave = useCallback(
+    async (opts?: { silent?: boolean }): Promise<Clip | null> => {
+      if (saveInFlightRef.current) {
+        await saveInFlightRef.current;
+      }
+
+      const snap = latestSaveRef.current;
+      if (!snap.clip) return null;
+
+      const segmentsDirty =
+        Boolean(snap.transcript) &&
+        snap.segmentsSnapshot !== lastSavedSegmentsSnapshotRef.current;
+      const clipDirty =
+        snap.clipPayloadSnapshot !== lastSavedClipSnapshotRef.current;
+
+      if (opts?.silent && !segmentsDirty && !clipDirty) {
+        setHasUnsavedChanges(false);
+        return snap.clip;
+      }
+
+      const targetClipId = snap.clip.id;
+      const targetProjectId = snap.clip.projectId;
+      const snapshotClipAtStart = snap.clipPayloadSnapshot;
+      const snapshotSegsAtStart = snap.segmentsSnapshot;
+      const payloadAtStart = snap.clipPayload;
+      const segmentsAtStart = snap.segments;
+      const hasTranscript = Boolean(snap.transcript);
+
+      const runSave = async (): Promise<Clip | null> => {
+        setSaving(true);
+        if (!opts?.silent) setError(null);
+        try {
+          if (hasTranscript && (segmentsDirty || !opts?.silent)) {
+            await api.projects.updateTranscript(targetProjectId, segmentsAtStart);
+            lastSavedSegmentsSnapshotRef.current = snapshotSegsAtStart;
+          }
+
+          const { clip: updated } = await api.clips.update(
+            targetClipId,
+            payloadAtStart
+          );
+          lastSavedClipSnapshotRef.current = snapshotClipAtStart;
+          lastSavedSegmentsSnapshotRef.current = snapshotSegsAtStart;
+
+          const stillMatchesLatest =
+            latestSaveRef.current.clipPayloadSnapshot === snapshotClipAtStart &&
+            latestSaveRef.current.segmentsSnapshot === snapshotSegsAtStart;
+
+          if (stillMatchesLatest) {
+            setHasUnsavedChanges(false);
+            setClip(updated);
+            if (!opts?.silent) {
+              setMainSource(updated.mainSource ?? null);
+              setManualCrop(updated.manualCrop ?? null);
+              if (updated.pipOverlay) {
+                setPipOverlay(createDefaultClientPipOverlay(updated.pipOverlay));
+              } else if (!payloadAtStart.pipOverlay?.videoRelativePath) {
+                setPipOverlay(createDefaultClientPipOverlay());
+              }
+              if (Array.isArray(updated.mediaOverlays)) {
+                setMediaOverlays(updated.mediaOverlays);
+              }
+              if (Array.isArray(updated.audioOverlays)) {
+                setAudioOverlays(updated.audioOverlays);
+              }
+              if (updated.mediaSequence) {
+                setMediaSequence(sanitizeClientMediaSequence(updated.mediaSequence));
+              }
+              if (updated.titleGenerator) {
+                setTitleGenerator(updated.titleGenerator);
+              }
+              if (updated.longVideo?.titleSuggestions) {
+                setTitleSuggestions(updated.longVideo.titleSuggestions);
+                setSelectedTitleIndex(updated.longVideo.selectedTitleIndex ?? 0);
+              }
+              if (updated.splitScreen) {
+                setSplitScreen(updated.splitScreen);
+              }
+              if (updated.talkingEdit) {
+                setTalkingEdit(updated.talkingEdit);
+              }
+              if (updated.autoHook) {
+                setAutoHook(
+                  buildClientAutoHookConfig(updated.autoHook.styleId, updated.autoHook)
+                );
+              }
+              if (updated.motionGraphics) {
+                setMotionGraphics(buildClientMotionGraphicsConfig(updated.motionGraphics));
+              }
+              if (updated.speechCleanup) {
+                const dur = Math.max(1, updated.endTime - updated.startTime);
+                setSpeechCleanup(
+                  buildClientSpeechCleanupConfig(dur, updated.speechCleanup)
+                );
+              }
+              if (updated.aiEmojiConfig) {
+                setAiEmojiConfig(sanitizeClientAiEmojiConfig(updated.aiEmojiConfig));
+              }
+              if (updated.enhanceAudio) {
+                setEnhanceAudio(
+                  createDefaultClientEnhanceAudioConfig(updated.enhanceAudio)
+                );
+              }
+              if (updated.autoSfx) {
+                setAutoSfx(createDefaultClientAutoSfxConfig(updated.autoSfx));
+              }
+              if (updated.autoZoom) {
+                setAutoZoom(createDefaultClientAutoZoomConfig(updated.autoZoom));
+              }
+              if (updated.autoTransitions) {
+                setAutoTransitions(
+                  createDefaultClientAutoTransitionConfig(updated.autoTransitions)
+                );
+              }
+              if (updated.autoColor) {
+                setAutoColor(createDefaultClientAutoColorConfig(updated.autoColor));
+              }
+              if (updated.voiceDubbing) {
+                setVoiceDubbing(
+                  createDefaultClientVoiceDubbingConfig(updated.voiceDubbing)
+                );
+              }
+              if (updated.captionTranslation) {
+                setCaptionTranslation(
+                  createDefaultClientCaptionTranslationConfig(updated.captionTranslation)
+                );
+              }
+            }
+          } else {
+            setClip((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    updatedAt: updated.updatedAt,
+                    renderStatus: updated.renderStatus,
+                    renderedAt: updated.renderedAt,
+                  }
+                : updated
+            );
+          }
+
+          setSavedNotice(true);
+          window.setTimeout(() => setSavedNotice(false), 2000);
+          onClipUpdated();
+          return updated;
+        } catch (err) {
+          if (!opts?.silent) {
+            setError(
+              err instanceof Error ? err.message : 'Erro ao salvar alterações.'
+            );
+          }
+          return null;
+        } finally {
+          setSaving(false);
+          saveInFlightRef.current = null;
+        }
+      };
+
+      const promise = runSave();
+      saveInFlightRef.current = promise;
+      return promise;
+    },
+    [onClipUpdated]
+  );
+
+  // Automatic debounced background save whenever edits happen
+  useEffect(() => {
+    if (loading || !clip) return;
+    if (pendingBaselineSyncRef.current) {
+      lastSavedClipSnapshotRef.current = clipPayloadSnapshot;
+      lastSavedSegmentsSnapshotRef.current = segmentsSnapshot;
+      pendingBaselineSyncRef.current = false;
+      setHasUnsavedChanges(false);
+      return;
+    }
+
+    const dirty =
+      clipPayloadSnapshot !== lastSavedClipSnapshotRef.current ||
+      segmentsSnapshot !== lastSavedSegmentsSnapshotRef.current;
+    setHasUnsavedChanges(dirty);
+    if (!dirty) return;
+
+    const timer = window.setTimeout(() => {
+      void handleSave({ silent: true });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [loading, clip?.id, clipPayloadSnapshot, segmentsSnapshot, handleSave]);
 
   const handleProcessEnhanceAudio = async () => {
     if (!clip) return;
@@ -3599,44 +3765,86 @@ export function ClipEditorView({
     }
   };
 
-  const handleRender = async () => {
-    if (!clip) return;
-    setRendering(true);
+  const handleStartExport = async (payload: ExportSidebarPayload) => {
+    if (!clip || exporting) return;
+    setExporting(true);
+    setExportError(null);
+    setExportSuccessMsg(null);
+    setExportProgressPct(6);
+    setExportProgressMsg('Salvando alterações...');
     setError(null);
     try {
-      const saved = await handleSave();
-      if (!saved) return;
-      const { clip: rendered } = await api.clips.render(clip.id);
-      setClip(rendered);
-      setPreviewMode('rendered');
-      onClipUpdated();
+      const saved = await handleSave({ silent: true });
+      if (!saved) {
+        throw new Error('Não foi possível salvar as alterações antes de exportar.');
+      }
+
+      const cleanBase =
+        payload.filename
+          .replace(/\.(mp4|mov|webm|mkv)$/i, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || clip.id;
+      const fallbackFilename = `${cleanBase}.${payload.format}`;
+      const downloadUrl = api.clips.getDownloadUrl(clip.id, {
+        subtitleSource: payload.subtitleSource,
+        audioMode: payload.audioMode,
+        resolution: payload.resolution,
+        fps: payload.fps,
+        format: payload.format,
+        codec: payload.codec,
+        quality: payload.quality,
+        filename: payload.filename,
+      });
+
+      await downloadFileFromApi(downloadUrl, fallbackFilename, ({ message, progressPct }) => {
+        if (message) setExportProgressMsg(message);
+        if (typeof progressPct === 'number') setExportProgressPct(progressPct);
+      });
+
+      const refreshed = await api.clips.get(clip.id, true).catch(() => null);
+      if (refreshed?.clip) {
+        setClip(refreshed.clip);
+        onClipUpdated();
+      }
+      setExportProgressPct(100);
+      setExportSuccessMsg(`Arquivo ${fallbackFilename} exportado!`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao renderizar vídeo.');
+      const msg = err instanceof Error ? err.message : 'Erro ao exportar arquivo.';
+      setExportError(msg);
+      setError(msg);
     } finally {
-      setRendering(false);
+      setExporting(false);
     }
   };
 
-  const handleExportDownload = async (
-    url: string,
-    fallbackFilename: string,
-    options?: { ensureRendered?: boolean }
-  ) => {
+  const handleDownloadSubtitles = async (format: 'srt' | 'vtt') => {
     if (!clip || exporting) return;
-    setExportMenuOpen(false);
     setExporting(true);
-    setError(null);
+    setExportError(null);
+    setExportSuccessMsg(null);
+    setExportProgressPct(40);
+    setExportProgressMsg(`Gerando legendas .${format.toUpperCase()}...`);
     try {
-      if (options?.ensureRendered && clip.renderStatus !== 'ready') {
-        const saved = await handleSave();
-        if (!saved) return;
-        const { clip: rendered } = await api.clips.render(clip.id);
-        setClip(rendered);
-        onClipUpdated();
-      }
-      await downloadFileFromApi(url, fallbackFilename);
+      await handleSave({ silent: true });
+      const slug =
+        (title || clip.title || clip.id)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || clip.id;
+      await downloadFileFromApi(
+        api.captionTranslation.getExportSubtitlesUrl(clip.id, {
+          format,
+          source: 'auto',
+        }),
+        `${slug}.${format}`
+      );
+      setExportProgressPct(100);
+      setExportSuccessMsg(`Legendas .${format.toUpperCase()} baixadas!`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao exportar arquivo.');
+      const msg = err instanceof Error ? err.message : 'Erro ao exportar legendas.';
+      setExportError(msg);
+      setError(msg);
     } finally {
       setExporting(false);
     }
@@ -5597,7 +5805,6 @@ export function ClipEditorView({
     clearSelection: () => {
       setSelectedMediaLayer(null);
       setSelectedStageComponent(null);
-      setExportMenuOpen(false);
     },
     flashToast: flashShortcutToast,
   };
@@ -5732,10 +5939,11 @@ export function ClipEditorView({
             <button
               type="button"
               onClick={onOpenCreditsModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Adicionar Créditos"
+              aria-label="Adicionar Créditos"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 transition-colors shrink-0 cursor-pointer"
             >
-              <Coins className="h-3.5 w-3.5" />
-              Adicionar Créditos
+              <Coins className="h-4 w-4" />
             </button>
           )}
         </header>
@@ -5774,10 +5982,11 @@ export function ClipEditorView({
             <button
               type="button"
               onClick={onOpenCreditsModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Adicionar Créditos"
+              aria-label="Adicionar Créditos"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 transition-colors shrink-0 cursor-pointer"
             >
-              <Coins className="h-3.5 w-3.5" />
-              Adicionar Créditos
+              <Coins className="h-4 w-4" />
             </button>
           )}
         </header>
@@ -5830,6 +6039,12 @@ export function ClipEditorView({
   };
 
   const openInspectorTool = (tab: typeof inspectorTab) => {
+    if (exportSidebarOpen) {
+      setExportSidebarOpen(false);
+      setInspectorTab(tab);
+      setInspectorOpen(true);
+      return;
+    }
     if (inspectorTab === tab && inspectorOpen) {
       setInspectorOpen(false);
     } else {
@@ -5979,7 +6194,9 @@ export function ClipEditorView({
           )}
           <button
             type="button"
-            onClick={() => onBack(clip.projectId)}
+            onClick={() => {
+              void handleSave({ silent: true }).finally(() => onBack(clip.projectId));
+            }}
             className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
             aria-label="Voltar para o projeto"
           >
@@ -5988,6 +6205,81 @@ export function ClipEditorView({
           <h1 className="truncate font-display text-sm font-semibold tracking-tight text-zinc-100 max-w-[200px] sm:max-w-[300px] xl:max-w-[380px]">
             {title || clip.title}
           </h1>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            title={
+              saving
+                ? 'Salvando alterações...'
+                : hasUnsavedChanges
+                  ? 'Salvando em instantes (Ctrl+S para salvar agora)'
+                  : 'Salvo na nuvem (Ctrl+S)'
+            }
+            aria-label={
+              saving || hasUnsavedChanges
+                ? 'Salvando alterações na nuvem'
+                : 'Alterações salvas na nuvem'
+            }
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-90 transition-colors shrink-0 cursor-pointer"
+          >
+            {saving || hasUnsavedChanges ? (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                className="h-[18px] w-[18px] text-indigo-400"
+                aria-hidden="true"
+              >
+                <defs>
+                  <clipPath id="cloud-save-upload-clip">
+                    <rect x="7" y="9" width="10" height="9" rx="1" />
+                  </clipPath>
+                </defs>
+                <path
+                  d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A5.5 5.5 0 0 0 7.6 8.3 4 4 0 0 0 6.5 19Z"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <g clipPath="url(#cloud-save-upload-clip)">
+                  <g className="animate-cloud-arrow-rise">
+                    <path
+                      d="M12 16.5v-5.5m0 0-2.25 2.25M12 11l2.25 2.25"
+                      stroke="currentColor"
+                      strokeWidth="1.85"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </g>
+                </g>
+              </svg>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                className="h-[18px] w-[18px]"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A5.5 5.5 0 0 0 7.6 8.3 4 4 0 0 0 6.5 19Z"
+                  className="text-zinc-400"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="m9.4 13.7 1.85 1.85 3.45-3.65"
+                  className="text-emerald-400"
+                  stroke="currentColor"
+                  strokeWidth="1.85"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -6059,177 +6351,24 @@ export function ClipEditorView({
 
           <button
             type="button"
-            disabled={saving}
-            onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#161619] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setExportError(null);
+              setExportSuccessMsg(null);
+              setExportSidebarOpen((prev) => !prev);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              exportSidebarOpen
+                ? 'bg-indigo-600 text-white hover:bg-indigo-500'
+                : 'bg-white text-zinc-950 hover:bg-zinc-200'
+            }`}
           >
-            {savedNotice ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            {savedNotice ? 'Salvo' : 'Salvar'}
-          </button>
-
-          <button
-            type="button"
-            disabled={rendering}
-            onClick={handleRender}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#1A1A1F] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {rendering ? (
+            {exporting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+              <Download className="h-3.5 w-3.5" />
             )}
-            {rendering ? 'Renderizando...' : 'Renderizar MP4'}
+            <span>{exporting ? 'Exportando...' : 'Exportar'}</span>
           </button>
-
-          <div className="relative">
-            <button
-              type="button"
-              disabled={exporting}
-              onClick={() => setExportMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {exporting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              {exporting ? 'Exportando...' : 'Exportar'}
-            </button>
-
-            {exportMenuOpen && (
-              <div
-                onMouseLeave={() => setExportMenuOpen(false)}
-                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-white/[0.1] bg-[#141417] p-1.5 shadow-2xl space-y-1 text-xs"
-              >
-                {clip.renderStatus === 'ready' && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleExportDownload(
-                        api.clips.getDownloadUrl(clip.id),
-                        `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.mp4`
-                      )
-                    }
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-100 hover:bg-white/[0.06] cursor-pointer"
-                  >
-                    <span>MP4 Renderizado (Ativo)</span>
-                    <Download className="h-3.5 w-3.5 text-zinc-400" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleExportDownload(
-                      api.clips.getDownloadUrl(clip.id, {
-                        subtitleSource: 'original',
-                        audioMode: 'original',
-                      }),
-                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-original.mp4`,
-                      { ensureRendered: true }
-                    )
-                  }
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
-                >
-                  <span>MP4 Original (Áudio + Leg. Original)</span>
-                  <Download className="h-3.5 w-3.5 text-zinc-400" />
-                </button>
-                {captionTranslation.segments.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleExportDownload(
-                          api.clips.getDownloadUrl(clip.id, {
-                            subtitleSource: 'translated',
-                            audioMode: 'original',
-                          }),
-                          `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-traduzida.mp4`
-                        )
-                      }
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
-                    >
-                      <span>MP4 Leg. Traduzida ({getLanguageShortTag(captionTranslation.targetLanguage)})</span>
-                      <Download className="h-3.5 w-3.5 text-indigo-400" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleExportDownload(
-                          api.clips.getDownloadUrl(clip.id, {
-                            subtitleSource: 'bilingual',
-                            audioMode: 'original',
-                          }),
-                          `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-bilingue.mp4`
-                        )
-                      }
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
-                    >
-                      <span>MP4 Legenda Bilíngue</span>
-                      <Download className="h-3.5 w-3.5 text-zinc-400" />
-                    </button>
-                  </>
-                )}
-                {voiceDubbing.segments.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleExportDownload(
-                        api.clips.getDownloadUrl(clip.id, {
-                          subtitleSource:
-                            captionTranslation.enabled && captionTranslation.segments.length > 0
-                              ? 'translated'
-                              : 'original',
-                          audioMode: 'dubbed',
-                        }),
-                        `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}-dublado.mp4`
-                      )
-                    }
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-emerald-200 hover:bg-white/[0.06] cursor-pointer"
-                  >
-                    <span>MP4 Dublado ({getLanguageShortTag(voiceDubbing.targetLanguage)})</span>
-                    <Download className="h-3.5 w-3.5 text-emerald-400" />
-                  </button>
-                )}
-                <div className="my-1 border-t border-white/[0.08]" />
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleExportDownload(
-                      api.captionTranslation.getExportSubtitlesUrl(clip.id, {
-                        format: 'srt',
-                        source: 'auto',
-                      }),
-                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.srt`
-                    )
-                  }
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
-                >
-                  <span>Baixar Legendas .SRT</span>
-                  <span className="font-mono text-[10px] text-zinc-500">SRT</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleExportDownload(
-                      api.captionTranslation.getExportSubtitlesUrl(clip.id, {
-                        format: 'vtt',
-                        source: 'auto',
-                      }),
-                      `${(title || clip.title || clip.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || clip.id}.vtt`
-                    )
-                  }
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
-                >
-                  <span>Baixar Legendas .VTT</span>
-                  <span className="font-mono text-[10px] text-zinc-500">VTT</span>
-                </button>
-              </div>
-            )}
-          </div>
 
           {onOpenCreditsModal && (
             <>
@@ -6237,10 +6376,11 @@ export function ClipEditorView({
               <button
                 type="button"
                 onClick={onOpenCreditsModal}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Adicionar Créditos"
+                aria-label="Adicionar Créditos"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 transition-colors shrink-0 cursor-pointer"
               >
-                <Coins className="h-3.5 w-3.5" />
-                Adicionar Créditos
+                <Coins className="h-4 w-4" />
               </button>
             </>
           )}
@@ -8804,7 +8944,7 @@ export function ClipEditorView({
         </div>
 
         {/* Right Side: Collapsible Inspector Drawer + Vertical Icon Tool Rail */}
-        <aside className="flex shrink-0 border-t border-white/[0.08] bg-[#0B0B0D] lg:border-t-0 lg:border-l min-h-0">
+        <aside className="flex flex-col lg:flex-row shrink-0 border-t border-white/[0.08] bg-[#0B0B0D] lg:border-t-0 lg:border-l min-h-0">
           <audio
             ref={audioPreviewRef}
             onEnded={() => setPreviewingMusic(false)}
@@ -8859,7 +8999,36 @@ export function ClipEditorView({
             );
           })}
 
-          {inspectorOpen && (
+          {exportSidebarOpen ? (
+            <ExportSidebar
+              clip={clip}
+              clipTitle={title || clip.title}
+              aspectRatio={aspectRatio}
+              framingMode={framingMode}
+              clipDurationSec={clipDuration}
+              hasTranslatedCaptions={captionTranslation.segments.length > 0}
+              translatedLanguageTag={
+                captionTranslation.segments.length > 0
+                  ? getLanguageShortTag(captionTranslation.targetLanguage)
+                  : undefined
+              }
+              hasDubbedAudio={voiceDubbing.segments.length > 0}
+              dubbedLanguageTag={
+                voiceDubbing.segments.length > 0
+                  ? getLanguageShortTag(voiceDubbing.targetLanguage)
+                  : undefined
+              }
+              exporting={exporting}
+              exportProgressPct={exportProgressPct}
+              exportProgressMsg={exportProgressMsg}
+              exportSuccessMsg={exportSuccessMsg}
+              exportError={exportError}
+              onClose={() => setExportSidebarOpen(false)}
+              onStartExport={(payload) => void handleStartExport(payload)}
+              onDownloadSubtitles={(fmt) => void handleDownloadSubtitles(fmt)}
+            />
+          ) : (
+            inspectorOpen && (
             <div className="flex w-full flex-col border-r border-white/[0.08] bg-[#0E0E11] lg:w-[360px] min-h-0">
               <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-2.5 shrink-0">
                 <h2 className="font-display text-xs font-semibold tracking-wide text-zinc-200 truncate">
@@ -10305,7 +10474,7 @@ export function ClipEditorView({
 
                 {autoHook.enabled && (
                   <p className="text-[11px] leading-relaxed text-zinc-500">
-                    Arraste a headline diretamente no vídeo acima para reposicionar ou ajuste pela barra lateral da caixa para redimensionar. Clique em Salvar ou Renderizar MP4 para aplicar no vídeo final.
+                    Arraste a headline diretamente no vídeo acima para reposicionar ou ajuste pela barra lateral da caixa para redimensionar. As alterações são salvas automaticamente e aplicadas ao exportar.
                   </p>
                 )}
               </div>
@@ -12002,7 +12171,7 @@ export function ClipEditorView({
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs text-zinc-400">
-                    Corrija qualquer palavra abaixo e clique em Renderizar MP4 para atualizar as legendas do corte.
+                    Corrija qualquer palavra abaixo; tudo é salvo automaticamente e atualizado ao exportar o corte.
                   </p>
                   {speechCleanup.changes.length > 0 && (
                     <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 whitespace-nowrap shrink-0 cursor-pointer">
@@ -12165,6 +12334,7 @@ export function ClipEditorView({
             )}
               </div>
             </div>
+            )
           )}
 
           {/* Rightmost Vertical Studio Tool Rail */}
@@ -12172,10 +12342,13 @@ export function ClipEditorView({
             aria-label="Ferramentas do editor"
             className="flex w-full overflow-x-auto lg:w-[70px] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden items-center gap-1 bg-[#0B0B0D] px-1.5 py-2.5 shrink-0"
           >
-            {!inspectorOpen && (
+            {(!inspectorOpen || exportSidebarOpen) && (
               <button
                 type="button"
-                onClick={() => setInspectorOpen(true)}
+                onClick={() => {
+                  setExportSidebarOpen(false);
+                  setInspectorOpen(true);
+                }}
                 title="Abrir painel da ferramenta"
                 aria-label="Abrir painel da ferramenta"
                 className="mb-1 hidden lg:flex h-8 w-11 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors shrink-0 cursor-pointer"
@@ -12186,7 +12359,7 @@ export function ClipEditorView({
 
             {railTools.map((tool) => {
               const Icon = tool.icon;
-              const isSelected = inspectorTab === tool.id && inspectorOpen;
+              const isSelected = !exportSidebarOpen && inspectorTab === tool.id && inspectorOpen;
               return (
                 <button
                   key={tool.id}

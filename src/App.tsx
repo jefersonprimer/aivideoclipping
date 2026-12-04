@@ -11,6 +11,7 @@ import {
   Settings,
   Upload,
   X,
+  ChevronRight
 } from 'lucide-react';
 import { CreditsModal } from './components/CreditsModal';
 import { Header } from './components/Header';
@@ -458,6 +459,27 @@ export default function App() {
   if (route.view === 'home') {
     return (
       <div className="min-h-screen bg-[#050507] text-zinc-100 flex flex-col">
+
+      {/* Subtle Top Studio Announcement Strip (borderless premium dark sheen) */}
+      <div className="relative z-10 overflow-hidden bg-[linear-gradient(90deg,#09090D_0%,#13151E_26%,#1A1C28_50%,#13151E_74%,#09090D_100%)] px-4 py-2.5 text-center text-[13px] font-medium tracking-[0.01em] text-zinc-200">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-[radial-gradient(65%_160%_at_50%_0%,rgba(230,196,174,0.16)_0%,rgba(130,158,176,0.10)_46%,transparent_82%)]"
+        />
+        <button
+          type="button"
+          onClick={() => {
+            const el = document.getElementById('localizacao');
+            el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }}
+          className="group relative inline-flex items-center gap-1.5 text-zinc-200 hover:text-white transition-colors cursor-pointer"
+        >
+          <span>
+            Voice Dubbing com autorização de voz e Tradução de Legendas em 10 idiomas disponíveis no editor
+          </span>
+          <ChevronRight className="h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-white" />
+        </button>
+      </div>
         <Header
           onGoHome={() => navigate({ view: 'home' })}
           onGoDashboard={() => navigate({ view: 'dashboard' })}
@@ -667,7 +689,7 @@ export default function App() {
       <div className="flex flex-1 flex-col min-w-0 min-h-0">
         {/* Top Contextual Header (Editor merges its controls into its own unified top bar) */}
         {!isEditorView && (
-          <header className="flex h-14 items-center justify-between gap-4 border-b border-zinc-800/80 bg-[#09090B] px-5 shrink-0">
+          <header className="flex h-14 items-center justify-between gap-4 bg-[#09090B] px-5 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
@@ -683,10 +705,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setCreditsModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Adicionar Créditos"
+                aria-label="Adicionar Créditos"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 transition-colors shrink-0 cursor-pointer"
               >
-                <Coins className="h-3.5 w-3.5" />
-                Adicionar Créditos
+                <Coins className="h-4 w-4" />
               </button>
             </div>
           </header>

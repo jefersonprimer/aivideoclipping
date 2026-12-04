@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, Menu, Scissors, X } from 'lucide-react';
 
 interface HeaderProps {
@@ -17,6 +17,14 @@ export function Header({
   onScrollToSection,
 }: HeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 8);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   const navLinks = [
     { label: 'Recursos', onClick: () => onScrollToSection('recursos') },
@@ -27,8 +35,12 @@ export function Header({
   ];
 
   return (
-    <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#050507]/90 backdrop-blur-md">
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-8 px-6">
+    <header
+      className={`sticky top-0 z-30 transition-colors duration-200 ${
+        scrolled || mobileOpen ? 'bg-[#050507]/95 backdrop-blur-md' : 'bg-transparent'
+      }`}
+    >
+      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-8 px-4 lg:px-0">
         {/* Zone 1: Single-line Brand Wordmark */}
         <button
           type="button"
@@ -68,7 +80,6 @@ export function Header({
             className="hidden sm:inline-flex items-center gap-1.5 text-sm font-medium text-zinc-200 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer px-3 py-2 rounded-lg hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
           >
             <span>Meu Dashboard</span>
-            <ArrowRight className="h-3.5 w-3.5 text-zinc-400" />
           </button>
 
           <button
@@ -84,7 +95,7 @@ export function Header({
       </div>
 
       {mobileOpen && (
-        <div className="border-t border-white/[0.08] bg-[#08080B] px-6 py-4 md:hidden">
+        <div className="bg-[#050507] px-6 py-4 md:hidden">
           <nav className="flex flex-col gap-1">
             {navLinks.map((item) => (
               <button

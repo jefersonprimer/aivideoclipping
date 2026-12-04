@@ -95,8 +95,8 @@ export function Footer({
     : 'pt-BR';
 
   return (
-    <footer className="bg-[#050507] px-4 pb-10 pt-6 sm:px-6">
-      <div className="mx-auto max-w-6xl rounded-2xl border border-white/[0.08] bg-[#161618] px-7 py-12 sm:px-12 sm:py-14">
+    <footer className="bg-[#050507] px-4 pb-10 pt-6 sm:px-12">
+      <div className="mx-auto max-w-7xl rounded-2xl border border-white/[0.08] bg-[#161618] px-7 py-12 sm:px-12 sm:py-14">
         {/* 5-Column Directory */}
         <div className="grid grid-cols-2 gap-x-8 gap-y-10 md:grid-cols-3 lg:grid-cols-5">
           {columns.map((column) => (
