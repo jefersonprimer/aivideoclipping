@@ -1,6 +1,12 @@
 import React, { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import type { AspectRatio, AutoHookConfig } from '../../types/studio';
+import {
+  collectStageAlignBoxesFromContainer,
+  computeStageAlignment,
+  type StageAlignBox,
+  type StageAlignmentGuide,
+} from '../editor/stageAlignmentUtils';
 import { getClientAutoHookTemplate } from './autoHookPresets';
 
 function hexToRgba(hex: string, opacity: number): string {
@@ -28,6 +34,7 @@ interface AutoHookPreviewOverlayProps {
     y: number;
     maxWidthPct: number;
   }) => void;
+  onAlignmentGuidesChange?: (guides: StageAlignmentGuide[]) => void;
 }
 
 export function AutoHookPreviewOverlay({
@@ -42,6 +49,7 @@ export function AutoHookPreviewOverlay({
   onSelect,
   onDelete,
   onChangePosition,
+  onAlignmentGuidesChange,
 }: AutoHookPreviewOverlayProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragModeRef = useRef<'move' | 'resize' | null>(null);
@@ -51,6 +59,9 @@ export function AutoHookPreviewOverlay({
     origX: number;
     origY: number;
     origW: number;
+    widthNorm: number;
+    heightNorm: number;
+    siblings: StageAlignBox[];
   } | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -193,6 +204,15 @@ export function AutoHookPreviewOverlay({
     e.preventDefault();
     onSelect?.();
     if (!interactive || !onChangePosition || !containerRef.current) return;
+    const stageRect = containerRef.current.getBoundingClientRect();
+    const cardRect = e.currentTarget.getBoundingClientRect();
+    const widthNorm = Math.max(0.05, cardRect.width / Math.max(1, stageRect.width));
+    const heightNorm = Math.max(0.04, cardRect.height / Math.max(1, stageRect.height));
+    const stageRoot = containerRef.current.parentElement ?? containerRef.current;
+    const siblings =
+      mode === 'move'
+        ? collectStageAlignBoxesFromContainer(stageRoot, '__autohook__')
+        : [];
     dragModeRef.current = mode;
     dragStartRef.current = {
       clientX: e.clientX,
@@ -200,6 +220,9 @@ export function AutoHookPreviewOverlay({
       origX: pos.x,
       origY: pos.y,
       origW: pos.maxWidthPct,
+      widthNorm,
+      heightNorm,
+      siblings,
     };
     setDragging(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -215,9 +238,25 @@ export function AutoHookPreviewOverlay({
     const dy = (e.clientY - dragStartRef.current.clientY) / Math.max(1, rect.height);
 
     if (dragModeRef.current === 'move') {
+      const { widthNorm, heightNorm, siblings } = dragStartRef.current;
+      const rawCx = Math.max(0.14, Math.min(0.86, dragStartRef.current.origX + dx));
+      const rawCy = Math.max(0.08, Math.min(0.9, dragStartRef.current.origY + dy));
+      const aligned = computeStageAlignment({
+        rawLeft: rawCx - widthNorm / 2,
+        rawTop: rawCy - heightNorm / 2,
+        width: widthNorm,
+        height: heightNorm,
+        minLeft: 0.14 - widthNorm / 2,
+        maxLeft: 0.86 - widthNorm / 2,
+        minTop: 0.08 - heightNorm / 2,
+        maxTop: 0.9 - heightNorm / 2,
+        siblings,
+        disableSnap: e.altKey,
+      });
+      onAlignmentGuidesChange?.(aligned.guides);
       onChangePosition({
-        x: Number(Math.max(0.14, Math.min(0.86, dragStartRef.current.origX + dx)).toFixed(3)),
-        y: Number(Math.max(0.08, Math.min(0.9, dragStartRef.current.origY + dy)).toFixed(3)),
+        x: Number(Math.max(0.14, Math.min(0.86, aligned.snappedCenterX)).toFixed(3)),
+        y: Number(Math.max(0.08, Math.min(0.9, aligned.snappedCenterY)).toFixed(3)),
         maxWidthPct: dragStartRef.current.origW,
       });
     } else if (dragModeRef.current === 'resize') {
@@ -238,6 +277,7 @@ export function AutoHookPreviewOverlay({
     dragModeRef.current = null;
     dragStartRef.current = null;
     setDragging(false);
+    onAlignmentGuidesChange?.([]);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -276,9 +316,11 @@ export function AutoHookPreviewOverlay({
 
       {/* Hook Card / Typography Container */}
       <div
+        data-stage-align-id="__autohook__"
         onPointerDown={(e) => handlePointerDown(e, 'move')}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         onClick={(e) => {
           if (canPointerInteract) {
             e.stopPropagation();

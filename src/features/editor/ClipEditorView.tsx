@@ -79,6 +79,12 @@ import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
 import { CropStageOverlay } from './CropStageOverlay';
 import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
 import { PipOverlayPanel } from './PipOverlayPanel';
+import { StageAlignmentGuidesOverlay } from './StageAlignmentGuidesOverlay';
+import {
+  collectStageAlignBoxesFromContainer,
+  computeStageAlignment,
+  type StageAlignmentGuide,
+} from './stageAlignmentUtils';
 import {
   computePipBoxLayout,
   createDefaultClientPipOverlay,
@@ -648,6 +654,9 @@ export function ClipEditorView({
     | null
   >(null);
   const [composedTimeSec, setComposedTimeSec] = useState(0);
+  const [stageAlignmentGuides, setStageAlignmentGuides] = useState<
+    StageAlignmentGuide[]
+  >([]);
   const sequenceVideoRef = useRef<HTMLVideoElement | null>(null);
   const overlayVideoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
   const audioOverlayRefs = useRef<Record<string, HTMLAudioElement | null>>({});
@@ -7913,6 +7922,10 @@ export function ClipEditorView({
                       const startY = e.clientY;
                       const initialX = box.clampedX;
                       const initialY = box.clampedY;
+                      const siblings = collectStageAlignBoxesFromContainer(
+                        parentEl,
+                        `overlay:${ov.id}`
+                      );
                       let didPushUndo = false;
 
                       const onMove = (moveEvt: PointerEvent) => {
@@ -7924,18 +7937,31 @@ export function ClipEditorView({
                           (moveEvt.clientX - startX) / Math.max(1, rect.width);
                         const dyNorm =
                           (moveEvt.clientY - startY) / Math.max(1, rect.height);
-                        const nextX = Number(
-                          Math.max(0, Math.min(box.maxX, initialX + dxNorm)).toFixed(3)
-                        );
-                        const nextY = Number(
-                          Math.max(0, Math.min(box.maxY, initialY + dyNorm)).toFixed(3)
-                        );
-                        handleUpdateOverlay(ov.id, { x: nextX, y: nextY });
+                        const rawX = Math.max(0, Math.min(box.maxX, initialX + dxNorm));
+                        const rawY = Math.max(0, Math.min(box.maxY, initialY + dyNorm));
+                        const aligned = computeStageAlignment({
+                          rawLeft: rawX,
+                          rawTop: rawY,
+                          width: box.widthNorm,
+                          height: box.heightNorm,
+                          minLeft: 0,
+                          maxLeft: box.maxX,
+                          minTop: 0,
+                          maxTop: box.maxY,
+                          siblings,
+                          disableSnap: moveEvt.altKey,
+                        });
+                        setStageAlignmentGuides(aligned.guides);
+                        handleUpdateOverlay(ov.id, {
+                          x: Number(aligned.snappedLeft.toFixed(3)),
+                          y: Number(aligned.snappedTop.toFixed(3)),
+                        });
                       };
                       const onUp = (upEvt: PointerEvent) => {
                         window.removeEventListener('pointermove', onMove);
                         window.removeEventListener('pointerup', onUp);
                         window.removeEventListener('pointercancel', onUp);
+                        setStageAlignmentGuides([]);
                         try {
                           if (targetEl.hasPointerCapture(upEvt.pointerId)) {
                             targetEl.releasePointerCapture(upEvt.pointerId);
@@ -8026,6 +8052,7 @@ export function ClipEditorView({
                     return (
                       <div
                         key={ov.id}
+                        data-stage-align-id={`overlay:${ov.id}`}
                         style={{
                           left: `${box.leftPct}%`,
                           top: `${box.topPct}%`,
@@ -8234,6 +8261,7 @@ export function ClipEditorView({
                     )}
 
                     <div
+                      data-stage-align-id="__pip__"
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelectedMediaLayer(null);
@@ -8253,6 +8281,15 @@ export function ClipEditorView({
                         const startClientY = e.clientY;
                         const initialX = pipBoxLayout.clampedX;
                         const initialY = pipBoxLayout.clampedY;
+                        const dragWidthNorm = pipBoxLayout.widthNorm;
+                        const dragHeightNorm = pipBoxLayout.heightNorm;
+                        const dragMaxX = pipBoxLayout.maxX;
+                        const dragMaxY = pipBoxLayout.maxY;
+                        const dragAnimEnabled = pipOverlay.animationEnabled;
+                        const siblings = collectStageAlignBoxesFromContainer(
+                          parentEl,
+                          '__pip__'
+                        );
                         let didPushUndo = false;
 
                         const onMove = (moveEvt: PointerEvent) => {
@@ -8264,36 +8301,36 @@ export function ClipEditorView({
                             (moveEvt.clientX - startClientX) / Math.max(1, rect.width);
                           const dyNorm =
                             (moveEvt.clientY - startClientY) / Math.max(1, rect.height);
-                          setPipOverlay((prev) => {
-                            const nextLayout = computePipBoxLayout({
-                              pip: prev,
-                              aspectRatio,
-                              fallbackSrcWidth: effectiveMainMedia.width,
-                              fallbackSrcHeight: effectiveMainMedia.height,
-                              relTimeSec: 0,
-                            });
-                            const nextX = Number(
-                              Math.max(
-                                0,
-                                Math.min(nextLayout.maxX, initialX + dxNorm)
-                              ).toFixed(3)
-                            );
-                            const nextY = prev.animationEnabled
-                              ? prev.y
-                              : Number(
-                                  Math.max(
-                                    0,
-                                    Math.min(nextLayout.maxY, initialY + dyNorm)
-                                  ).toFixed(3)
-                                );
-                            return { ...prev, x: nextX, y: nextY };
+                          const rawX = Math.max(0, Math.min(dragMaxX, initialX + dxNorm));
+                          const rawY = Math.max(0, Math.min(dragMaxY, initialY + dyNorm));
+                          const aligned = computeStageAlignment({
+                            rawLeft: rawX,
+                            rawTop: rawY,
+                            width: dragWidthNorm,
+                            height: dragHeightNorm,
+                            minLeft: 0,
+                            maxLeft: dragMaxX,
+                            minTop: 0,
+                            maxTop: dragMaxY,
+                            siblings,
+                            disableSnap: moveEvt.altKey,
+                            lockY: dragAnimEnabled,
                           });
+                          setStageAlignmentGuides(aligned.guides);
+                          const nextX = Number(aligned.snappedLeft.toFixed(3));
+                          const nextY = Number(aligned.snappedTop.toFixed(3));
+                          setPipOverlay((prev) => ({
+                            ...prev,
+                            x: nextX,
+                            y: prev.animationEnabled ? prev.y : nextY,
+                          }));
                         };
 
                         const onUp = (upEvt: PointerEvent) => {
                           window.removeEventListener('pointermove', onMove);
                           window.removeEventListener('pointerup', onUp);
                           window.removeEventListener('pointercancel', onUp);
+                          setStageAlignmentGuides([]);
                           try {
                             if (targetEl.hasPointerCapture(upEvt.pointerId)) {
                               targetEl.releasePointerCapture(upEvt.pointerId);
@@ -8596,8 +8633,9 @@ export function ClipEditorView({
                       setSelectedStageComponent(null);
                       flashShortcutToast('Hook de texto removido');
                     }}
-                    showFaceGuide={showHookFaceGuide && inspectorTab === 'autohook'}
-                    onChangePosition={(nextPos) =>
+                      showFaceGuide={showHookFaceGuide && inspectorTab === 'autohook'}
+                      onAlignmentGuidesChange={setStageAlignmentGuides}
+                      onChangePosition={(nextPos) =>
                       setAutoHook((prev) => ({
                         ...prev,
                         placement: 'custom',
@@ -8640,6 +8678,7 @@ export function ClipEditorView({
                       setSelectedStageComponent({ kind: 'motion_element', id });
                     }}
                     onDeleteElement={handleDeleteMotionElement}
+                    onAlignmentGuidesChange={setStageAlignmentGuides}
                     onUpdateElementPosition={(id, nextPos) =>
                       setMotionGraphics((prev) => ({
                         ...prev,
@@ -8651,6 +8690,13 @@ export function ClipEditorView({
                       }))
                     }
                   />
+                )}
+
+              {/* Smart Center & Sibling Alignment Guides */}
+              {!selectingCamera &&
+                previewMode === 'live' &&
+                stageAlignmentGuides.length > 0 && (
+                  <StageAlignmentGuidesOverlay guides={stageAlignmentGuides} />
                 )}
 
               {/* Interactive Auto Zoom Focal Point Reticle Overlay */}

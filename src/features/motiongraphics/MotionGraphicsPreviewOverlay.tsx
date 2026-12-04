@@ -8,6 +8,12 @@ import type {
 } from '../../types/studio';
 import { AnimatedMotionIcon } from './AnimatedMotionIcon';
 import { CLIENT_MOTION_TEMPLATES } from './motionGraphicsPresets';
+import {
+  collectStageAlignBoxesFromContainer,
+  computeStageAlignment,
+  type StageAlignBox,
+  type StageAlignmentGuide,
+} from '../editor/stageAlignmentUtils';
 
 interface MotionGraphicsPreviewOverlayProps {
   config: MotionGraphicsConfig;
@@ -22,6 +28,7 @@ interface MotionGraphicsPreviewOverlayProps {
     id: string,
     next: Partial<MotionGraphicsElement['position']>
   ) => void;
+  onAlignmentGuidesChange?: (guides: StageAlignmentGuide[]) => void;
 }
 
 function formatPreviewNumber(el: MotionGraphicsElement, progress: number): string {
@@ -134,6 +141,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
   onSelectElement,
   onDeleteElement,
   onUpdateElementPosition,
+  onAlignmentGuidesChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{
@@ -144,6 +152,9 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
     origX: number;
     origY: number;
     origScale: number;
+    widthNorm: number;
+    heightNorm: number;
+    siblings: StageAlignBox[];
   } | null>(null);
 
   const activeElements = useMemo(() => {
@@ -160,7 +171,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
   const canSelect = interactive || selectable;
 
   const handlePointerDown = (
-    e: React.PointerEvent,
+    e: React.PointerEvent<HTMLElement>,
     el: MotionGraphicsElement,
     mode: 'move' | 'scale'
   ) => {
@@ -169,6 +180,21 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
     onSelectElement?.(el.id);
     if (!interactive) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    const stageRect = containerRef.current?.getBoundingClientRect();
+    const elRect = e.currentTarget.getBoundingClientRect();
+    const widthNorm =
+      stageRect && stageRect.width > 1
+        ? Math.max(0.04, elRect.width / stageRect.width)
+        : Math.max(0.08, (el.position.widthPct || 40) / 100);
+    const heightNorm =
+      stageRect && stageRect.height > 1
+        ? Math.max(0.03, elRect.height / stageRect.height)
+        : 0.08;
+    const stageRoot = containerRef.current?.parentElement ?? containerRef.current;
+    const siblings =
+      mode === 'move'
+        ? collectStageAlignBoxesFromContainer(stageRoot, `motion:${el.id}`)
+        : [];
     dragStateRef.current = {
       id: el.id,
       mode,
@@ -177,6 +203,9 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
       origX: el.position.x,
       origY: el.position.y,
       origScale: el.position.scale,
+      widthNorm,
+      heightNorm,
+      siblings,
     };
   };
 
@@ -187,9 +216,24 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
     const dx = (e.clientX - ds.startX) / Math.max(1, rect.width);
     const dy = (e.clientY - ds.startY) / Math.max(1, rect.height);
     if (ds.mode === 'move') {
+      const rawCx = Math.max(0.1, Math.min(0.9, ds.origX + dx));
+      const rawCy = Math.max(0.1, Math.min(0.9, ds.origY + dy));
+      const aligned = computeStageAlignment({
+        rawLeft: rawCx - ds.widthNorm / 2,
+        rawTop: rawCy - ds.heightNorm / 2,
+        width: ds.widthNorm,
+        height: ds.heightNorm,
+        minLeft: 0.1 - ds.widthNorm / 2,
+        maxLeft: 0.9 - ds.widthNorm / 2,
+        minTop: 0.1 - ds.heightNorm / 2,
+        maxTop: 0.9 - ds.heightNorm / 2,
+        siblings: ds.siblings,
+        disableSnap: e.altKey,
+      });
+      onAlignmentGuidesChange?.(aligned.guides);
       onUpdateElementPosition(ds.id, {
-        x: Number(Math.max(0.1, Math.min(0.9, ds.origX + dx)).toFixed(3)),
-        y: Number(Math.max(0.1, Math.min(0.9, ds.origY + dy)).toFixed(3)),
+        x: Number(Math.max(0.1, Math.min(0.9, aligned.snappedCenterX)).toFixed(3)),
+        y: Number(Math.max(0.1, Math.min(0.9, aligned.snappedCenterY)).toFixed(3)),
         manualOverride: true,
       });
     } else {
@@ -205,6 +249,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     dragStateRef.current = null;
+    onAlignmentGuidesChange?.([]);
   };
 
   return (
@@ -242,6 +287,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
         return (
           <div
             key={el.id}
+            data-stage-align-id={`motion:${el.id}`}
             style={{
               left: `${el.position.x * 100}%`,
               top: `${el.position.y * 100}%`,
@@ -258,6 +304,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
             onPointerDown={(e) => handlePointerDown(e, el, 'move')}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
             className={`absolute ${
               interactive
                 ? 'pointer-events-auto cursor-move'
