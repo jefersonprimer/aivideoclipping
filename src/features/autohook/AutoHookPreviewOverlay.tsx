@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import type { AspectRatio, AutoHookConfig } from '../../types/studio';
 import { getClientAutoHookTemplate } from './autoHookPresets';
 
@@ -18,7 +19,10 @@ interface AutoHookPreviewOverlayProps {
   relPlayheadSec?: number;
   forceVisible?: boolean;
   interactive?: boolean;
+  selected?: boolean;
   showFaceGuide?: boolean;
+  onSelect?: () => void;
+  onDelete?: () => void;
   onChangePosition?: (next: {
     x: number;
     y: number;
@@ -33,7 +37,10 @@ export function AutoHookPreviewOverlay({
   relPlayheadSec = 0.6,
   forceVisible = false,
   interactive = false,
+  selected = false,
   showFaceGuide = false,
+  onSelect,
+  onDelete,
   onChangePosition,
 }: AutoHookPreviewOverlayProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -175,13 +182,17 @@ export function AutoHookPreviewOverlay({
     backgroundStyle.boxShadow = '0 6px 20px rgba(0, 0, 0, 0.45)';
   }
 
+  const canPointerInteract = interactive || Boolean(onSelect);
+
   const handlePointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
     mode: 'move' | 'resize'
   ) => {
-    if (!interactive || !onChangePosition || !containerRef.current) return;
+    if (!canPointerInteract) return;
     e.stopPropagation();
     e.preventDefault();
+    onSelect?.();
+    if (!interactive || !onChangePosition || !containerRef.current) return;
     dragModeRef.current = mode;
     dragStartRef.current = {
       clientX: e.clientX,
@@ -269,7 +280,10 @@ export function AutoHookPreviewOverlay({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onClick={(e) => {
-          if (interactive) e.stopPropagation();
+          if (canPointerInteract) {
+            e.stopPropagation();
+            onSelect?.();
+          }
         }}
         style={{
           left: `${pos.x * 100}%`,
@@ -283,7 +297,9 @@ export function AutoHookPreviewOverlay({
         className={`absolute select-none ${
           interactive
             ? 'pointer-events-auto cursor-grab active:cursor-grabbing group'
-            : 'pointer-events-none'
+            : canPointerInteract
+              ? 'pointer-events-auto cursor-pointer group'
+              : 'pointer-events-none'
         }`}
       >
         <div
@@ -314,9 +330,11 @@ export function AutoHookPreviewOverlay({
                 : undefined,
           }}
           className={`relative transition-shadow ${
-            interactive
-              ? 'ring-1 ring-transparent group-hover:ring-white/60'
-              : ''
+            selected
+              ? 'ring-2 ring-white ring-offset-1 ring-offset-black/40'
+              : canPointerInteract
+                ? 'ring-1 ring-transparent group-hover:ring-white/60'
+                : ''
           }`}
         >
           {/* Template signature graphic accent */}
@@ -383,6 +401,23 @@ export function AutoHookPreviewOverlay({
               <span className="ml-0.5 inline-block animate-pulse">|</span>
             )}
         </div>
+
+        {/* Selected Quick Delete Button */}
+        {selected && onDelete && (
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete();
+            }}
+            title="Remover texto do Hook (Delete)"
+            aria-label="Remover texto do Hook"
+            className="absolute -top-3 -right-3 z-30 flex h-6 w-6 items-center justify-center rounded-full border border-white/20 bg-[#141418] text-zinc-300 shadow-lg hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        )}
 
         {/* Interactive resize handle in ClipEditorView */}
         {interactive && (

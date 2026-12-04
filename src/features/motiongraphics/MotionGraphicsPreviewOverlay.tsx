@@ -1,4 +1,5 @@
 import React, { useMemo, useRef } from 'react';
+import { Trash2 } from 'lucide-react';
 import type {
   AspectRatio,
   MotionAnimationType,
@@ -14,7 +15,9 @@ interface MotionGraphicsPreviewOverlayProps {
   relPlayheadSec: number;
   selectedElementId?: string | null;
   interactive?: boolean;
+  selectable?: boolean;
   onSelectElement?: (id: string) => void;
+  onDeleteElement?: (id: string) => void;
   onUpdateElementPosition?: (
     id: string,
     next: Partial<MotionGraphicsElement['position']>
@@ -127,7 +130,9 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
   relPlayheadSec,
   selectedElementId,
   interactive = false,
+  selectable = false,
   onSelectElement,
+  onDeleteElement,
   onUpdateElementPosition,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -152,15 +157,18 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
 
   if (!config.enabled || activeElements.length === 0) return null;
 
+  const canSelect = interactive || selectable;
+
   const handlePointerDown = (
     e: React.PointerEvent,
     el: MotionGraphicsElement,
     mode: 'move' | 'scale'
   ) => {
-    if (!interactive) return;
+    if (!canSelect) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
     onSelectElement?.(el.id);
+    if (!interactive) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       id: el.id,
       mode,
@@ -217,7 +225,7 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
           el.animation.exitMs,
           el.animation.intensity
         );
-        const isSelected = interactive && selectedElementId === el.id;
+        const isSelected = canSelect && selectedElementId === el.id;
         const fontScale = aspectRatio === '9:16' ? 0.44 : 0.42;
         const pxFontSize = Math.max(11, Math.round(el.style.fontSize * fontScale * el.position.scale));
         const bgHexAlpha = Math.round(el.style.bgOpacity * 255)
@@ -241,12 +249,22 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
               transform: 'translate(-50%, -50%)',
               zIndex: 20 + el.layer,
             }}
+            onClick={(e) => {
+              if (canSelect) {
+                e.stopPropagation();
+                onSelectElement?.(el.id);
+              }
+            }}
             onPointerDown={(e) => handlePointerDown(e, el, 'move')}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             className={`absolute ${
-              interactive ? 'pointer-events-auto cursor-move' : 'pointer-events-none'
-            } ${isSelected ? 'ring-2 ring-indigo-400 ring-offset-1 ring-offset-black/40' : ''}`}
+              interactive
+                ? 'pointer-events-auto cursor-move'
+                : canSelect
+                  ? 'pointer-events-auto cursor-pointer'
+                  : 'pointer-events-none'
+            } ${isSelected ? 'ring-2 ring-white ring-offset-1 ring-offset-black/40' : ''}`}
           >
             <div style={animCss}>
               {el.category === 'animated_icon' ? (
@@ -480,7 +498,23 @@ export const MotionGraphicsPreviewOverlay: React.FC<MotionGraphicsPreviewOverlay
               )}
             </div>
 
-            {isSelected && (
+            {isSelected && onDeleteElement && (
+              <button
+                type="button"
+                title="Remover elemento (Delete)"
+                aria-label="Remover elemento"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteElement(el.id);
+                }}
+                className="absolute -top-3 -right-3 z-30 flex h-6 w-6 items-center justify-center rounded-full border border-white/20 bg-[#141418] text-zinc-300 shadow-lg hover:bg-red-500 hover:text-white transition-colors cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            )}
+
+            {isSelected && interactive && (
               <button
                 type="button"
                 title="Arraste para redimensionar"

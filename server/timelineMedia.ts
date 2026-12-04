@@ -242,7 +242,7 @@ export function sanitizeMediaOverlays(
   const safeMax = Math.max(10, maxTimelineSec + 120);
   const out: TimelineMediaOverlayItem[] = [];
 
-  for (const raw of rawList.slice(0, 20)) {
+  for (const raw of rawList.slice(0, 50)) {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Partial<TimelineMediaOverlayItem>;
     const cleanRel = sanitizeAllowedClipAssetPath(item.relativePath, projectId);
@@ -309,7 +309,7 @@ export function sanitizeAudioOverlays(
   const safeMax = Math.max(10, maxTimelineSec + 120);
   const out: TimelineAudioOverlayItem[] = [];
 
-  for (const raw of rawList.slice(0, 12)) {
+  for (const raw of rawList.slice(0, 30)) {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Partial<TimelineAudioOverlayItem>;
     const cleanRel = sanitizeAllowedClipAssetPath(item.relativePath, projectId);

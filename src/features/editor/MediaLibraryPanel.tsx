@@ -1,7 +1,10 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
+  Copy,
   Crop,
   Film,
   Image as ImageIcon,
@@ -81,6 +84,9 @@ interface MediaLibraryPanelProps {
   onUpdateAudioOverlay: (id: string, patch: Partial<TimelineAudioOverlayItem>) => void;
   onDeleteAudioOverlay: (id: string) => void;
   onClearSelection: () => void;
+  selectedOverlayLayerInfo?: { index: number; total: number } | null;
+  onMoveOverlayLayer?: (id: string, direction: 'up' | 'down') => void;
+  onDuplicateOverlay?: (id: string) => void;
   onOpenCropLayer?: (
     target:
       | { kind: 'overlay'; id: string }
@@ -133,6 +139,9 @@ export function MediaLibraryPanel({
   onUpdateAudioOverlay,
   onDeleteAudioOverlay,
   onClearSelection,
+  selectedOverlayLayerInfo,
+  onMoveOverlayLayer,
+  onDuplicateOverlay,
   onOpenCropLayer,
 }: MediaLibraryPanelProps) {
   const [filter, setFilter] = useState<FilterTab>('all');
@@ -207,12 +216,52 @@ export function MediaLibraryPanel({
               <span className="truncate text-xs font-medium text-zinc-100">
                 {selectedOverlay.originalFilename}
               </span>
+              {selectedOverlayLayerInfo && (
+                <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 shrink-0 tabular-nums">
+                  C{selectedOverlayLayerInfo.index + 1}/{selectedOverlayLayerInfo.total}
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-0.5 shrink-0">
+              {onMoveOverlayLayer && selectedOverlayLayerInfo && (
+                <>
+                  <button
+                    type="button"
+                    disabled={
+                      selectedOverlayLayerInfo.index >=
+                      selectedOverlayLayerInfo.total - 1
+                    }
+                    onClick={() => onMoveOverlayLayer(selectedOverlay.id, 'up')}
+                    title="Subir camada (renderizar na frente)"
+                    className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedOverlayLayerInfo.index <= 0}
+                    onClick={() => onMoveOverlayLayer(selectedOverlay.id, 'down')}
+                    title="Descer camada (renderizar atrás)"
+                    className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+              {onDuplicateOverlay && (
+                <button
+                  type="button"
+                  onClick={() => onDuplicateOverlay(selectedOverlay.id)}
+                  title="Duplicar camada acima (Ctrl+C / Ctrl+V)"
+                  className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onDeleteOverlay(selectedOverlay.id)}
-                title="Remover camada"
+                title="Remover camada (Delete)"
                 className="rounded-md p-1 text-zinc-400 hover:bg-red-500/15 hover:text-red-400 transition-colors cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
