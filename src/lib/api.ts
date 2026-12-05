@@ -1760,8 +1760,8 @@ function parseDownloadFilename(
 function waitForExportViaSse(
   clipId: string,
   taskKey: string,
-  timeoutMs: number,
-  onProgress?: (ev: { message?: string; progressPct?: number }) => void
+  inactivityTimeoutMs: number,
+  onProgress?: (ev: { message?: string; progressPct?: number; updatedAt?: number }) => void
 ): Promise<'ready' | 'fallback'> {
   if (typeof EventSource === 'undefined') {
     return Promise.resolve('fallback');
@@ -1772,26 +1772,39 @@ function waitForExportViaSse(
       `/api/v1/clips/${encodeURIComponent(clipId)}/export/events${qs}`
     );
     let settled = false;
-    const timer = window.setTimeout(() => {
+    let timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
       source.close();
       resolve('fallback');
-    }, timeoutMs);
+    }, inactivityTimeoutMs);
+
+    const resetInactivityTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        source.close();
+        resolve('fallback');
+      }, inactivityTimeoutMs);
+    };
 
     source.onmessage = (event) => {
       if (settled) return;
+      resetInactivityTimer();
       try {
         const parsed = JSON.parse(event.data) as {
           status?: 'pending' | 'ready' | 'error';
           message?: string;
           progressPct?: number;
           error?: string;
+          updatedAt?: number;
         };
-        if (parsed.message || typeof parsed.progressPct === 'number') {
+        if (parsed.message || typeof parsed.progressPct === 'number' || typeof parsed.updatedAt === 'number') {
           onProgress?.({
             message: parsed.message,
             progressPct: parsed.progressPct,
+            updatedAt: parsed.updatedAt,
           });
         }
         if (parsed.status === 'ready') {
@@ -1877,14 +1890,31 @@ async function prepareClipExportAndWait(
     message?: string;
     progressPct?: number;
     error?: string;
+    updatedAt?: number;
   };
 
-  if (prepData.message || typeof prepData.progressPct === 'number') {
-    options?.onProgress?.({
-      message: prepData.message,
-      progressPct: prepData.progressPct,
-    });
-  }
+  const startedAt = Date.now();
+  let lastActivityAt = startedAt;
+  let lastActivitySig = '';
+  const recordActivityAndNotify = (ev: {
+    message?: string;
+    progressPct?: number;
+    updatedAt?: number;
+  }) => {
+    const sig = `${ev.progressPct ?? ''}|${ev.message ?? ''}|${ev.updatedAt ?? ''}`;
+    if (sig !== lastActivitySig) {
+      lastActivitySig = sig;
+      lastActivityAt = Date.now();
+    }
+    if (ev.message || typeof ev.progressPct === 'number') {
+      options?.onProgress?.({
+        message: ev.message,
+        progressPct: ev.progressPct,
+      });
+    }
+  };
+
+  recordActivityAndNotify(prepData);
 
   if (prepData.status === 'ready') return;
   if (prepData.status === 'error') {
@@ -1892,15 +1922,15 @@ async function prepareClipExportAndWait(
   }
 
   const taskKey = prepData.taskKey || '';
-  const startedAt = Date.now();
-  const maxWaitMs = 10 * 60 * 1000;
+  const stallTimeoutMs = 8 * 60 * 1000;
+  const hardCeilingMs = 45 * 60 * 1000;
 
   // Prefer single persistent SSE stream to avoid tripping proxy HTTP 429 rate limits
   const sseOutcome = await waitForExportViaSse(
     clipId,
     taskKey,
-    180000,
-    options?.onProgress
+    stallTimeoutMs,
+    recordActivityAndNotify
   );
   if (sseOutcome === 'ready') {
     return;
@@ -1908,7 +1938,10 @@ async function prepareClipExportAndWait(
 
   // Calm fallback polling (every 5s) with built-in 429/5xx backoff
   let consecutive429 = 0;
-  while (Date.now() - startedAt < maxWaitMs) {
+  while (
+    Date.now() - lastActivityAt < stallTimeoutMs &&
+    Date.now() - startedAt < hardCeilingMs
+  ) {
     const cooldownRemaining = rateLimitCooldownUntil - Date.now();
     await sleepMs(Math.max(5000, cooldownRemaining > 0 ? cooldownRemaining : 0));
 
@@ -1960,14 +1993,10 @@ async function prepareClipExportAndWait(
       message?: string;
       progressPct?: number;
       error?: string;
+      updatedAt?: number;
     };
 
-    if (statusData.message || typeof statusData.progressPct === 'number') {
-      options?.onProgress?.({
-        message: statusData.message,
-        progressPct: statusData.progressPct,
-      });
-    }
+    recordActivityAndNotify(statusData);
 
     if (statusData.status === 'ready') {
       return;

@@ -125,6 +125,41 @@ export function ensureCornerSpandrelPngSync(
   return filePath;
 }
 
+export function ensureAlphaCornerMaskPngSync(
+  cacheDir: string,
+  corner: CornerKey,
+  radiusPx: number
+): string {
+  const safeR = Math.max(2, Math.min(48, Math.round(radiusPx)));
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const filePath = path.join(cacheDir, `dyn_alphacut_${corner}_r${safeR}_v1.png`);
+  if (fs.existsSync(filePath)) return filePath;
+
+  const rowStride = 1 + safeR * 4;
+  const raw = Buffer.alloc(rowStride * safeR);
+
+  const cx = corner === 'tl' || corner === 'bl' ? safeR : 0;
+  const cy = corner === 'tl' || corner === 'tr' ? safeR : 0;
+
+  for (let y = 0; y < safeR; y++) {
+    const rowOff = y * rowStride;
+    raw[rowOff] = 0; // filter none
+    for (let x = 0; x < safeR; x++) {
+      const dist = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      // Outside radius -> opaque black (zeros out luma mask); inside -> transparent
+      const alpha = Math.round(Math.max(0, Math.min(1, dist - safeR + 0.5)) * 255);
+      const pxOff = rowOff + 1 + x * 4;
+      raw[pxOff] = 0;
+      raw[pxOff + 1] = 0;
+      raw[pxOff + 2] = 0;
+      raw[pxOff + 3] = alpha;
+    }
+  }
+
+  fs.writeFileSync(filePath, encodeRgbaPng(safeR, safeR, raw));
+  return filePath;
+}
+
 export function escapeSendcmdFilterPath(filePath: string): string {
   return filePath
     .replace(/\\/g, '\\\\')
@@ -358,16 +393,7 @@ export function buildDynamicAnimatedLayoutGraph(params: {
     if (idx === undefined) {
       const pngPath = ensureCornerSpandrelPngSync(cacheDir, corner, safeR);
       idx = nextInputIdx++;
-      extraInputArgs.push(
-        '-loop',
-        '1',
-        '-framerate',
-        String(fps),
-        '-t',
-        (safeDur + 1).toFixed(3),
-        '-i',
-        pngPath
-      );
+      extraInputArgs.push('-i', pngPath);
       cornerInputByKey.set(key, idx);
     }
     const label = `[dl_csrc_${idx}_${groupIdx}_${cellIdx}_${corner}]`;
@@ -625,13 +651,13 @@ export function buildDynamicAnimatedLayoutGraph(params: {
   });
 
   // Prepend corner overlay split chains before group filters
+  const cornerDurStr = (safeDur + 0.5).toFixed(3);
   for (const [cIdx, consumers] of cornerConsumers.entries()) {
+    const loopChain = `[${cIdx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${cornerDurStr},setpts=PTS-STARTPTS`;
     if (consumers.length === 1) {
-      filters.push(`[${cIdx}:v]setpts=PTS-STARTPTS,format=rgba${consumers[0]}`);
+      filters.push(`${loopChain}${consumers[0]}`);
     } else {
-      filters.push(
-        `[${cIdx}:v]setpts=PTS-STARTPTS,format=rgba,split=${consumers.length}${consumers.join('')}`
-      );
+      filters.push(`${loopChain},split=${consumers.length}${consumers.join('')}`);
     }
   }
   filters.push(...groupFilters);

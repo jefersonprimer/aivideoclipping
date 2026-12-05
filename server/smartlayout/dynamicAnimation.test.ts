@@ -20,7 +20,8 @@ import {
   resizeSwapBoxProportionally,
 } from '../../src/lib/pipSwapLayout.ts';
 import { resolveIntervalCompositionWithSpecs } from '../../src/lib/smartLayoutGeometry.ts';
-import { probeVideo, renderClipVideo } from '../ffmpeg.ts';
+import { execFfmpegWithProgress, probeVideo, renderClipVideo } from '../ffmpeg.ts';
+import { storage } from '../storage.ts';
 import type {
   DynamicLayoutAnimationConfig,
   PipOverlayConfig,
@@ -978,6 +979,279 @@ test('pipOverlay custom swap helpers: materializePipSwapCustomStates, proportion
   const shrunkRatio = (shrunkMain.width * 1080) / (shrunkMain.height * 1920);
   assert.ok(Math.abs(shrunkRatio - 1) < 0.03, `Expected 1:1 ratio after resize, got ${shrunkRatio}`);
 });
+
+test('ffmpeg swap_focus renders optional mainBackground color and image with transparent rounded corners', async () => {
+  const customBgPip: PipOverlayConfig = {
+    enabled: true,
+    videoRelativePath: 'pip.mp4',
+    srcWidth: 1280,
+    srcHeight: 720,
+    x: 0.62,
+    y: 0.06,
+    width: 0.34,
+    aspectRatio: '16:9',
+    borderRadius: 28,
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+    opacity: 1,
+    loopVideo: true,
+    muted: true,
+    volume: 0.8,
+    animationEnabled: true,
+    animationMode: 'swap_focus',
+    cycleDurationSec: 10,
+    topY: 0.06,
+    bottomY: 0.68,
+    swapIntervalSec: 1.5,
+    swapTransitionSec: 0.5,
+    swapStyle: 'custom',
+    swapInitialFocus: 'pip_first',
+    swapBigShare: 0.68,
+    swapEasing: 'linear',
+    swapStateA: {
+      main: { x: 0.55, y: 0.25, width: 0.36, height: 0.36, aspectRatio: '1:1', zIndex: 1, borderRadius: 28 },
+      pip: { x: 0.08, y: 0.15, width: 0.42, height: 0.42, aspectRatio: '16:9', zIndex: 2, borderRadius: 28 },
+    },
+    swapStateB: {
+      main: { x: 0.08, y: 0.20, width: 0.50, height: 0.50, aspectRatio: '16:9', zIndex: 2, borderRadius: 28 },
+      pip: { x: 0.50, y: 0.28, width: 0.40, height: 0.40, aspectRatio: '1:1', zIndex: 1, borderRadius: 28 },
+    },
+  };
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-swap-bg-e2e-'));
+  const relBgImg = `media_library/test_swap_bg_${Date.now()}.png`;
+  try {
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+    const tmpBgImg = path.join(tmpDir, 'bg_green.png');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x2563EB:s=640x360:d=3.0:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xF59E0B:s=640x360:d=3.0:r=25',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      pipPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x10B981:s=640x360:d=1',
+      '-frames:v', '1',
+      tmpBgImg,
+    ]);
+    await storage.saveBuffer(relBgImg, await fs.promises.readFile(tmpBgImg));
+
+    // 1) Custom solid color background (#EF4444 red)
+    const outColorPath = path.join(tmpDir, 'swap_bg_color.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outColorPath,
+      startTime: 0,
+      endTime: 3.0,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '16:9',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      mainBackground: { type: 'color', color: '#EF4444' },
+      pipOverlay: { ...customBgPip, videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_color'),
+    });
+
+    const evalA = evaluatePipSwapFrame({
+      pip: customBgPip,
+      outW: 1920,
+      outH: 1080,
+      mainSrcW: 640,
+      mainSrcH: 360,
+      pipSrcW: 640,
+      pipSrcH: 360,
+      tSec: 0.4,
+      durationSec: 3.0,
+      roundToEven: true,
+    });
+    const rgbColor = await sampleFrameRgbAtTime(outColorPath, 0.4, 1920, 1080);
+    const marginPx = getRgbAt(rgbColor, 1920, 40, 40);
+    const cornerCutoutPx = getRgbAt(rgbColor, 1920, evalA.main.outX + 1, evalA.main.outY + 1);
+    const mainCenterPx = getRgbAt(
+      rgbColor,
+      1920,
+      Math.round(evalA.main.outX + evalA.main.outW / 2),
+      Math.round(evalA.main.outY + evalA.main.outH / 2)
+    );
+    const pipCenterPx = getRgbAt(
+      rgbColor,
+      1920,
+      Math.round(evalA.pip.outX + evalA.pip.outW / 2),
+      Math.round(evalA.pip.outY + evalA.pip.outH / 2)
+    );
+
+    assert.ok(marginPx[0] > 180 && marginPx[1] < 100 && marginPx[2] < 100, `Expected red scene bg in margin, got RGB=${marginPx}`);
+    assert.ok(cornerCutoutPx[0] > 180 && cornerCutoutPx[1] < 100, `Expected red bg at transparent rounded corner cutout (not #09090B spandrel), got RGB=${cornerCutoutPx}`);
+    assert.ok(mainCenterPx[2] > mainCenterPx[0] + 80, `Expected blue Main center, got RGB=${mainCenterPx}`);
+    assert.ok(pipCenterPx[0] > pipCenterPx[2] + 80, `Expected amber PiP center, got RGB=${pipCenterPx}`);
+
+    // 2) Custom image background (emerald green #10B981)
+    const outImgPath = path.join(tmpDir, 'swap_bg_image.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outImgPath,
+      startTime: 0,
+      endTime: 3.0,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '16:9',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      mainBackground: { type: 'image', imageRelativePath: relBgImg, fitMode: 'cover', blur: 0 },
+      pipOverlay: { ...customBgPip, videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_img'),
+    });
+
+    const rgbImg = await sampleFrameRgbAtTime(outImgPath, 0.4, 1920, 1080);
+    const imgMarginPx = getRgbAt(rgbImg, 1920, 40, 40);
+    const imgCornerPx = getRgbAt(rgbImg, 1920, evalA.pip.outX + 1, evalA.pip.outY + 1);
+    assert.ok(imgMarginPx[1] > imgMarginPx[0] + 60, `Expected green image bg in margin, got RGB=${imgMarginPx}`);
+    assert.ok(imgCornerPx[1] > imgCornerPx[0] + 60, `Expected green image bg at PiP rounded corner cutout, got RGB=${imgCornerPx}`);
+  } finally {
+    storage.deleteFile(relBgImg);
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('execFfmpegWithProgress and renderClipVideo emit live progress ratios without stalling', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ffmpeg-progress-test-'));
+  try {
+    const outTestMp4 = path.join(tmpDir, 'prog.mp4');
+    const directRatios: number[] = [];
+    await execFfmpegWithProgress(
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=#1D4ED8:s=320x180:r=25:d=3',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-pix_fmt',
+        'yuv420p',
+        outTestMp4,
+      ],
+      {
+        durationSec: 3,
+        onProgress: (ratio) => directRatios.push(ratio),
+      }
+    );
+    assert.ok(fs.existsSync(outTestMp4));
+    assert.ok(directRatios.length >= 1, `Expected at least 1 progress callback, got ${directRatios.length}`);
+    assert.equal(directRatios[directRatios.length - 1], 1);
+    for (let i = 1; i < directRatios.length; i++) {
+      assert.ok(directRatios[i] >= directRatios[i - 1], 'Progress ratios should be non-decreasing');
+    }
+
+    const srcMain = path.join(tmpDir, 'main.mp4');
+    const srcPip = path.join(tmpDir, 'pip.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=#2563EB:s=640x360:r=25:d=3',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      srcMain,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=#F59E0B:s=640x360:r=25:d=3',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      srcPip,
+    ]);
+
+    const outSwap = path.join(tmpDir, 'swap_prog.mp4');
+    const clipRatios: number[] = [];
+    await renderClipVideo({
+      originalPath: srcMain,
+      outClipPath: outSwap,
+      startTime: 0,
+      endTime: 3,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: false,
+      aspectRatio: '16:9',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      mainBackground: { type: 'color', color: '#111827' },
+      pipOverlay: {
+        enabled: true,
+        x: 0.65,
+        y: 0.6,
+        width: 0.25,
+        aspectRatio: '16:9',
+        borderRadius: 12,
+        borderWidth: 2,
+        borderColor: '#FFFFFF',
+        opacity: 1,
+        loopVideo: true,
+        muted: true,
+        volume: 0.8,
+        animationEnabled: true,
+        animationMode: 'swap_focus',
+        swapStyle: 'floating_cards',
+        cycleDurationSec: 4,
+        swapTransitionSec: 0.6,
+        topY: 0.08,
+        bottomY: 0.6,
+        videoRelativePath: srcPip,
+      },
+      pipVideoPath: srcPip,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+      onProgress: (ratio) => clipRatios.push(ratio),
+    });
+
+    assert.ok(fs.existsSync(outSwap));
+    assert.ok(clipRatios.length >= 1);
+    assert.equal(clipRatios[clipRatios.length - 1], 1);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+
 
 
 

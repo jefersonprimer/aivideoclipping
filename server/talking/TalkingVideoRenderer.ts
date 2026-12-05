@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { getTargetDimensions } from '../ffmpeg.ts';
+import { execFfmpegWithProgress, getTargetDimensions } from '../ffmpeg.ts';
 import { computePersonCropPlan, createDefaultSplitScreenConfig } from '../splitScreen.ts';
 import { storage } from '../storage.ts';
 import type {
@@ -129,6 +129,7 @@ export interface RenderTalkingClipParams {
   mainBackground?: TimelineMainBackgroundConfig | null;
   srcFps?: number;
   transcriptSegments?: TranscriptSegment[];
+  onProgress?: (ratio: number) => void;
 }
 
 function buildFramingBaseFilter(params: {
@@ -801,7 +802,10 @@ export async function renderTalkingEditVideo(
   ];
 
   try {
-    await execFileAsync(FFMPEG_PATH, ffmpegArgs, { maxBuffer: 1024 * 1024 * 32 });
+    await execFfmpegWithProgress(ffmpegArgs, {
+      durationSec: editedDuration,
+      onProgress: params.onProgress,
+    });
   } finally {
     for (const cp of dynCleanupPaths) {
       await fs.promises.rm(cp, { force: true }).catch(() => undefined);

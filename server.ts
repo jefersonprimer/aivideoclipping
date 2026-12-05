@@ -7442,6 +7442,7 @@ async function bootstrap() {
     updatedAt: number;
   };
   const exportPrepTasks = new Map<string, ExportPrepTaskState>();
+  const activeExportPromises = new Map<string, Promise<void>>();
   const exportPrepListeners = new Map<string, Set<(task: ExportPrepTaskState) => void>>();
 
   function setExportPrepTask(taskKey: string, task: ExportPrepTaskState): void {
@@ -7606,24 +7607,56 @@ async function bootstrap() {
       }
 
       const existing = exportPrepTasks.get(taskKey);
-      if (existing && existing.status === 'pending' && Date.now() - existing.updatedAt < 10 * 60 * 1000) {
+      if (
+        existing &&
+        existing.status === 'pending' &&
+        (activeExportPromises.has(taskKey) || Date.now() - existing.updatedAt < 10 * 60 * 1000)
+      ) {
         res.status(202).json({
           status: 'pending',
           taskKey,
           message: existing.message ?? 'Renderizando vídeo...',
           progressPct: existing.progressPct ?? 20,
+          updatedAt: existing.updatedAt,
         });
         return;
       }
 
+      const initialNow = Date.now();
       setExportPrepTask(taskKey, {
         status: 'pending',
         message: 'Renderizando vídeo com suas edições...',
         progressPct: 18,
-        updatedAt: Date.now(),
+        updatedAt: initialNow,
       });
 
-      void (async () => {
+      let lastPct = 18;
+      let lastMsg = 'Renderizando vídeo com suas edições...';
+      let lastEmitAt = initialNow;
+
+      const emitMasterProgress = (rawPct: number, msg?: string) => {
+        const clamped = Math.max(0, Math.min(100, rawPct));
+        const mapped = isCustomFormat
+          ? Math.round(18 + (clamped / 100) * (72 - 18))
+          : Math.round(18 + (clamped / 100) * (98 - 18));
+        const pct = Math.max(lastPct, mapped);
+        const nextMsg = msg || lastMsg;
+        const now = Date.now();
+        if (pct - lastPct < 2 && nextMsg === lastMsg && now - lastEmitAt < 1200) {
+          return;
+        }
+        lastPct = pct;
+        lastMsg = nextMsg;
+        lastEmitAt = now;
+        setExportPrepTask(taskKey, {
+          status: 'pending',
+          message: nextMsg,
+          progressPct: pct,
+          updatedAt: now,
+        });
+      };
+
+      const jobPromise = (async () => {
         try {
           let masterAbsPath = '';
           if (needsVariant && !(wantsBaseOriginalOnly && baseRenderMatchesOriginal)) {
@@ -7634,14 +7667,19 @@ async function bootstrap() {
               subtitleSource,
               audioMode,
               language: rawLang || undefined,
+              onProgress: emitMasterProgress,
             });
           } else {
             const renderedClip =
               forceRender || stale
-                ? await renderClipAsset(clip, media, transcript)
+                ? await renderClipAsset(clip, media, transcript, {
+                    onProgress: emitMasterProgress,
+                  })
                 : clip;
             if (!renderedClip.relativeVideoPath || !storage.fileExists(renderedClip.relativeVideoPath)) {
-              const rerendered = await renderClipAsset(clip, media, transcript);
+              const rerendered = await renderClipAsset(clip, media, transcript, {
+                onProgress: emitMasterProgress,
+              });
               masterAbsPath = rerendered.relativeVideoPath
                 ? storage.getFilePath(rerendered.relativeVideoPath)
                 : '';
@@ -7655,16 +7693,37 @@ async function bootstrap() {
           }
 
           if (isCustomFormat) {
+            const transMsg = `Convertendo para ${exportOpts.resolution.toUpperCase()} · ${exportOpts.format.toUpperCase()}${exportOpts.fps !== 'original' ? ` · ${exportOpts.fps}fps` : ''}...`;
+            lastPct = Math.max(lastPct, 72);
+            lastMsg = transMsg;
+            lastEmitAt = Date.now();
             setExportPrepTask(taskKey, {
               status: 'pending',
-              message: `Convertendo para ${exportOpts.resolution.toUpperCase()} · ${exportOpts.format.toUpperCase()}${exportOpts.fps !== 'original' ? ` · ${exportOpts.fps}fps` : ''}...`,
-              progressPct: 72,
-              updatedAt: Date.now(),
+              message: transMsg,
+              progressPct: lastPct,
+              updatedAt: lastEmitAt,
             });
             await exportRenderedVideoVariant({
               clip,
               sourceAbsPath: masterAbsPath,
               options: exportOpts,
+              onProgress: (rawPct, msg) => {
+                const pct = Math.max(lastPct, Math.min(98, Math.round(rawPct)));
+                const nextMsg = msg || transMsg;
+                const now = Date.now();
+                if (pct - lastPct < 2 && nextMsg === lastMsg && now - lastEmitAt < 1200) {
+                  return;
+                }
+                lastPct = pct;
+                lastMsg = nextMsg;
+                lastEmitAt = now;
+                setExportPrepTask(taskKey, {
+                  status: 'pending',
+                  message: nextMsg,
+                  progressPct: pct,
+                  updatedAt: now,
+                });
+              },
             });
           }
 
@@ -7680,14 +7739,18 @@ async function bootstrap() {
             error: err instanceof Error ? err.message : 'Falha ao preparar vídeo para exportação.',
             updatedAt: Date.now(),
           });
+        } finally {
+          activeExportPromises.delete(taskKey);
         }
       })();
+      activeExportPromises.set(taskKey, jobPromise);
 
       res.status(202).json({
         status: 'pending',
         taskKey,
         message: 'Renderizando vídeo com suas edições...',
         progressPct: 18,
+        updatedAt: initialNow,
       });
     } catch (err) {
       res.status(500).json({
@@ -7720,6 +7783,7 @@ async function bootstrap() {
       message: task.message,
       progressPct: task.progressPct,
       error: task.error,
+      updatedAt: task.updatedAt,
     });
   });
 
@@ -7738,6 +7802,7 @@ async function bootstrap() {
       message?: string;
       progressPct?: number;
       error?: string;
+      updatedAt?: number;
     }) => {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
@@ -7749,7 +7814,7 @@ async function bootstrap() {
         clip &&
         !isClipRenderStale(clip)
       ) {
-        writeEvent({ status: 'ready', message: 'Arquivo pronto!', progressPct: 100 });
+        writeEvent({ status: 'ready', message: 'Arquivo pronto!', progressPct: 100, updatedAt: Date.now() });
         res.end();
         return;
       }
@@ -7766,6 +7831,7 @@ async function bootstrap() {
       message: task.message,
       progressPct: task.progressPct,
       error: task.error,
+      updatedAt: task.updatedAt,
     });
     if (task.status !== 'pending') {
       res.end();
@@ -7784,6 +7850,7 @@ async function bootstrap() {
         message: updated.message,
         progressPct: updated.progressPct,
         error: updated.error,
+        updatedAt: updated.updatedAt,
       });
       if (updated.status !== 'pending') {
         clearInterval(keepAlive);

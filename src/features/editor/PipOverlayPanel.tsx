@@ -6,10 +6,12 @@ import {
   ArrowUp,
   Copy,
   Film,
+  Image as ImageIcon,
   Loader2,
   Maximize2,
   Minus,
   Move,
+  Palette,
   PictureInPicture2,
   Play,
   Plus,
@@ -21,6 +23,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { getMediaLibraryAssetUrl } from '../../lib/api';
 import type {
   AspectRatio,
   DynamicLayoutEasing,
@@ -33,6 +36,7 @@ import type {
   PipSwapCustomState,
   PipSwapInitialFocus,
   PipSwapStyle,
+  TimelineMainBackgroundConfig,
 } from '../../types/studio';
 import {
   type PipSwapPresetId,
@@ -62,6 +66,11 @@ interface PipOverlayPanelProps {
   projectMedia: MediaFile | null;
   mainVideoInfo?: PipVideoChoice | null;
   libraryVideos?: MediaLibraryItem[];
+  imageLibraryItems?: MediaLibraryItem[];
+  mainBackground?: TimelineMainBackgroundConfig | null;
+  uploadingBgImage?: boolean;
+  onChangeMainBackground?: (next: TimelineMainBackgroundConfig | null) => void;
+  onUploadBgImage?: (file: File) => void;
   uploading: boolean;
   uploadProgress?: number;
   clipDurationSec?: number;
@@ -166,6 +175,11 @@ export function PipOverlayPanel({
   projectMedia,
   mainVideoInfo,
   libraryVideos = [],
+  imageLibraryItems = [],
+  mainBackground = null,
+  uploadingBgImage = false,
+  onChangeMainBackground,
+  onUploadBgImage,
   uploading,
   uploadProgress = 0,
   clipDurationSec,
@@ -179,6 +193,7 @@ export function PipOverlayPanel({
   onSwapMainAndPip,
 }: PipOverlayPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const canvasDims =
     aspectRatio === '9:16'
@@ -1588,6 +1603,300 @@ export function PipOverlayPanel({
           </div>
         )}
       </div>
+
+      {/* Optional Scene Background (renders behind Video 1 & Video 2 without altering Video 1) */}
+      {onChangeMainBackground && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#09090B] p-3.5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                <Palette className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+                <span>Fundo da Cena (Opcional)</span>
+              </div>
+              <p className="text-[11px] leading-snug text-zinc-400">
+                Preencha o fundo atrás dos 2 vídeos com cor ou imagem sem alterar o Vídeo 1.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#121216] p-1 text-[11px]">
+            <button
+              type="button"
+              onClick={() => onChangeMainBackground(null)}
+              className={`rounded-md py-1.5 font-medium transition-colors cursor-pointer ${
+                !mainBackground || mainBackground.type === 'none'
+                  ? 'bg-white text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Padrão
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onChangeMainBackground({
+                  type: 'color',
+                  color:
+                    mainBackground?.type === 'color' && mainBackground.color
+                      ? mainBackground.color
+                      : '#18181B',
+                })
+              }
+              className={`rounded-md py-1.5 font-medium transition-colors cursor-pointer ${
+                mainBackground?.type === 'color'
+                  ? 'bg-white text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Cor
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (mainBackground?.type === 'image') return;
+                const firstImg = imageLibraryItems[0];
+                if (firstImg) {
+                  onChangeMainBackground({
+                    type: 'image',
+                    imageRelativePath: firstImg.relativePath,
+                    imageLibraryItemId: firstImg.id,
+                    originalFilename: firstImg.originalFilename,
+                    fitMode: 'cover',
+                    blur: 0,
+                  });
+                } else {
+                  onChangeMainBackground({
+                    type: 'image',
+                    fitMode: 'cover',
+                    blur: 0,
+                  });
+                }
+              }}
+              className={`rounded-md py-1.5 font-medium transition-colors cursor-pointer ${
+                mainBackground?.type === 'image'
+                  ? 'bg-white text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Imagem
+            </button>
+          </div>
+
+          {mainBackground?.type === 'color' && (
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  aria-label="Escolher cor de fundo da cena"
+                  value={mainBackground.color || '#18181B'}
+                  onChange={(e) =>
+                    onChangeMainBackground({
+                      type: 'color',
+                      color: e.target.value.toUpperCase(),
+                    })
+                  }
+                  className="h-8 w-10 cursor-pointer rounded border border-zinc-700 bg-[#121216] p-0.5"
+                />
+                <input
+                  type="text"
+                  value={mainBackground.color || '#18181B'}
+                  maxLength={7}
+                  onChange={(e) =>
+                    onChangeMainBackground({
+                      type: 'color',
+                      color: e.target.value.trim(),
+                    })
+                  }
+                  onBlur={(e) => {
+                    const clean = /^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())
+                      ? e.target.value.trim().toUpperCase()
+                      : '#18181B';
+                    onChangeMainBackground({ type: 'color', color: clean });
+                  }}
+                  className="flex-1 rounded-lg border border-zinc-800 bg-[#121216] px-2.5 py-1.5 font-mono text-xs text-zinc-100 uppercase focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-8 gap-1.5">
+                {[
+                  '#09090B',
+                  '#18181B',
+                  '#FFFFFF',
+                  '#1E1B4B',
+                  '#0F172A',
+                  '#3B0764',
+                  '#064E3B',
+                  '#7F1D1D',
+                ].map((swatch) => (
+                  <button
+                    key={swatch}
+                    type="button"
+                    title={swatch}
+                    onClick={() =>
+                      onChangeMainBackground({ type: 'color', color: swatch })
+                    }
+                    style={{ backgroundColor: swatch }}
+                    className={`h-6 w-full rounded border transition-transform hover:scale-105 cursor-pointer ${
+                      mainBackground.color?.toUpperCase() === swatch
+                        ? 'border-white ring-1 ring-white'
+                        : 'border-white/20'
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {mainBackground?.type === 'image' && (
+            <div className="space-y-2.5">
+              {onUploadBgImage && (
+                <>
+                  <input
+                    ref={bgFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) onUploadBgImage(file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingBgImage}
+                    onClick={() => bgFileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-[#121216] px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:bg-zinc-900 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {uploadingBgImage ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Enviando imagem...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Enviar imagem de fundo</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
+
+              {imageLibraryItems.length > 0 ? (
+                <div className="grid grid-cols-4 gap-1.5 max-h-32 overflow-y-auto pr-0.5">
+                  {imageLibraryItems.map((imgItem) => {
+                    const thumbUrl = getMediaLibraryAssetUrl(
+                      imgItem.thumbnailRelativePath || imgItem.relativePath,
+                      projectMedia?.id
+                    );
+                    const isActiveImg =
+                      mainBackground.imageRelativePath === imgItem.relativePath;
+                    return (
+                      <button
+                        key={imgItem.id}
+                        type="button"
+                        title={imgItem.originalFilename}
+                        onClick={() =>
+                          onChangeMainBackground({
+                            type: 'image',
+                            imageRelativePath: imgItem.relativePath,
+                            imageLibraryItemId: imgItem.id,
+                            originalFilename: imgItem.originalFilename,
+                            fitMode: mainBackground.fitMode ?? 'cover',
+                            blur: mainBackground.blur ?? 0,
+                          })
+                        }
+                        className={`relative aspect-square overflow-hidden rounded-md border bg-[#121216] cursor-pointer ${
+                          isActiveImg
+                            ? 'border-white ring-1 ring-white'
+                            : 'border-zinc-800 hover:border-zinc-600'
+                        }`}
+                      >
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt={imgItem.originalFilename}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <ImageIcon className="m-auto h-4 w-4 text-zinc-500" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-500">
+                  Nenhuma imagem na biblioteca ainda. Envie uma imagem acima para usar como fundo.
+                </p>
+              )}
+
+              {mainBackground.imageRelativePath && (
+                <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeMainBackground({
+                          ...mainBackground,
+                          fitMode: 'cover',
+                        })
+                      }
+                      className={`rounded-md border py-1 text-[11px] font-medium cursor-pointer ${
+                        (mainBackground.fitMode ?? 'cover') === 'cover'
+                          ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                          : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Preencher
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeMainBackground({
+                          ...mainBackground,
+                          fitMode: 'contain',
+                        })
+                      }
+                      className={`rounded-md border py-1 text-[11px] font-medium cursor-pointer ${
+                        mainBackground.fitMode === 'contain'
+                          ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                          : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Ajustar
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>Desfoque do fundo</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        {mainBackground.blur ?? 0}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={20}
+                      step={1}
+                      value={mainBackground.blur ?? 0}
+                      onChange={(e) =>
+                        onChangeMainBackground({
+                          ...mainBackground,
+                          blur: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Position & Size (hidden in Layout Livre custom mode where Estado A & B define exact positions) */}
       {!isSwapFocusCustom && (

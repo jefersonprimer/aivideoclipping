@@ -8244,12 +8244,13 @@ export function ClipEditorView({
                       </div>
                     )}
 
-                  {pipSwapEval?.usesCanvasBackdrop && (
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 z-0 bg-[#09090B]"
-                    />
-                  )}
+                  {pipSwapEval?.usesCanvasBackdrop &&
+                    (!mainBackground || mainBackground.type === 'none') && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-0 bg-[#09090B]"
+                      />
+                    )}
 
                   {/* Interactive Resizable / Movable Main Video Box */}
                   <div
@@ -10925,6 +10926,16 @@ export function ClipEditorView({
                   hasAudio: effectiveMainMedia.hasAudio,
                 }}
                 libraryVideos={mediaLibraryItems.filter((it) => it.kind === 'video')}
+                imageLibraryItems={mediaLibraryItems.filter((it) => it.kind === 'image')}
+                mainBackground={mainBackground}
+                uploadingBgImage={uploadingMainBgImage}
+                onChangeMainBackground={(next) => {
+                  pushEditorSnapshot();
+                  setMainBackground(next);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
+                onUploadBgImage={(file) => void handleUploadMainBgImage(file)}
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
                 clipDurationSec={clipDuration}

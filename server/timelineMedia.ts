@@ -7,6 +7,7 @@ import {
   ensurePipOverlayPngAssets,
   resolvePipRenderPixels,
 } from './pipOverlay.ts';
+import { execFfmpegWithProgress } from './ffmpeg.ts';
 import { storage } from './storage.ts';
 import type {
   Clip,
@@ -465,16 +466,17 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
   ) {
     const bgAbs = storage.getFilePath(mainBackground.imageRelativePath);
     const bgIdx = curIdx++;
-    inputArgs.push('-loop', '1', '-t', safeDur, '-i', bgAbs);
+    inputArgs.push('-i', bgAbs);
     const blur = Math.round(clamp(Number(mainBackground.blur ?? 0), 0, 20, 0));
     const blurStr = blur > 0 ? `,gblur=sigma=${blur}` : '';
+    const bgLoopTail = `format=yuv420p,loop=loop=-1:size=1:start=0,fps=30,trim=duration=${safeDur},setpts=PTS-STARTPTS[vmain_bg]`;
     if (mainBackground.fitMode === 'contain') {
       filterChain.push(
-        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1${blurStr},format=yuv420p[vmain_bg]`
+        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1${blurStr},${bgLoopTail}`
       );
     } else {
       filterChain.push(
-        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${blurStr},format=yuv420p[vmain_bg]`
+        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${blurStr},${bgLoopTail}`
       );
     }
   } else {
@@ -731,8 +733,9 @@ export async function applyTimelineMediaComposition(params: {
   clip: Clip;
   mainClipAbsPath: string;
   outClipAbsPath: string;
+  onProgress?: (ratio: number) => void;
 }): Promise<void> {
-  const { clip, mainClipAbsPath, outClipAbsPath } = params;
+  const { clip, mainClipAbsPath, outClipAbsPath, onProgress } = params;
 
   const beforeItems = (clip.mediaSequence?.before ?? []).filter((item) =>
     storage.fileExists(item.relativePath)
@@ -801,7 +804,7 @@ export async function applyTimelineMediaComposition(params: {
     const idx = nextInputIdx++;
 
     if (item.kind === 'image') {
-      inputArgs.push('-loop', '1', '-t', dur.toFixed(3), '-i', abs);
+      inputArgs.push('-i', abs);
     } else {
       const srcDur = probe.durationSec ?? item.sourceDurationSec ?? dur;
       if (dur > srcDur + 0.05) {
@@ -817,13 +820,19 @@ export async function applyTimelineMediaComposition(params: {
       probe.width ?? item.srcWidth,
       probe.height ?? item.srcHeight
     );
+    const seqTrimPrefix =
+      item.kind === 'image' ? '' : `trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,`;
+    const seqImageLoopSuffix =
+      item.kind === 'image'
+        ? `,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS`
+        : `,fps=${fps}`;
 
     if (item.fitMode === 'contain') {
       filters.push(
-        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}split=2[bg_${tag}][fg_${tag}]`,
+        `[${idx}:v]${seqTrimPrefix}${seqCropPrefix}split=2[bg_${tag}][fg_${tag}]`,
         `[bg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[bgs_${tag}]`,
         `[fg_${tag}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fgs_${tag}]`,
-        `[bgs_${tag}][fgs_${tag}]overlay=(W-w)/2:(H-h)/2,fps=${fps},format=yuv420p,setsar=1${vLabel}`
+        `[bgs_${tag}][fgs_${tag}]overlay=(W-w)/2:(H-h)/2,format=yuv420p,setsar=1${seqImageLoopSuffix}${vLabel}`
       );
     } else {
       const seqCoverCrop = buildCoverCropFilter(
@@ -834,7 +843,7 @@ export async function applyTimelineMediaComposition(params: {
         item.cropOffsetY
       );
       filters.push(
-        `[${idx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${seqCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${seqCoverCrop},fps=${fps},format=yuv420p,setsar=1${vLabel}`
+        `[${idx}:v]${seqTrimPrefix}${seqCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${seqCoverCrop},format=yuv420p,setsar=1${seqImageLoopSuffix}${vLabel}`
       );
     }
 
@@ -944,7 +953,7 @@ export async function applyTimelineMediaComposition(params: {
 
     const ovIdx = nextInputIdx++;
     if (ov.kind === 'image') {
-      inputArgs.push('-loop', '1', '-t', dur.toFixed(3), '-i', abs);
+      inputArgs.push('-i', abs);
     } else {
       let effectiveOvAbs = abs;
       const srcDur = probe.durationSec ?? ov.durationSec ?? dur;
@@ -1005,14 +1014,21 @@ export async function applyTimelineMediaComposition(params: {
     const effOvW = rawOvW && ov.crop ? Math.max(16, Math.round(rawOvW * ov.crop.width)) : rawOvW;
     const effOvH = rawOvH && ov.crop ? Math.max(16, Math.round(rawOvH * ov.crop.height)) : rawOvH;
 
+    const ovTrimPrefix =
+      ov.kind === 'image' ? '' : `trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,`;
+    const ovImageLoop =
+      ov.kind === 'image'
+        ? `,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
+        : '';
+
     if (ov.mode === 'fullscreen') {
       const scaledLabel = `[ov_fs_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
           `[ov_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[ov_bgs_${i}]`,
           `[ov_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ov_fgs_${i}]`,
-          `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+          `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       } else {
         const fsCoverCrop = buildCoverCropFilter(
@@ -1023,7 +1039,7 @@ export async function applyTimelineMediaComposition(params: {
           ov.cropOffsetY
         );
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba,setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       }
       filters.push(
@@ -1070,7 +1086,7 @@ export async function applyTimelineMediaComposition(params: {
       const scaledBase = `[ov_win_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
         );
       } else {
         const winCoverCrop = buildCoverCropFilter(
@@ -1081,7 +1097,7 @@ export async function applyTimelineMediaComposition(params: {
           ov.cropOffsetY
         );
         filters.push(
-          `[${ovIdx}:v]trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
         );
       }
 
@@ -1097,7 +1113,7 @@ export async function applyTimelineMediaComposition(params: {
       }
 
       const shiftedLbl = `[ov_shift_${i}]`;
-      filters.push(`${readyOvLabel}setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${shiftedLbl}`);
+      filters.push(`${readyOvLabel}${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${shiftedLbl}`);
       filters.push(
         `${currentVLabel}${shiftedLbl}overlay=x=${dims.xPx}:y=${dims.yPx}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
       );
@@ -1169,7 +1185,10 @@ export async function applyTimelineMediaComposition(params: {
   ];
 
   try {
-    await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+    await execFfmpegWithProgress(args, {
+      durationSec: totalDur,
+      onProgress,
+    });
     await fs.promises.rename(tmpOutPath, outClipAbsPath);
   } finally {
     await fs.promises.unlink(tmpOutPath).catch(() => undefined);
