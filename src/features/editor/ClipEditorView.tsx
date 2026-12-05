@@ -122,10 +122,10 @@ import {
   sanitizeDynamicLayoutAnimationConfig,
 } from '../../lib/dynamicLayoutAnimation';
 import {
-  buildDefaultPipSwapCustomStates,
   evaluatePipSwapFrame,
   fitBoxToAspectRatio,
   isPipSwapActive,
+  materializePipSwapCustomStates,
   resolveSwapBoxAspectNumeric,
   sanitizePipSwapBoxConfig,
 } from '../../lib/pipSwapLayout';
@@ -4659,9 +4659,7 @@ export function ClipEditorView({
     clipDuration,
   ]);
 
-  const isCustomSwapInteractive = Boolean(
-    pipSwapEval && pipSwapEval.style === 'custom' && !isPlaying
-  );
+  const isCustomSwapInteractive = Boolean(pipSwapEval && !isPlaying);
 
   const activeDynAnimConfig = useMemo(() => {
     if (framingMode === 'smart_layout' && smartLayout.enabled !== false) {
@@ -5883,28 +5881,16 @@ export function ClipEditorView({
 
   const resolveCustomSwapEditTargets = (prev: PipOverlayConfig) => {
     const dims = getPipCanvasDims();
-    const defaults = buildDefaultPipSwapCustomStates({
+    const { stateA, stateB } = materializePipSwapCustomStates({
+      pip: prev,
       outW: dims.w,
       outH: dims.h,
       mainSrcW: effectiveMainMedia.width || 1920,
       mainSrcH: effectiveMainMedia.height || 1080,
       pipSrcW: prev.srcWidth || media?.width || 1280,
       pipSrcH: prev.srcHeight || media?.height || 720,
-      initialFocus: prev.swapInitialFocus ?? 'pip_first',
-      borderRadius: prev.borderRadius ?? 16,
+      durationSec: clipDuration,
     });
-    const stateA: PipSwapCustomState = prev.swapStateA
-      ? {
-          main: sanitizePipSwapBoxConfig(prev.swapStateA.main, defaults.stateA.main),
-          pip: sanitizePipSwapBoxConfig(prev.swapStateA.pip, defaults.stateA.pip),
-        }
-      : defaults.stateA;
-    const stateB: PipSwapCustomState = prev.swapStateB
-      ? {
-          main: sanitizePipSwapBoxConfig(prev.swapStateB.main, defaults.stateB.main),
-          pip: sanitizePipSwapBoxConfig(prev.swapStateB.pip, defaults.stateB.pip),
-        }
-      : defaults.stateB;
     return { dims, stateA, stateB };
   };
 
@@ -5941,12 +5927,12 @@ export function ClipEditorView({
     setSelectedMediaLayer(null);
     setSelectedStageComponent({ kind: target });
     if (target === 'main') setPreferMainLayout(true);
+    setExportSidebarOpen(false);
+    setInspectorTab('pip');
+    setInspectorOpen(true);
     const parentEl = pipPreviewContainerRef.current;
     if (!parentEl) return;
     const stateKey = getActiveCustomSwapKey();
-    if (pipCustomEditState === 'auto') {
-      setPipCustomEditState(stateKey === 'swapStateB' ? 'B' : 'A');
-    }
     const { stateA, stateB } = resolveCustomSwapEditTargets(pipOverlay);
     const activeState = stateKey === 'swapStateB' ? stateB : stateA;
     const box = activeState[target];
@@ -5971,6 +5957,9 @@ export function ClipEditorView({
       const dyPx = moveEvt.clientY - startY;
       if (!didMove && Math.hypot(dxPx, dyPx) < 2) return;
       didMove = true;
+      if (pipCustomEditState === 'auto') {
+        setPipCustomEditState(stateKey === 'swapStateB' ? 'B' : 'A');
+      }
       if (!didPushUndo) {
         pushEditorSnapshot();
         didPushUndo = true;
@@ -8270,6 +8259,11 @@ export function ClipEditorView({
                       setSelectedStageComponent({ kind: 'main' });
                       setSelectedMediaLayer(null);
                       setPreferMainLayout(true);
+                      if (pipSwapEval) {
+                        setExportSidebarOpen(false);
+                        setInspectorTab('pip');
+                        setInspectorOpen(true);
+                      }
                     }}
                     onPointerDown={
                       isCustomSwapInteractive
@@ -8327,8 +8321,8 @@ export function ClipEditorView({
                           const fallbackCrop = computeCoverCropRect({
                             srcWidth: effectiveMainMedia.width,
                             srcHeight: effectiveMainMedia.height,
-                            targetWidth: 1080,
-                            targetHeight: 1920,
+                            targetWidth: pipSwapEval ? pipSwapEval.main.outW : 1080,
+                            targetHeight: pipSwapEval ? pipSwapEval.main.outH : 1920,
                           });
                           return (
                             <div
@@ -8605,20 +8599,43 @@ export function ClipEditorView({
                           );
                         };
 
+                        const swapBoxAspect = pipSwapEval
+                          ? pipSwapEval.main.outW / Math.max(1, pipSwapEval.main.outH)
+                          : geom.canvasWidth / Math.max(1, geom.canvasHeight);
+                        const geomAspect =
+                          geom.canvasWidth / Math.max(1, geom.canvasHeight);
+                        const smartSwapWrapperStyle: React.CSSProperties =
+                          pipSwapEval && Math.abs(swapBoxAspect - geomAspect) > 0.01
+                            ? geomAspect >= swapBoxAspect
+                              ? {
+                                  height: '100%',
+                                  width: `${(geomAspect / swapBoxAspect) * 100}%`,
+                                  flexShrink: 0,
+                                }
+                              : {
+                                  width: '100%',
+                                  height: `${(swapBoxAspect / geomAspect) * 100}%`,
+                                  flexShrink: 0,
+                                }
+                            : { width: '100%', height: '100%' };
+
                         return (
-                          <div
-                            className={`relative h-full w-full overflow-hidden ${
-                              isDynAnimated ? 'bg-[#09090B]' : 'bg-black'
-                            }`}
-                            style={{
-                              transform: liveTransitionEval.videoStyle.transform,
-                              opacity: liveTransitionEval.videoStyle.opacity,
-                              filter: composedLiveFilter,
-                            }}
-                          >
-                            {geom.cells.map((cell, idx) =>
-                              renderVideoCell(cell, idx)
-                            )}
+                          <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
+                            <div
+                              className={`relative overflow-hidden ${
+                                isDynAnimated ? 'bg-[#09090B]' : 'bg-black'
+                              }`}
+                              style={{
+                                ...smartSwapWrapperStyle,
+                                transform: liveTransitionEval.videoStyle.transform,
+                                opacity: liveTransitionEval.videoStyle.opacity,
+                                filter: composedLiveFilter,
+                              }}
+                            >
+                              {geom.cells.map((cell, idx) =>
+                                renderVideoCell(cell, idx)
+                              )}
+                            </div>
                           </div>
                         );
                       })()
@@ -8945,7 +8962,7 @@ export function ClipEditorView({
                     {/* Main Selection Corner Resize Handles */}
                     {isCustomSwapInteractive ? (
                       <>
-                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-emerald-950/85 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40">
+                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-emerald-950/85 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40 opacity-0 group-hover:opacity-100 transition-opacity">
                           Vídeo 1
                         </span>
                         {(
@@ -8961,10 +8978,10 @@ export function ClipEditorView({
                             onPointerDown={(e) => startCustomSwapCornerResize('main', handle.key, e)}
                             onClick={(e) => e.stopPropagation()}
                             title="Arraste para redimensionar Vídeo 1 (Shift = proporção livre)"
-                            className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-transform hover:scale-125 ${
+                            className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-all hover:scale-125 ${
                               selectedStageComponent?.kind === 'main'
-                                ? 'bg-emerald-500'
-                                : 'bg-[#18181B]/90 opacity-75 group-hover:opacity-100'
+                                ? 'bg-emerald-500 opacity-100'
+                                : 'bg-[#18181B]/90 opacity-0 group-hover:opacity-100'
                             }`}
                           />
                         ))}
@@ -10002,6 +10019,11 @@ export function ClipEditorView({
                         e.stopPropagation();
                         setSelectedMediaLayer(null);
                         setSelectedStageComponent({ kind: 'pip' });
+                        if (pipSwapEval) {
+                          setExportSidebarOpen(false);
+                          setInspectorTab('pip');
+                          setInspectorOpen(true);
+                        }
                       }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
@@ -10156,7 +10178,7 @@ export function ClipEditorView({
                       />
 
                       {isCustomSwapInteractive && (
-                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-indigo-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-indigo-200 ring-1 ring-indigo-400/40">
+                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-indigo-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-indigo-200 ring-1 ring-indigo-400/40 opacity-0 group-hover:opacity-100 transition-opacity">
                           Vídeo 2 (PiP)
                         </span>
                       )}
@@ -10193,10 +10215,10 @@ export function ClipEditorView({
                               onPointerDown={(e) => startCustomSwapCornerResize('pip', handle.key, e)}
                               onClick={(e) => e.stopPropagation()}
                               title="Arraste para redimensionar Vídeo 2 (Shift = proporção livre)"
-                              className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-transform hover:scale-125 ${
+                              className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-all hover:scale-125 ${
                                 isPipSelected
-                                  ? 'bg-indigo-500'
-                                  : 'bg-[#18181B]/90 opacity-75 group-hover:opacity-100'
+                                  ? 'bg-indigo-500 opacity-100'
+                                  : 'bg-[#18181B]/90 opacity-0 group-hover:opacity-100'
                               }`}
                             />
                           ))}
@@ -10259,139 +10281,6 @@ export function ClipEditorView({
                         )
                       )}
                     </div>
-
-                    {/* Floating Stage Bar for Layout Livre Custom State Editing */}
-                    {isCustomSwapInteractive && (() => {
-                      const activeKey = getActiveCustomSwapKey();
-                      const { dims, stateA, stateB } = resolveCustomSwapEditTargets(pipOverlay);
-                      const activeSt = activeKey === 'swapStateB' ? stateB : stateA;
-                      const selTarget: 'main' | 'pip' =
-                        selectedStageComponent?.kind === 'main' ? 'main' : 'pip';
-                      const selBox = activeSt[selTarget];
-                      const otherBox = selTarget === 'main' ? activeSt.pip : activeSt.main;
-                      const selSrcW =
-                        selTarget === 'main'
-                          ? effectiveMainMedia.width || 1920
-                          : pipOverlay.srcWidth || media?.width || 1280;
-                      const selSrcH =
-                        selTarget === 'main'
-                          ? effectiveMainMedia.height || 1080
-                          : pipOverlay.srcHeight || media?.height || 720;
-                      const selZ = selBox.zIndex ?? (selTarget === 'pip' ? 2 : 1);
-                      const otherZ = otherBox.zIndex ?? (selTarget === 'pip' ? 1 : 2);
-                      const selIsFront =
-                        selZ > otherZ ||
-                        (selTarget === 'pip' && selZ === otherZ);
-
-                      return (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          onPointerDown={(e) => e.stopPropagation()}
-                          className="absolute top-2.5 left-1/2 z-40 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-lg border border-white/15 bg-[#14141A]/95 px-2 py-1 shadow-2xl backdrop-blur-md"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setPipCustomEditState('A')}
-                            className={`rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer ${
-                              activeKey === 'swapStateA' && pipCustomEditState !== 'auto'
-                                ? 'bg-indigo-600 text-white'
-                                : 'text-zinc-300 hover:bg-white/10'
-                            }`}
-                          >
-                            Estado A
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPipCustomEditState('B')}
-                            className={`rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer ${
-                              activeKey === 'swapStateB' && pipCustomEditState !== 'auto'
-                                ? 'bg-indigo-600 text-white'
-                                : 'text-zinc-300 hover:bg-white/10'
-                            }`}
-                          >
-                            Estado B
-                          </button>
-                          <div className="h-3.5 w-px bg-white/15" />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedStageComponent({
-                                kind: selTarget === 'main' ? 'pip' : 'main',
-                              })
-                            }
-                            title="Alternar seleção entre Vídeo 1 e Vídeo 2"
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
-                              selTarget === 'main'
-                                ? 'bg-emerald-500/25 text-emerald-200'
-                                : 'bg-indigo-500/25 text-indigo-200'
-                            }`}
-                          >
-                            {selTarget === 'main' ? 'Vídeo 1' : 'Vídeo 2'}
-                          </button>
-                          {(['free', '1:1', '16:9', '9:16', '4:5'] as PipSwapBoxAspectRatio[]).map(
-                            (rOpt) => (
-                              <button
-                                key={`stage-r-${rOpt}`}
-                                type="button"
-                                onClick={() => {
-                                  pushEditorSnapshot();
-                                  if (pipCustomEditState === 'auto') {
-                                    setPipCustomEditState(activeKey === 'swapStateB' ? 'B' : 'A');
-                                  }
-                                  updateCustomSwapBox(selTarget, activeKey, (b) =>
-                                    fitBoxToAspectRatio({
-                                      box: b,
-                                      targetAspect: rOpt,
-                                      canvasWidth: dims.w,
-                                      canvasHeight: dims.h,
-                                      srcWidth: selSrcW,
-                                      srcHeight: selSrcH,
-                                    })
-                                  );
-                                }}
-                                className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-medium cursor-pointer ${
-                                  (selBox.aspectRatio ?? 'free') === rOpt
-                                    ? 'bg-white text-zinc-950'
-                                    : 'text-zinc-300 hover:bg-white/10'
-                                }`}
-                              >
-                                {rOpt === 'free' ? 'Livre' : rOpt}
-                              </button>
-                            )
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              pushEditorSnapshot();
-                              const frontTarget = selIsFront
-                                ? selTarget === 'main'
-                                  ? 'pip'
-                                  : 'main'
-                                : selTarget;
-                              setPipOverlay((prev) => {
-                                const res = resolveCustomSwapEditTargets(prev);
-                                const st = activeKey === 'swapStateB' ? res.stateB : res.stateA;
-                                const nextSt: PipSwapCustomState = {
-                                  main: { ...st.main, zIndex: frontTarget === 'main' ? 2 : 1 },
-                                  pip: { ...st.pip, zIndex: frontTarget === 'pip' ? 2 : 1 },
-                                };
-                                return {
-                                  ...prev,
-                                  swapStyle: 'custom',
-                                  swapStateA: activeKey === 'swapStateA' ? nextSt : res.stateA,
-                                  swapStateB: activeKey === 'swapStateB' ? nextSt : res.stateB,
-                                };
-                              });
-                            }}
-                            title="Alternar camada na frente / atrás"
-                            className="inline-flex items-center gap-1 rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-medium text-zinc-200 hover:bg-white/20 cursor-pointer"
-                          >
-                            <Layers className="h-2.5 w-2.5" />
-                            <span>{selIsFront ? 'Frente' : 'Atrás'}</span>
-                          </button>
-                        </div>
-                      );
-                    })()}
                   </>
                   );
                 })()}
@@ -11038,6 +10927,14 @@ export function ClipEditorView({
                 libraryVideos={mediaLibraryItems.filter((it) => it.kind === 'video')}
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
+                clipDurationSec={clipDuration}
+                selectedTarget={
+                  selectedStageComponent?.kind === 'main'
+                    ? 'main'
+                    : selectedStageComponent?.kind === 'pip'
+                      ? 'pip'
+                      : null
+                }
                 editSwapState={pipCustomEditState}
                 onChangeEditSwapState={(next) => {
                   if (next !== 'auto' && isPlaying) togglePlay();

@@ -14,7 +14,10 @@ import {
   sanitizeDynamicLayoutAnimationConfig,
 } from '../../src/lib/dynamicLayoutAnimation.ts';
 import {
+  buildPipSwapPresetStates,
   evaluatePipSwapFrame,
+  materializePipSwapCustomStates,
+  resizeSwapBoxProportionally,
 } from '../../src/lib/pipSwapLayout.ts';
 import { resolveIntervalCompositionWithSpecs } from '../../src/lib/smartLayoutGeometry.ts';
 import { probeVideo, renderClipVideo } from '../ffmpeg.ts';
@@ -891,5 +894,90 @@ test('pipOverlay custom swap_focus: independent Estado A & B sizing (1:1 webcam 
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test('pipOverlay custom swap helpers: materializePipSwapCustomStates, proportional resize, and webcam_1x1_react_above preset', () => {
+  const floatingPip: PipOverlayConfig = {
+    enabled: true,
+    videoRelativePath: 'pip_assets/proj/webcam.mp4',
+    srcWidth: 1280,
+    srcHeight: 720,
+    x: 0.6,
+    y: 0.06,
+    width: 0.34,
+    aspectRatio: '16:9',
+    borderRadius: 16,
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+    opacity: 1,
+    loopVideo: true,
+    muted: true,
+    volume: 0.8,
+    animationEnabled: true,
+    animationMode: 'swap_focus',
+    cycleDurationSec: 10,
+    topY: 0.06,
+    bottomY: 0.68,
+    swapIntervalSec: 5,
+    swapTransitionSec: 0.85,
+    swapStyle: 'floating_cards',
+    swapInitialFocus: 'pip_first',
+    swapBigShare: 0.68,
+    swapEasing: 'ease-in-out',
+  };
+
+  // Materializing floating_cards produces matching geometry to evaluatePipSwapFrame
+  const mat = materializePipSwapCustomStates({
+    pip: floatingPip,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    durationSec: 20,
+  });
+  const evalFloatingA = evaluatePipSwapFrame({
+    pip: floatingPip,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 0,
+    durationSec: 20,
+  });
+  assert.ok(Math.abs(mat.stateA.pip.height - evalFloatingA.pip.outH / 1920) < 0.01);
+  assert.ok(Math.abs(mat.stateA.main.height - evalFloatingA.main.outH / 1920) < 0.01);
+  assert.ok(mat.stateB.main.height > mat.stateB.pip.height);
+
+  // Proportional resize maintains locked 1:1 aspect ratio on 1080x1920 canvas
+  const preset = buildPipSwapPresetStates({
+    presetId: 'webcam_1x1_react_above',
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1280,
+    mainSrcH: 720,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    borderRadius: 16,
+  });
+  assert.equal(preset.stateA.main.aspectRatio, '1:1');
+  assert.equal(preset.stateA.pip.aspectRatio, '16:9');
+  assert.ok(preset.stateA.pip.y < preset.stateA.main.y); // react positioned above webcam
+  assert.ok((preset.stateA.pip.zIndex ?? 0) > (preset.stateA.main.zIndex ?? 0)); // react on top in state A
+
+  const shrunkMain = resizeSwapBoxProportionally({
+    box: preset.stateA.main,
+    nextWidth: 0.5,
+    canvasWidth: 1080,
+    canvasHeight: 1920,
+    srcWidth: 1280,
+    srcHeight: 720,
+  });
+  const shrunkRatio = (shrunkMain.width * 1080) / (shrunkMain.height * 1920);
+  assert.ok(Math.abs(shrunkRatio - 1) < 0.03, `Expected 1:1 ratio after resize, got ${shrunkRatio}`);
+});
+
 
 

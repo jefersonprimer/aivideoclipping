@@ -136,14 +136,14 @@ export function fitBoxToAspectRatio(params: {
   const cx = clamp(box.x + box.width / 2, 0.05, 0.95);
   const cy = clamp(box.y + box.height / 2, 0.05, 0.95);
 
-  let w = clamp(box.width, 0.1, 1);
+  let w = clamp(box.width, 0.08, 1);
   let h = w / normRatio;
   if (h > 1) {
-    h = 0.94;
+    h = 0.96;
     w = h * normRatio;
   }
-  if (h < 0.1) {
-    h = 0.12;
+  if (h < 0.08) {
+    h = 0.1;
     w = h * normRatio;
   }
   if (w > 1) {
@@ -162,6 +162,55 @@ export function fitBoxToAspectRatio(params: {
     height: h,
     aspectRatio: targetAspect,
   };
+}
+
+export function resizeSwapBoxProportionally(params: {
+  box: PipSwapBoxConfig;
+  nextWidth: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  srcWidth?: number;
+  srcHeight?: number;
+}): PipSwapBoxConfig {
+  const { box, nextWidth, canvasWidth, canvasHeight, srcWidth, srcHeight } = params;
+  const cx = clamp(box.x + box.width / 2, 0.04, 0.96);
+  const cy = clamp(box.y + box.height / 2, 0.04, 0.96);
+  const ratio = box.aspectRatio ?? 'free';
+
+  if (ratio !== 'free') {
+    const numericAspect = resolveSwapBoxAspectNumeric(ratio, srcWidth, srcHeight);
+    if (numericAspect && numericAspect > 0) {
+      const canvasRatio = Math.max(0.1, canvasWidth / Math.max(1, canvasHeight));
+      const normRatio = numericAspect / canvasRatio;
+      let w = clamp(nextWidth, 0.08, 1);
+      let h = w / normRatio;
+      if (h > 1) {
+        h = 1;
+        w = h * normRatio;
+      }
+      if (h < 0.08) {
+        h = 0.08;
+        w = h * normRatio;
+      }
+      if (w > 1) {
+        w = 1;
+        h = w / normRatio;
+      }
+      w = clamp(Number(w.toFixed(3)), 0.08, 1);
+      h = clamp(Number(h.toFixed(3)), 0.08, 1);
+      const x = clamp(Number((cx - w / 2).toFixed(3)), 0, Math.max(0, 1 - w));
+      const y = clamp(Number((cy - h / 2).toFixed(3)), 0, Math.max(0, 1 - h));
+      return { ...box, x, y, width: w, height: h };
+    }
+  }
+
+  const prevW = Math.max(0.08, box.width);
+  const scale = clamp(nextWidth, 0.08, 1) / prevW;
+  const w = clamp(Number((box.width * scale).toFixed(3)), 0.08, 1);
+  const h = clamp(Number((box.height * scale).toFixed(3)), 0.08, 1);
+  const x = clamp(Number((cx - w / 2).toFixed(3)), 0, Math.max(0, 1 - w));
+  const y = clamp(Number((cy - h / 2).toFixed(3)), 0, Math.max(0, 1 - h));
+  return { ...box, x, y, width: w, height: h };
 }
 
 export function sanitizePipSwapBoxConfig(
@@ -184,8 +233,8 @@ export function sanitizePipSwapBoxConfig(
     return Number.isFinite(p) ? Math.max(min, Math.min(max, p)) : d;
   };
 
-  const width = Number(num(raw.width, 0.1, 1.0, fb.width).toFixed(3));
-  const height = Number(num(raw.height, 0.1, 1.0, fb.height).toFixed(3));
+  const width = Number(num(raw.width, 0.08, 1.0, fb.width).toFixed(3));
+  const height = Number(num(raw.height, 0.08, 1.0, fb.height).toFixed(3));
   const x = Number(num(raw.x, 0, Math.max(0, 1 - width), fb.x).toFixed(3));
   const y = Number(num(raw.y, 0, Math.max(0, 1 - height), fb.y).toFixed(3));
 
@@ -886,3 +935,264 @@ export function evaluatePipSwapFrame(params: {
     }),
   };
 }
+
+export type PipSwapPresetId =
+  | 'webcam_1x1_react_above'
+  | 'react_16x9_webcam_above'
+  | 'fullscreen_pip'
+  | 'cards_stacked';
+
+export function materializePipSwapCustomStates(params: {
+  pip: PipOverlayConfig;
+  outW: number;
+  outH: number;
+  mainSrcW: number;
+  mainSrcH: number;
+  pipSrcW: number;
+  pipSrcH: number;
+  durationSec: number;
+}): { stateA: PipSwapCustomState; stateB: PipSwapCustomState } {
+  const {
+    pip,
+    outW,
+    outH,
+    mainSrcW,
+    mainSrcH,
+    pipSrcW,
+    pipSrcH,
+    durationSec,
+  } = params;
+
+  const defaults = buildDefaultPipSwapCustomStates({
+    outW,
+    outH,
+    mainSrcW,
+    mainSrcH,
+    pipSrcW,
+    pipSrcH,
+    initialFocus: pip.swapInitialFocus ?? 'pip_first',
+    borderRadius: pip.borderRadius ?? 16,
+  });
+
+  if ((pip.swapStyle ?? 'floating_cards') === 'custom' && pip.swapStateA && pip.swapStateB) {
+    return {
+      stateA: {
+        main: sanitizePipSwapBoxConfig(pip.swapStateA.main, defaults.stateA.main),
+        pip: sanitizePipSwapBoxConfig(pip.swapStateA.pip, defaults.stateA.pip),
+      },
+      stateB: {
+        main: sanitizePipSwapBoxConfig(pip.swapStateB.main, defaults.stateB.main),
+        pip: sanitizePipSwapBoxConfig(pip.swapStateB.pip, defaults.stateB.pip),
+      },
+    };
+  }
+
+  const holdSec = clamp(Number(pip.swapIntervalSec ?? 5), 1, 60);
+  const transSec = clamp(Number(pip.swapTransitionSec ?? 0.85), 0.2, 3.0);
+  const minSide = Math.max(1, Math.min(outW, outH));
+  const scaleFactor = Math.max(0.1, minSide / 1080);
+
+  const frameToState = (frame: PipSwapFrameResult): PipSwapCustomState => {
+    const mFront = frame.main.zIndex > frame.pip.zIndex;
+    const toBox = (
+      box: PipSwapBoxFrame,
+      aspectRatio: PipSwapBoxAspectRatio,
+      zIndex: number
+    ): PipSwapBoxConfig =>
+      sanitizePipSwapBoxConfig({
+        x: box.outX / Math.max(1, outW),
+        y: box.outY / Math.max(1, outH),
+        width: box.outW / Math.max(1, outW),
+        height: box.outH / Math.max(1, outH),
+        aspectRatio,
+        borderRadius: Math.round(box.borderRadius / scaleFactor),
+        zIndex,
+      });
+
+    const isCorner = frame.style === 'pip_corner';
+    const mainAspect: PipSwapBoxAspectRatio =
+      isCorner && !frame.main.isBig ? pip.aspectRatio : 'free';
+    const pipAspect: PipSwapBoxAspectRatio =
+      isCorner && !frame.pip.isBig ? pip.aspectRatio : 'free';
+
+    return {
+      main: toBox(frame.main, mainAspect, mFront ? 2 : 1),
+      pip: toBox(frame.pip, pipAspect, mFront ? 1 : 2),
+    };
+  };
+
+  const evalA = evaluatePipSwapFrame({
+    pip,
+    outW,
+    outH,
+    mainSrcW,
+    mainSrcH,
+    pipSrcW,
+    pipSrcH,
+    tSec: 0,
+    durationSec,
+    roundToEven: false,
+  });
+  const evalB = evaluatePipSwapFrame({
+    pip,
+    outW,
+    outH,
+    mainSrcW,
+    mainSrcH,
+    pipSrcW,
+    pipSrcH,
+    tSec: holdSec + transSec + 0.05,
+    durationSec,
+    roundToEven: false,
+  });
+
+  return {
+    stateA: frameToState(evalA),
+    stateB: frameToState(evalB),
+  };
+}
+
+export function buildPipSwapPresetStates(params: {
+  presetId: PipSwapPresetId;
+  outW: number;
+  outH: number;
+  mainSrcW?: number;
+  mainSrcH?: number;
+  pipSrcW?: number;
+  pipSrcH?: number;
+  borderRadius?: number;
+}): { stateA: PipSwapCustomState; stateB: PipSwapCustomState } {
+  const {
+    presetId,
+    outW,
+    outH,
+    mainSrcW = 1920,
+    mainSrcH = 1080,
+    pipSrcW = 1280,
+    pipSrcH = 720,
+    borderRadius = 16,
+  } = params;
+
+  if (presetId === 'cards_stacked') {
+    return buildDefaultPipSwapCustomStates({
+      outW,
+      outH,
+      mainSrcW,
+      mainSrcH,
+      pipSrcW,
+      pipSrcH,
+      initialFocus: 'pip_first',
+      borderRadius,
+    });
+  }
+
+  const r = Math.max(0, Math.min(48, Math.round(borderRadius)));
+  const isHorizontal = outW > outH;
+  const canvasRatio = Math.max(0.1, outW / Math.max(1, outH));
+
+  const makeBox = (
+    x: number,
+    y: number,
+    w: number,
+    ratio: PipSwapBoxAspectRatio,
+    srcW: number,
+    srcH: number,
+    zIndex: number,
+    customRadius: number = r
+  ): PipSwapBoxConfig => {
+    const numAspect = resolveSwapBoxAspectNumeric(ratio, srcW, srcH);
+    let width = clamp(w, 0.08, 1);
+    let height = numAspect ? width / (numAspect / canvasRatio) : width;
+    if (height > 1) {
+      height = 0.96;
+      if (numAspect) width = height * (numAspect / canvasRatio);
+    }
+    const cx = clamp(x, 0, Math.max(0, 1 - width));
+    const cy = clamp(y, 0, Math.max(0, 1 - height));
+    return sanitizePipSwapBoxConfig({
+      x: cx,
+      y: cy,
+      width,
+      height,
+      aspectRatio: ratio,
+      borderRadius: customRadius,
+      zIndex,
+    });
+  };
+
+  if (presetId === 'fullscreen_pip') {
+    const fullBox = (zIndex: number): PipSwapBoxConfig =>
+      sanitizePipSwapBoxConfig({
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        aspectRatio: 'free',
+        borderRadius: 0,
+        zIndex,
+      });
+    const smallW = isHorizontal ? 0.26 : 0.38;
+    const smallX = isHorizontal ? 0.7 : 0.56;
+    const smallY = 0.06;
+    return {
+      stateA: {
+        main: fullBox(1),
+        pip: makeBox(smallX, smallY, smallW, '1:1', pipSrcW, pipSrcH, 2),
+      },
+      stateB: {
+        main: makeBox(smallX, smallY, smallW, '1:1', mainSrcW, mainSrcH, 2),
+        pip: fullBox(1),
+      },
+    };
+  }
+
+  if (presetId === 'webcam_1x1_react_above') {
+    if (isHorizontal) {
+      return {
+        stateA: {
+          main: makeBox(0.04, 0.08, 0.46, '1:1', mainSrcW, mainSrcH, 1),
+          pip: makeBox(0.42, 0.14, 0.54, '16:9', pipSrcW, pipSrcH, 2),
+        },
+        stateB: {
+          main: makeBox(0.04, 0.2, 0.28, '1:1', mainSrcW, mainSrcH, 2),
+          pip: makeBox(0.28, 0.1, 0.68, '16:9', pipSrcW, pipSrcH, 1),
+        },
+      };
+    }
+    return {
+      stateA: {
+        main: makeBox(0.05, 0.34, 0.9, '1:1', mainSrcW, mainSrcH, 1),
+        pip: makeBox(0.16, 0.17, 0.68, '16:9', pipSrcW, pipSrcH, 2),
+      },
+      stateB: {
+        main: makeBox(0.27, 0.47, 0.46, '1:1', mainSrcW, mainSrcH, 2),
+        pip: makeBox(0.03, 0.18, 0.94, '16:9', pipSrcW, pipSrcH, 1),
+      },
+    };
+  }
+
+  // 'react_16x9_webcam_above'
+  if (isHorizontal) {
+    return {
+      stateA: {
+        main: makeBox(0.28, 0.1, 0.68, '16:9', mainSrcW, mainSrcH, 1),
+        pip: makeBox(0.04, 0.2, 0.28, '1:1', pipSrcW, pipSrcH, 2),
+      },
+      stateB: {
+        main: makeBox(0.42, 0.14, 0.54, '16:9', mainSrcW, mainSrcH, 2),
+        pip: makeBox(0.04, 0.08, 0.46, '1:1', pipSrcW, pipSrcH, 1),
+      },
+    };
+  }
+  return {
+    stateA: {
+      main: makeBox(0.03, 0.3, 0.94, '16:9', mainSrcW, mainSrcH, 1),
+      pip: makeBox(0.27, 0.1, 0.46, '1:1', pipSrcW, pipSrcH, 2),
+    },
+    stateB: {
+      main: makeBox(0.16, 0.17, 0.68, '16:9', mainSrcW, mainSrcH, 2),
+      pip: makeBox(0.05, 0.34, 0.9, '1:1', pipSrcW, pipSrcH, 1),
+    },
+  };
+}
+

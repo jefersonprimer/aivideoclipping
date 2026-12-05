@@ -1,16 +1,21 @@
 import React, { useRef } from 'react';
 import {
+  ArrowDown,
   ArrowDownUp,
   ArrowLeftRight,
+  ArrowUp,
   Copy,
   Film,
-  Layers,
   Loader2,
+  Maximize2,
+  Minus,
   Move,
   PictureInPicture2,
   Play,
+  Plus,
   Repeat,
   RotateCcw,
+  Sparkles,
   Trash2,
   Upload,
   Volume2,
@@ -30,8 +35,12 @@ import type {
   PipSwapStyle,
 } from '../../types/studio';
 import {
+  type PipSwapPresetId,
   buildDefaultPipSwapCustomStates,
+  buildPipSwapPresetStates,
   fitBoxToAspectRatio,
+  materializePipSwapCustomStates,
+  resizeSwapBoxProportionally,
   sanitizePipSwapBoxConfig,
 } from '../../lib/pipSwapLayout';
 import { computePipBoxLayout } from './pipOverlayUtils';
@@ -55,6 +64,8 @@ interface PipOverlayPanelProps {
   libraryVideos?: MediaLibraryItem[];
   uploading: boolean;
   uploadProgress?: number;
+  clipDurationSec?: number;
+  selectedTarget?: 'main' | 'pip' | null;
   editSwapState?: 'auto' | 'A' | 'B';
   onChangeEditSwapState?: (next: 'auto' | 'A' | 'B') => void;
   onChange: (next: PipOverlayConfig) => void;
@@ -122,6 +133,33 @@ const BORDER_COLOR_SWATCHES = [
   '#F59E0B',
 ];
 
+const SWAP_PRESET_CARDS: Array<{
+  id: PipSwapPresetId;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'webcam_1x1_react_above',
+    label: 'Vídeo 1 (1:1) + Vídeo 2 (16:9 acima)',
+    desc: 'Vídeo 1 quadrado (1:1) com Vídeo 2 em 16:9 posicionado acima',
+  },
+  {
+    id: 'react_16x9_webcam_above',
+    label: 'Vídeo 2 (1:1 acima) + Vídeo 1 (16:9)',
+    desc: 'Vídeo 1 em 16:9 com Vídeo 2 em 1:1 posicionado acima',
+  },
+  {
+    id: 'fullscreen_pip',
+    label: 'Tela Cheia + Janela PiP 1:1',
+    desc: 'Um vídeo preenche tudo e o outro flutua por cima no canto',
+  },
+  {
+    id: 'cards_stacked',
+    label: 'Cartões Dinâmicos (1:1 ↔ 16:9)',
+    desc: 'Os dois cartões lado a lado/empilhados alternando tamanho',
+  },
+];
+
 export function PipOverlayPanel({
   value,
   aspectRatio,
@@ -130,6 +168,8 @@ export function PipOverlayPanel({
   libraryVideos = [],
   uploading,
   uploadProgress = 0,
+  clipDurationSec,
+  selectedTarget = null,
   editSwapState = 'A',
   onChangeEditSwapState,
   onChange,
@@ -218,6 +258,56 @@ export function PipOverlayPanel({
       swapStateA: activeCustomStateKey === 'swapStateA' ? nextState : stateA,
       swapStateB: activeCustomStateKey === 'swapStateB' ? nextState : stateB,
     });
+  };
+
+  const enterCustomFromCurrentStyle = () => {
+    const durationSec =
+      clipDurationSec ??
+      mainVideoInfo?.durationSec ??
+      projectMedia?.durationSec ??
+      15;
+    const { stateA, stateB } = materializePipSwapCustomStates({
+      pip: value,
+      outW: canvasDims.w,
+      outH: canvasDims.h,
+      mainSrcW,
+      mainSrcH,
+      pipSrcW,
+      pipSrcH,
+      durationSec,
+    });
+    patch({
+      swapStyle: 'custom',
+      swapStateA: stateA,
+      swapStateB: stateB,
+    });
+    if (editSwapState === 'auto') {
+      onChangeEditSwapState?.('A');
+    }
+  };
+
+  const applySwapPreset = (presetId: PipSwapPresetId) => {
+    const { stateA, stateB } = buildPipSwapPresetStates({
+      presetId,
+      outW: canvasDims.w,
+      outH: canvasDims.h,
+      mainSrcW,
+      mainSrcH,
+      pipSrcW,
+      pipSrcH,
+      borderRadius: value.borderRadius ?? 16,
+    });
+    patch({
+      enabled: true,
+      animationEnabled: true,
+      animationMode: 'swap_focus',
+      swapStyle: 'custom',
+      swapStateA: stateA,
+      swapStateB: stateB,
+    });
+    if (editSwapState === 'auto') {
+      onChangeEditSwapState?.('A');
+    }
   };
 
   const setFrontLayer = (frontTarget: 'main' | 'pip') => {
@@ -646,15 +736,7 @@ export function PipOverlayPanel({
                         title={opt.desc}
                         onClick={() => {
                           if (opt.id === 'custom') {
-                            const { stateA, stateB } = ensureCustomStates(value);
-                            patch({
-                              swapStyle: 'custom',
-                              swapStateA: stateA,
-                              swapStateB: stateB,
-                            });
-                            if (editSwapState === 'auto') {
-                              onChangeEditSwapState?.('A');
-                            }
+                            enterCustomFromCurrentStyle();
                           } else {
                             patch({ swapStyle: opt.id });
                           }
@@ -678,32 +760,72 @@ export function PipOverlayPanel({
                   </p>
                 </div>
 
-                {(value.swapStyle ?? 'floating_cards') !== 'custom' && (
-                  /* Initial Big Focus */
-                  <div className="space-y-1">
-                    <span className="block text-[10px] font-medium text-zinc-300">
-                      Quem começa grande primeiro
+                {/* Quick Layout Presets (works from any mode -> opens Layout Livre ready to fine-tune) */}
+                <div className="space-y-1.5 rounded-lg border border-white/[0.07] bg-[#121216] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-200">
+                      <Sparkles className="h-3 w-3 text-indigo-400" />
+                      <span>Modelos Prontos (1:1 / 16:9 / Sobrepôr)</span>
                     </span>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {(
-                        [
-                          { id: 'pip_first', label: 'Vídeo PiP (Webcam)' },
-                          { id: 'main_first', label: 'Vídeo Principal' },
-                        ] as Array<{ id: PipSwapInitialFocus; label: string }>
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => patch({ swapInitialFocus: opt.id })}
-                          className={`rounded-lg border py-1.5 px-2 text-[11px] font-medium transition-colors cursor-pointer ${
-                            (value.swapInitialFocus ?? 'pip_first') === opt.id
-                              ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
-                              : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {SWAP_PRESET_CARDS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.desc}
+                        onClick={() => applySwapPreset(preset.id)}
+                        className="rounded-md border border-zinc-800 bg-[#09090B] px-2 py-1.5 text-left text-[10px] leading-tight font-medium text-zinc-200 hover:border-indigo-500/60 hover:bg-indigo-500/10 transition-colors cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {(value.swapStyle ?? 'floating_cards') !== 'custom' && (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={enterCustomFromCurrentStyle}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      <span>
+                        {selectedTarget === 'main'
+                          ? 'Ajustar Vídeo 1 (Tamanho, 1:1 / 16:9 e Camadas)'
+                          : selectedTarget === 'pip'
+                            ? 'Ajustar Vídeo 2 (Tamanho, 1:1 / 16:9 e Camadas)'
+                            : 'Ajustar Tamanhos, 1:1 / 16:9 e Camadas (Vídeo 1 e 2)'}
+                      </span>
+                    </button>
+
+                    {/* Initial Big Focus */}
+                    <div className="space-y-1">
+                      <span className="block text-[10px] font-medium text-zinc-300">
+                        Quem começa grande primeiro
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'pip_first', label: 'Vídeo PiP (Webcam)' },
+                            { id: 'main_first', label: 'Vídeo Principal' },
+                          ] as Array<{ id: PipSwapInitialFocus; label: string }>
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => patch({ swapInitialFocus: opt.id })}
+                            className={`rounded-lg border py-1.5 px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                              (value.swapInitialFocus ?? 'pip_first') === opt.id
+                                ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                                : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -780,7 +902,7 @@ export function PipOverlayPanel({
                     </div>
 
                     {/* Quick state utilities */}
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-3 gap-1">
                       <button
                         type="button"
                         onClick={() => {
@@ -807,7 +929,7 @@ export function PipOverlayPanel({
                       >
                         <Copy className="h-2.5 w-2.5" />
                         <span>
-                          {activeCustomStateKey === 'swapStateA' ? 'Copiar A → B' : 'Copiar B → A'}
+                          {activeCustomStateKey === 'swapStateA' ? 'Copiar A→B' : 'Copiar B→A'}
                         </span>
                       </button>
                       <button
@@ -822,12 +944,32 @@ export function PipOverlayPanel({
                         className="inline-flex items-center justify-center gap-1 rounded border border-zinc-800 bg-[#121216] py-1 text-[10px] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
                       >
                         <ArrowLeftRight className="h-2.5 w-2.5" />
-                        <span>Inverter A ↔ B</span>
+                        <span>Inverter A↔B</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const { stateA, stateB } = ensureCustomStates(value);
+                          const st = activeCustomStateKey === 'swapStateB' ? stateB : stateA;
+                          const swapped: PipSwapCustomState = {
+                            main: { ...st.pip },
+                            pip: { ...st.main },
+                          };
+                          patch({
+                            swapStateA: activeCustomStateKey === 'swapStateA' ? swapped : stateA,
+                            swapStateB: activeCustomStateKey === 'swapStateB' ? swapped : stateB,
+                          });
+                        }}
+                        title="Trocar posições e tamanhos entre Vídeo 1 e Vídeo 2 neste estado"
+                        className="inline-flex items-center justify-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 py-1 text-[10px] text-indigo-200 hover:bg-indigo-500/20 cursor-pointer"
+                      >
+                        <ArrowLeftRight className="h-2.5 w-2.5" />
+                        <span>Trocar 1↔2</span>
                       </button>
                     </div>
 
                     <p className="text-[10px] leading-snug text-indigo-200/80">
-                      Arraste e puxe os cantos dos 2 vídeos direto na prévia ao lado para montar o{' '}
+                      Clique e arraste Vídeo 1 ou Vídeo 2 na prévia ao lado para montar o{' '}
                       <strong>{activeCustomStateKey === 'swapStateB' ? 'Estado B' : 'Estado A'}</strong>.
                     </p>
 
@@ -838,6 +980,8 @@ export function PipOverlayPanel({
                           key: 'main' as const,
                           title: 'Vídeo 1 (Principal)',
                           badgeClass: 'text-emerald-300',
+                          selectedBorderClass: 'border-emerald-500/60 ring-1 ring-emerald-500/35',
+                          selectedPillClass: 'bg-emerald-500/15 text-emerald-300',
                           srcW: mainSrcW,
                           srcH: mainSrcH,
                           box: currentEditingCustomState.main,
@@ -847,38 +991,78 @@ export function PipOverlayPanel({
                           key: 'pip' as const,
                           title: 'Vídeo 2 (PiP / Webcam)',
                           badgeClass: 'text-indigo-300',
+                          selectedBorderClass: 'border-indigo-500/60 ring-1 ring-indigo-500/35',
+                          selectedPillClass: 'bg-indigo-500/15 text-indigo-300',
                           srcW: pipSrcW,
                           srcH: pipSrcH,
                           box: currentEditingCustomState.pip,
                           otherBox: currentEditingCustomState.main,
                         },
                       ] as const
-                    ).map((entry) => {
+                    )
+                      .slice()
+                      .sort((a, b) => {
+                        if (!selectedTarget) return 0;
+                        if (a.key === selectedTarget && b.key !== selectedTarget) return -1;
+                        if (b.key === selectedTarget && a.key !== selectedTarget) return 1;
+                        return 0;
+                      })
+                      .map((entry) => {
                       const entryZ = entry.box.zIndex ?? (entry.key === 'pip' ? 2 : 1);
                       const otherZ = entry.otherBox.zIndex ?? (entry.key === 'pip' ? 1 : 2);
                       const isFront = entryZ > otherZ || (entry.key === 'pip' && entryZ === otherZ);
+                      const maxX = Math.max(0, 1 - entry.box.width);
+                      const maxY = Math.max(0, 1 - entry.box.height);
+                      const isCardSelected = selectedTarget === entry.key;
+
                       return (
                         <div
                           key={entry.key}
-                          className="space-y-2 rounded-md border border-white/[0.08] bg-[#0B0B0F] p-2"
+                          className={`space-y-2 rounded-md border bg-[#0B0B0F] p-2.5 transition-colors ${
+                            isCardSelected
+                              ? entry.selectedBorderClass
+                              : 'border-white/[0.08]'
+                          }`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className={`text-[10px] font-semibold uppercase tracking-wide ${entry.badgeClass}`}>
-                              {entry.title}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setFrontLayer(isFront ? (entry.key === 'main' ? 'pip' : 'main') : entry.key)}
-                              title="Definir qual vídeo fica por cima caso eles se sobreponham"
-                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-medium cursor-pointer ${
-                                isFront
-                                  ? 'border-indigo-500/50 bg-indigo-500/20 text-indigo-200'
-                                  : 'border-zinc-700 bg-[#141418] text-zinc-400 hover:text-zinc-200'
-                              }`}
-                            >
-                              <Layers className="h-2.5 w-2.5" />
-                              <span>{isFront ? 'Na frente' : 'Atrás'}</span>
-                            </button>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className={`text-[10px] font-semibold uppercase tracking-wide truncate ${entry.badgeClass}`}>
+                                {entry.title}
+                              </span>
+                              {isCardSelected && (
+                                <span className={`rounded px-1.5 py-0.5 text-[9px] font-medium shrink-0 ${entry.selectedPillClass}`}>
+                                  Selecionado
+                                </span>
+                              )}
+                            </div>
+                            <div className="inline-flex items-center rounded border border-zinc-800 bg-[#121216] p-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setFrontLayer(entry.key)}
+                                title="Trazer este vídeo para cima (na frente do outro)"
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium cursor-pointer ${
+                                  isFront
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                <ArrowUp className="h-2.5 w-2.5" />
+                                <span>Por cima</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setFrontLayer(entry.key === 'main' ? 'pip' : 'main')}
+                                title="Enviar este vídeo para baixo (atrás do outro)"
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium cursor-pointer ${
+                                  !isFront
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                <ArrowDown className="h-2.5 w-2.5" />
+                                <span>Por baixo</span>
+                              </button>
+                            </div>
                           </div>
 
                           {/* Aspect ratio pills */}
@@ -910,7 +1094,126 @@ export function PipOverlayPanel({
                             ))}
                           </div>
 
-                          {/* Width, Height & Border Radius sliders */}
+                          {/* Proportional Scale (- / slider / +) preserving selected aspect ratio */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                              <span>Tamanho proporcional (Diminuir ↔ Aumentar)</span>
+                              <span className="font-mono text-zinc-200 tabular-nums">
+                                {Math.round(entry.box.width * 100)}%
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                title="Diminuir"
+                                onClick={() =>
+                                  updateCustomBox(entry.key, (b) =>
+                                    resizeSwapBoxProportionally({
+                                      box: b,
+                                      nextWidth: Math.max(0.08, b.width - 0.06),
+                                      canvasWidth: canvasDims.w,
+                                      canvasHeight: canvasDims.h,
+                                      srcWidth: entry.srcW,
+                                      srcHeight: entry.srcH,
+                                    })
+                                  )
+                                }
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-zinc-800 bg-[#121216] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Minus className="h-3 w-3" />
+                              </button>
+                              <input
+                                type="range"
+                                min={0.08}
+                                max={1}
+                                step={0.01}
+                                value={entry.box.width}
+                                onChange={(e) => {
+                                  const nextW = Number(e.target.value);
+                                  updateCustomBox(entry.key, (b) =>
+                                    resizeSwapBoxProportionally({
+                                      box: b,
+                                      nextWidth: nextW,
+                                      canvasWidth: canvasDims.w,
+                                      canvasHeight: canvasDims.h,
+                                      srcWidth: entry.srcW,
+                                      srcHeight: entry.srcH,
+                                    })
+                                  );
+                                }}
+                                className="flex-1 accent-indigo-500"
+                              />
+                              <button
+                                type="button"
+                                title="Aumentar"
+                                onClick={() =>
+                                  updateCustomBox(entry.key, (b) =>
+                                    resizeSwapBoxProportionally({
+                                      box: b,
+                                      nextWidth: Math.min(1, b.width + 0.06),
+                                      canvasWidth: canvasDims.w,
+                                      canvasHeight: canvasDims.h,
+                                      srcWidth: entry.srcW,
+                                      srcHeight: entry.srcH,
+                                    })
+                                  )
+                                }
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-zinc-800 bg-[#121216] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Plus className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Quick vertical & fullscreen positioning */}
+                          <div className="grid grid-cols-4 gap-1">
+                            {(
+                              [
+                                { id: 'top', label: 'Acima' },
+                                { id: 'middle', label: 'Centro' },
+                                { id: 'bottom', label: 'Abaixo' },
+                                { id: 'full', label: 'Cheia' },
+                              ] as const
+                            ).map((posOpt) => (
+                              <button
+                                key={`${entry.key}-pos-${posOpt.id}`}
+                                type="button"
+                                onClick={() => {
+                                  updateCustomBox(entry.key, (b) => {
+                                    if (posOpt.id === 'full') {
+                                      return {
+                                        ...b,
+                                        x: 0,
+                                        y: 0,
+                                        width: 1,
+                                        height: 1,
+                                        aspectRatio: 'free',
+                                      };
+                                    }
+                                    const boxMaxX = Math.max(0, 1 - b.width);
+                                    const boxMaxY = Math.max(0, 1 - b.height);
+                                    const nextY =
+                                      posOpt.id === 'top'
+                                        ? Math.min(0.04, boxMaxY)
+                                        : posOpt.id === 'bottom'
+                                          ? Math.max(0, boxMaxY - Math.min(0.04, boxMaxY))
+                                          : boxMaxY / 2;
+                                    const nextX = posOpt.id === 'middle' ? boxMaxX / 2 : b.x;
+                                    return {
+                                      ...b,
+                                      x: Number(nextX.toFixed(3)),
+                                      y: Number(nextY.toFixed(3)),
+                                    };
+                                  });
+                                }}
+                                className="rounded border border-zinc-800 bg-[#121216] py-1 text-[9px] font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                              >
+                                {posOpt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {/* Width & Height sliders */}
                           <div className="grid grid-cols-2 gap-2">
                             <label className="block text-[10px] text-zinc-400">
                               <span className="flex justify-between">
@@ -921,7 +1224,7 @@ export function PipOverlayPanel({
                               </span>
                               <input
                                 type="range"
-                                min={0.12}
+                                min={0.08}
                                 max={1}
                                 step={0.01}
                                 value={entry.box.width}
@@ -958,7 +1261,7 @@ export function PipOverlayPanel({
                               </span>
                               <input
                                 type="range"
-                                min={0.12}
+                                min={0.08}
                                 max={1}
                                 step={0.01}
                                 value={entry.box.height}
@@ -972,6 +1275,59 @@ export function PipOverlayPanel({
                                   }));
                                 }}
                                 className="w-full accent-indigo-500"
+                              />
+                            </label>
+                          </div>
+
+                          {/* Position X & Y sliders */}
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="block text-[10px] text-zinc-400">
+                              <span className="flex justify-between">
+                                <span>Posição X</span>
+                                <span className="font-mono text-zinc-200 tabular-nums">
+                                  {Math.round(entry.box.x * 100)}%
+                                </span>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={Number(Math.max(0.01, maxX).toFixed(3))}
+                                step={0.01}
+                                value={Math.min(maxX, entry.box.x)}
+                                disabled={maxX <= 0.005}
+                                onChange={(e) => {
+                                  const nextX = Number(e.target.value);
+                                  updateCustomBox(entry.key, (b) => ({
+                                    ...b,
+                                    x: Math.min(Math.max(0, 1 - b.width), nextX),
+                                  }));
+                                }}
+                                className="w-full accent-indigo-500 disabled:opacity-40"
+                              />
+                            </label>
+
+                            <label className="block text-[10px] text-zinc-400">
+                              <span className="flex justify-between">
+                                <span>Posição Y</span>
+                                <span className="font-mono text-zinc-200 tabular-nums">
+                                  {Math.round(entry.box.y * 100)}%
+                                </span>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={Number(Math.max(0.01, maxY).toFixed(3))}
+                                step={0.01}
+                                value={Math.min(maxY, entry.box.y)}
+                                disabled={maxY <= 0.005}
+                                onChange={(e) => {
+                                  const nextY = Number(e.target.value);
+                                  updateCustomBox(entry.key, (b) => ({
+                                    ...b,
+                                    y: Math.min(Math.max(0, 1 - b.height), nextY),
+                                  }));
+                                }}
+                                className="w-full accent-indigo-500 disabled:opacity-40"
                               />
                             </label>
                           </div>
