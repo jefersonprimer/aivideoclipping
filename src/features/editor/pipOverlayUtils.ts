@@ -128,7 +128,9 @@ export function computePipBoxLayout(params: {
   if (pip.animationEnabled) {
     const cycle = Math.max(1, Number(pip.cycleDurationSec) || 10);
     const t = Math.max(0, relTimeSec);
-    const phase = 0.5 * (1 - Math.cos((2 * Math.PI * t) / cycle));
+    const cycleProgress = (((t % cycle) + cycle) % cycle) / cycle;
+    // Constant-speed triangle wave: 0 -> 1 (descending) -> 0 (ascending)
+    const phase = 1 - Math.abs(1 - 2 * cycleProgress);
     currentY = effectiveTopY + (effectiveBottomY - effectiveTopY) * phase;
   }
 

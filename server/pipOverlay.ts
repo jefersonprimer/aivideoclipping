@@ -498,8 +498,9 @@ export async function buildFfmpegPipOverlayPlan(params: {
     pipStreamLabel = '[pip_bordered]';
   }
 
+  const cycleStr = Math.max(1, pip.cycleDurationSec).toFixed(2);
   const yExpr = pip.animationEnabled
-    ? `${dims.topYPx}+(${dims.bottomYPx}-${dims.topYPx})*(0.5-0.5*cos(2*PI*t/${Math.max(1, pip.cycleDurationSec).toFixed(2)}))`
+    ? `${dims.topYPx}+(${dims.bottomYPx}-${dims.topYPx})*(1-abs(1-2*mod(max(0,t)/${cycleStr},1)))`
     : String(dims.yPx);
 
   filterChain.push(

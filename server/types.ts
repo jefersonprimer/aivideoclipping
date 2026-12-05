@@ -217,6 +217,40 @@ export interface SmartLayoutAnalysisSummary {
   validationRepairsCount?: number;
 }
 
+export type DynamicLayoutAnimationMode = 'alternating' | 'pulse' | 'smart';
+export type DynamicLayoutAnimationSpeed = 'slow' | 'normal' | 'fast';
+export type DynamicLayoutEasing = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out';
+export type DynamicLayoutInitialDirection = 'content_first' | 'creator_first';
+export type DynamicLayoutArrangement = 'split_swap' | 'floating_focus';
+
+export interface DynamicLayoutElementAnimOverride {
+  enabled?: boolean;
+  stateAScale?: number;
+  stateBScale?: number;
+  highlightShare?: number;
+  borderRadius?: number;
+}
+
+export interface DynamicLayoutAnimationConfig {
+  enabled: boolean;
+  mode: DynamicLayoutAnimationMode;
+  speed: DynamicLayoutAnimationSpeed;
+  transitionDurationSec: number;
+  holdDurationSec: number;
+  zoomIntensity: number;
+  easing: DynamicLayoutEasing;
+  loopInfinite: boolean;
+  repeatCount: number;
+  initialDirection: DynamicLayoutInitialDirection;
+  arrangement?: DynamicLayoutArrangement;
+  borderRadius?: number;
+  cardGapPx?: number;
+  minSwitchIntervalSec?: number;
+  stateACreatorShare?: number;
+  stateBCreatorShare?: number;
+  elements?: Record<string, DynamicLayoutElementAnimOverride>;
+}
+
 export interface SmartLayoutConfig {
   enabled?: boolean;
   preset?: SmartLayoutPreset;
@@ -238,6 +272,7 @@ export interface SmartLayoutConfig {
     person4?: Partial<SmartLayoutRegionAdjustment>;
     content?: Partial<SmartLayoutRegionAdjustment>;
   };
+  dynamicAnimation?: DynamicLayoutAnimationConfig;
   intervals: SmartLayoutInterval[];
   autoDetected: boolean;
   facecamDetected?: boolean;
@@ -1837,6 +1872,7 @@ export interface SplitScreenConfig {
   swapPositions?: boolean;
   autoDetected: boolean;
   detectedAt?: string;
+  dynamicAnimation?: DynamicLayoutAnimationConfig;
 }
 
 export type PipOverlayAspectRatio = 'original' | '16:9' | '9:16' | '1:1' | '4:5';
@@ -1944,6 +1980,26 @@ export interface TimelineMainSourceConfig {
   hasAudio?: boolean;
 }
 
+export interface TimelineMainTransformConfig {
+  scale: number;
+  x: number;
+  y: number;
+  fitMode?: TimelineMediaOverlayFit;
+  borderRadius?: number;
+}
+
+export type TimelineMainBackgroundType = 'none' | 'color' | 'image';
+
+export interface TimelineMainBackgroundConfig {
+  type: TimelineMainBackgroundType;
+  color?: string;
+  imageRelativePath?: string;
+  imageLibraryItemId?: string;
+  originalFilename?: string;
+  fitMode?: TimelineMediaOverlayFit;
+  blur?: number;
+}
+
 export interface TimelineAudioOverlayItem {
   id: string;
   libraryItemId?: string;
@@ -1951,6 +2007,7 @@ export interface TimelineAudioOverlayItem {
   originalFilename: string;
   startSec: number;
   endSec: number;
+  muted?: boolean;
   volume: number;
   durationSec?: number;
 }
@@ -2087,6 +2144,8 @@ export interface Clip {
   pipOverlay?: PipOverlayConfig;
   manualCrop?: MediaCropRect | null;
   mainSource?: TimelineMainSourceConfig | null;
+  mainTransform?: TimelineMainTransformConfig | null;
+  mainBackground?: TimelineMainBackgroundConfig | null;
   mediaOverlays?: TimelineMediaOverlayItem[];
   audioOverlays?: TimelineAudioOverlayItem[];
   mediaSequence?: TimelineMediaSequenceConfig;

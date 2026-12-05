@@ -560,6 +560,8 @@ export const api = {
         pipOverlay?: Partial<PipOverlayConfig> | null;
         manualCrop?: MediaCropRect | null;
         mainSource?: TimelineMainSourceConfig | null;
+        mainTransform?: Clip['mainTransform'];
+        mainBackground?: Clip['mainBackground'];
         mediaOverlays?: TimelineMediaOverlayItem[];
         audioOverlays?: TimelineAudioOverlayItem[];
         mediaSequence?: TimelineMediaSequenceConfig;

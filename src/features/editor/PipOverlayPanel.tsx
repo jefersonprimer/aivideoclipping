@@ -325,7 +325,7 @@ export function PipOverlayPanel({
                 />
               </div>
               <p className="text-[10px] text-zinc-500">
-                Desce do topo até a base e retorna ao topo a cada {value.cycleDurationSec}s.
+                Desce até a base e sobe de volta ao topo na mesma velocidade a cada {value.cycleDurationSec}s.
               </p>
             </div>
 

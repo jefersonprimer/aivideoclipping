@@ -1123,26 +1123,61 @@ export function MediaLibraryPanel({
             </div>
           </div>
 
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px] text-zinc-400">
-              <span>Volume do áudio</span>
-              <span className="font-mono text-zinc-200 tabular-nums">
-                {Math.round(selectedAudioOverlay.volume * 100)}%
+          <div className="space-y-2 border-t border-white/[0.06] pt-2.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                {selectedAudioOverlay.muted ? (
+                  <VolumeX className="h-3.5 w-3.5 text-zinc-400" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                )}
+                Silenciar faixa de áudio
               </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(selectedAudioOverlay.muted)}
+                onClick={() =>
+                  onUpdateAudioOverlay(selectedAudioOverlay.id, {
+                    muted: !selectedAudioOverlay.muted,
+                  })
+                }
+                className={`relative inline-flex h-4.5 w-8 items-center rounded-full transition-colors cursor-pointer ${
+                  selectedAudioOverlay.muted ? 'bg-white' : 'bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 rounded-full transition-transform ${
+                    selectedAudioOverlay.muted
+                      ? 'translate-x-4 bg-zinc-950'
+                      : 'translate-x-1 bg-white'
+                  }`}
+                />
+              </button>
             </div>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={selectedAudioOverlay.volume}
-              onChange={(e) =>
-                onUpdateAudioOverlay(selectedAudioOverlay.id, {
-                  volume: Number(e.target.value),
-                })
-              }
-              className="w-full accent-white"
-            />
+            {!selectedAudioOverlay.muted && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <span>Volume do áudio</span>
+                  <span className="font-mono text-zinc-200 tabular-nums">
+                    {Math.round(selectedAudioOverlay.volume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={selectedAudioOverlay.volume}
+                  onChange={(e) =>
+                    onUpdateAudioOverlay(selectedAudioOverlay.id, {
+                      volume: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-white"
+                />
+              </div>
+            )}
           </div>
         </div>
       )}

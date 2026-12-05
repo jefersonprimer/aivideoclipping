@@ -21,8 +21,14 @@ import type {
   TalkingEditClipMetadata,
   TalkingExportCodec,
   TalkingExportResolution,
+  TimelineMainBackgroundConfig,
+  TimelineMainTransformConfig,
+  TranscriptSegment,
 } from '../types.ts';
-import { computeEvenCropPixels } from '../timelineMedia.ts';
+import {
+  buildMainCanvasTransformAndBackgroundPlan,
+  computeEvenCropPixels,
+} from '../timelineMedia.ts';
 import {
   buildAutoSfxFilterGraph,
   resolveEffectiveAutoSfxEvents,
@@ -54,6 +60,7 @@ import {
 } from '../autozoom/AutoZoomRenderer.ts';
 import { buildAutoTransitionsVideoFilters } from '../autotransitions/AutoTransitionsRenderer.ts';
 import { buildAutoColorVideoFilters } from '../autocolor/AutoColorRenderer.ts';
+import { buildDynamicAnimatedLayoutGraph } from '../smartlayout/DynamicAnimationFfmpeg.ts';
 import { buildSmartLayoutFilterGraph } from '../smartlayout/SmartLayoutRenderer.ts';
 import { buildVideoEnhancementFilters } from './VideoEnhancementService.ts';
 
@@ -118,6 +125,10 @@ export interface RenderTalkingClipParams {
   enhancedAudioPath?: string;
   emojiOverlays?: EmojiOverlayPlacement[];
   manualCrop?: MediaCropRect | null;
+  mainTransform?: TimelineMainTransformConfig | null;
+  mainBackground?: TimelineMainBackgroundConfig | null;
+  srcFps?: number;
+  transcriptSegments?: TranscriptSegment[];
 }
 
 function buildFramingBaseFilter(params: {
@@ -133,7 +144,9 @@ function buildFramingBaseFilter(params: {
   splitScreen?: SplitScreenConfig;
   smartLayout?: SmartLayoutConfig;
   manualCrop?: MediaCropRect | null;
-}): string[] {
+  mainTransform?: TimelineMainTransformConfig | null;
+  mainBackground?: TimelineMainBackgroundConfig | null;
+}): { filters: string[]; mediaAspectRatio: number } {
   const {
     inLabel,
     outLabel,
@@ -147,7 +160,22 @@ function buildFramingBaseFilter(params: {
     splitScreen,
     smartLayout,
     manualCrop,
+    mainTransform,
+    mainBackground,
   } = params;
+
+  const targetRatio = outW / outH;
+  const hasCustomMainBg = Boolean(
+    mainBackground &&
+      (mainBackground.type === 'color' || mainBackground.type === 'image')
+  );
+  const hasMainTransform = Boolean(
+    mainTransform &&
+      (mainTransform.scale < 0.995 ||
+        mainTransform.fitMode === 'contain' ||
+        (mainTransform.borderRadius ?? 0) > 0)
+  );
+  const wantsContain = mainTransform?.fitMode === 'contain';
 
   if (framingMode === 'split_screen' && aspectRatio === '9:16') {
     const cfg = splitScreen ?? createDefaultSplitScreenConfig();
@@ -156,34 +184,59 @@ function buildFramingBaseFilter(params: {
     const topPlan = computePersonCropPlan(topP, srcWidth, srcHeight);
     const botPlan = computePersonCropPlan(botP, srcWidth, srcHeight);
     const halfH = Math.round(outH / 2 / 2) * 2;
-    return [
-      `${inLabel}split=2[ts_top][ts_bot]`,
-      `[ts_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=${outW}:${halfH}:flags=lanczos,setsar=1[vtop]`,
-      `[ts_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=${outW}:${outH - halfH}:flags=lanczos,setsar=1[vbot]`,
-      `[vtop][vbot]vstack=inputs=2,setsar=1${outLabel}`,
-    ];
+    return {
+      mediaAspectRatio: targetRatio,
+      filters: [
+        `${inLabel}split=2[ts_top][ts_bot]`,
+        `[ts_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=${outW}:${halfH}:flags=lanczos,setsar=1[vtop]`,
+        `[ts_bot]crop=w=${botPlan.cropW}:h=${botPlan.cropH}:x='${botPlan.xExpr}':y='${botPlan.yExpr}',scale=${outW}:${outH - halfH}:flags=lanczos,setsar=1[vbot]`,
+        `[vtop][vbot]vstack=inputs=2,setsar=1${outLabel}`,
+      ],
+    };
   }
 
   if (manualCrop && framingMode !== 'smart_layout') {
     const { cropW, cropH, cropX, cropY } = computeEvenCropPixels(manualCrop, srcWidth, srcHeight);
     const mcRatio = cropW / Math.max(1, cropH);
-    const targetRatio = outW / outH;
+    const ratioMatches = Math.abs(mcRatio - targetRatio) < 0.025;
+    if (wantsContain || (manualCrop.fitMode !== 'cover' && !ratioMatches && (hasCustomMainBg || hasMainTransform))) {
+      return {
+        mediaAspectRatio: mcRatio,
+        filters: [`${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},setsar=1${outLabel}`],
+      };
+    }
     if (manualCrop.fitMode === 'cover') {
-      return [
-        `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${outLabel}`,
-      ];
+      return {
+        mediaAspectRatio: targetRatio,
+        filters: [
+          `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${outLabel}`,
+        ],
+      };
     }
-    if (Math.abs(mcRatio - targetRatio) < 0.025) {
-      return [
-        `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
-      ];
+    if (ratioMatches) {
+      return {
+        mediaAspectRatio: targetRatio,
+        filters: [
+          `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
+        ],
+      };
     }
-    return [
-      `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},split=2[tcrop_bg_src][tcrop_fg_src]`,
-      `[tcrop_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.2,setsar=1[tcrop_bg]`,
-      `[tcrop_fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[tcrop_fg]`,
-      `[tcrop_bg][tcrop_fg]overlay=(W-w)/2:(H-h)/2,setsar=1${outLabel}`,
-    ];
+    return {
+      mediaAspectRatio: targetRatio,
+      filters: [
+        `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},split=2[tcrop_bg_src][tcrop_fg_src]`,
+        `[tcrop_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.2,setsar=1[tcrop_bg]`,
+        `[tcrop_fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[tcrop_fg]`,
+        `[tcrop_bg][tcrop_fg]overlay=(W-w)/2:(H-h)/2,setsar=1${outLabel}`,
+      ],
+    };
+  }
+
+  if (wantsContain) {
+    return {
+      mediaAspectRatio: srcWidth / Math.max(1, srcHeight),
+      filters: [`${inLabel}setsar=1${outLabel}`],
+    };
   }
 
   let effectiveOffsetX = cropOffsetX;
@@ -194,7 +247,6 @@ function buildFramingBaseFilter(params: {
     }
   }
 
-  const targetRatio = outW / outH;
   const srcRatio = srcWidth / Math.max(1, srcHeight);
   let cropW: number;
   let cropH: number;
@@ -222,9 +274,12 @@ function buildFramingBaseFilter(params: {
     cropY = Math.max(0, Math.round((srcHeight - cropH) / 4) * 2);
   }
 
-  return [
-    `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
-  ];
+  return {
+    mediaAspectRatio: targetRatio,
+    filters: [
+      `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
+    ],
+  };
 }
 
 /**
@@ -410,6 +465,9 @@ export async function renderTalkingEditVideo(
   }
 
   // 2. Smart Layout / Aspect Ratio framing -> [vframed]
+  let mainContentAspectRatio = outW / Math.max(1, outH);
+  const mainCacheDir = path.join(path.dirname(outClipPath), '.main_cache');
+  const dynCleanupPaths: string[] = [];
   if (framingMode === 'smart_layout' && smartLayout?.enabled !== false && smartLayout?.intervals?.length) {
     const graph = buildSmartLayoutFilterGraph({
       config: { ...smartLayout, targetAspectRatio: aspectRatio },
@@ -422,34 +480,97 @@ export async function renderTalkingEditVideo(
       cutPlanApplied: true,
       keptIntervals,
       mapTime: mapSourceTimeToEditedTime,
+      fps: params.srcFps,
+      firstInputIndex: nextInputIdx,
+      cacheDir: mainCacheDir,
+      workDir: path.dirname(outClipPath),
+      transcriptSegments: params.transcriptSegments,
+      clipStartSec: startTime,
     });
+    if (graph.extraInputArgs?.length) {
+      inputArgs.push(...graph.extraInputArgs);
+      nextInputIdx += graph.extraInputCount ?? 0;
+    }
+    if (graph.cleanupPaths?.length) {
+      dynCleanupPaths.push(...graph.cleanupPaths);
+    }
     filters.push(...graph.filters);
     if (graph.outWidth !== outW || graph.outHeight !== outH) {
       filters.push(`${graph.outLabel}scale=${outW}:${outH}:flags=lanczos,setsar=1[vframed]`);
     } else {
       filters.push(`${graph.outLabel}null[vframed]`);
     }
+  } else if (framingMode === 'split_screen' && splitScreen?.dynamicAnimation?.enabled) {
+    const dynGraph = buildDynamicAnimatedLayoutGraph({
+      mode: 'split_screen',
+      animationConfig: splitScreen.dynamicAnimation,
+      splitScreen,
+      vSourceLabel: '[vcut]',
+      cutPlanFilters: [],
+      srcWidth,
+      srcHeight,
+      effectiveDuration: editedDuration,
+      fps: params.srcFps,
+      firstInputIndex: nextInputIdx,
+      cacheDir: mainCacheDir,
+      workDir: path.dirname(outClipPath),
+      transcriptSegments: params.transcriptSegments,
+      clipStartSec: startTime,
+    });
+    if (dynGraph.extraInputArgs.length) {
+      inputArgs.push(...dynGraph.extraInputArgs);
+      nextInputIdx += dynGraph.extraInputCount;
+    }
+    dynCleanupPaths.push(...dynGraph.cleanupPaths);
+    filters.push(...dynGraph.filters);
+    if (dynGraph.outWidth !== outW || dynGraph.outHeight !== outH) {
+      filters.push(`${dynGraph.outLabel}scale=${outW}:${outH}:flags=lanczos,setsar=1[vframed]`);
+    } else {
+      filters.push(`${dynGraph.outLabel}null[vframed]`);
+    }
   } else {
-    filters.push(
-      ...buildFramingBaseFilter({
-        inLabel: '[vcut]',
-        outLabel: '[vframed]',
-        outW,
-        outH,
-        srcWidth,
-        srcHeight,
-        aspectRatio,
-        framingMode,
-        cropOffsetX,
-        splitScreen,
-        smartLayout,
-        manualCrop: params.manualCrop,
-      })
-    );
+    const basePlan = buildFramingBaseFilter({
+      inLabel: '[vcut]',
+      outLabel: '[vframed]',
+      outW,
+      outH,
+      srcWidth,
+      srcHeight,
+      aspectRatio,
+      framingMode,
+      cropOffsetX,
+      splitScreen,
+      smartLayout,
+      manualCrop: params.manualCrop,
+      mainTransform: params.mainTransform,
+      mainBackground: params.mainBackground,
+    });
+    filters.push(...basePlan.filters);
+    mainContentAspectRatio = basePlan.mediaAspectRatio;
+  }
+
+  // 2b. Optional Main Resize + Background composition
+  let currentVLabel = '[vframed]';
+  const mainCanvasPlan = await buildMainCanvasTransformAndBackgroundPlan({
+    inVideoLabel: '[vframed]',
+    outVideoLabel: '[vframed_main]',
+    outW,
+    outH,
+    durationSec: editedDuration,
+    mainTransform: params.mainTransform,
+    mainBackground: params.mainBackground,
+    cacheDir: mainCacheDir,
+    firstInputIndex: nextInputIdx,
+    mediaAspectRatio: mainContentAspectRatio,
+  });
+  if (mainCanvasPlan.applied) {
+    inputArgs.push(...mainCanvasPlan.inputArgs);
+    filters.push(...mainCanvasPlan.filterChain);
+    nextInputIdx += mainCanvasPlan.inputCount;
+    currentVLabel = mainCanvasPlan.outLabel;
   }
 
   // 3. Auto Zoom (or legacy Talking Smart Zoom) centered around detected face/speaker -> [vzoom]
-  let currentVLabel = '[vframed]';
   const hasExplicitAutoZoom = resolveEffectiveAutoZoomKeyframes(params.autoZoom).length > 0;
   if (hasExplicitAutoZoom) {
     const azPlan = buildAutoZoomVideoFilters({
@@ -679,7 +800,13 @@ export async function renderTalkingEditVideo(
     outClipPath,
   ];
 
-  await execFileAsync(FFMPEG_PATH, ffmpegArgs, { maxBuffer: 1024 * 1024 * 32 });
+  try {
+    await execFileAsync(FFMPEG_PATH, ffmpegArgs, { maxBuffer: 1024 * 1024 * 32 });
+  } finally {
+    for (const cp of dynCleanupPaths) {
+      await fs.promises.rm(cp, { force: true }).catch(() => undefined);
+    }
+  }
 
   if (!fs.existsSync(outClipPath) || fs.statSync(outClipPath).size < 1024) {
     throw new Error('FFmpeg produziu um arquivo MP4 vazio na renderização Auto-Edit.');

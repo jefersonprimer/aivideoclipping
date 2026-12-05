@@ -30,6 +30,15 @@ export interface CompositionCell {
   crop: CoverCropRect;
 }
 
+export interface CompositionCellSpec {
+  id: CompositionCell['id'];
+  label: string;
+  roi: Partial<SmartLayoutRegionAdjustment>;
+  keepWithinRoi: boolean;
+  fitContain?: boolean;
+  fixedCrop?: CoverCropRect;
+}
+
 export interface CompositionLayoutFrame {
   canvasWidth: number;
   canvasHeight: number;
@@ -37,6 +46,11 @@ export interface CompositionLayoutFrame {
   topHeight: number;
   bottomHeight: number;
   cells: CompositionCell[];
+}
+
+export interface CompositionLayoutWithSpecs {
+  frame: CompositionLayoutFrame;
+  cellSpecs: CompositionCellSpec[];
 }
 
 export function getCanvasDimensionsForAspect(aspectRatio?: AspectRatio): {
@@ -400,6 +414,28 @@ function computeNonOverlappingParticipantBounds(
  * Shared by both FFmpeg export and React live video preview so preview == export 1:1.
  */
 export function resolveIntervalCompositionGeometry(params: {
+  config: SmartLayoutConfig;
+  interval: SmartLayoutInterval;
+  srcWidth: number;
+  srcHeight: number;
+  roundToEven?: boolean;
+}): CompositionLayoutFrame {
+  return resolveIntervalCompositionWithSpecs(params).frame;
+}
+
+export function resolveIntervalCompositionWithSpecs(params: {
+  config: SmartLayoutConfig;
+  interval: SmartLayoutInterval;
+  srcWidth: number;
+  srcHeight: number;
+  roundToEven?: boolean;
+}): CompositionLayoutWithSpecs {
+  const frame = resolveIntervalCompositionGeometryInternal(params);
+  const specs = extractCellSpecsFromResolved(params, frame);
+  return { frame, cellSpecs: specs };
+}
+
+function resolveIntervalCompositionGeometryInternal(params: {
   config: SmartLayoutConfig;
   interval: SmartLayoutInterval;
   srcWidth: number;
@@ -1427,4 +1463,209 @@ export function resolveIntervalCompositionGeometry(params: {
       },
     ],
   };
+}
+
+function extractCellSpecsFromResolved(
+  params: {
+    config: SmartLayoutConfig;
+    interval: SmartLayoutInterval;
+    srcWidth: number;
+    srcHeight: number;
+    roundToEven?: boolean;
+  },
+  frame: CompositionLayoutFrame
+): CompositionCellSpec[] {
+  const { config, interval } = params;
+  const mode = frame.layoutMode;
+
+  const p1Cam = interval.regions?.person1;
+  const p1FaceInsideCam =
+    Boolean(p1Cam) &&
+    typeof p1Cam?.faceCx === 'number' &&
+    typeof p1Cam?.faceCy === 'number' &&
+    p1Cam.faceCx >= config.camera.x &&
+    p1Cam.faceCx <= config.camera.x + config.camera.width &&
+    p1Cam.faceCy >= config.camera.y &&
+    p1Cam.faceCy <= config.camera.y + config.camera.height;
+  const useIntervalFaceForCam = config.autoDetected !== false && p1FaceInsideCam;
+
+  const defaultCam: SmartLayoutRegionAdjustment = {
+    x: config.camera.x,
+    y: config.camera.y,
+    width: config.camera.width,
+    height: config.camera.height,
+    ...(useIntervalFaceForCam && p1Cam
+      ? {
+          faceCx: p1Cam.faceCx,
+          faceCy: p1Cam.faceCy,
+          faceHeight: p1Cam.faceHeight ?? config.camera.height * 0.44,
+        }
+      : {}),
+    zoom: p1Cam?.zoom ?? 1,
+    offsetX: p1Cam?.offsetX ?? 0,
+    offsetY: p1Cam?.offsetY ?? 0,
+  };
+  const webcamRoi = mergeOverride(defaultCam, config.manualOverrides?.webcam);
+
+  let person1Roi = mergeOverride(
+    interval.regions?.person1 ?? {
+      x: 0.05,
+      y: 0.05,
+      width: 0.42,
+      height: 0.9,
+      faceCx: interval.focus?.x ?? 0.28,
+      faceCy: interval.focus?.y ?? 0.42,
+      faceHeight: 0.24,
+      zoom: 1,
+    },
+    config.manualOverrides?.person1
+  );
+  let person2Roi = mergeOverride(
+    interval.regions?.person2 ?? {
+      x: 0.53,
+      y: 0.05,
+      width: 0.42,
+      height: 0.9,
+      faceCx: 0.72,
+      faceCy: 0.42,
+      faceHeight: 0.24,
+      zoom: 1,
+    },
+    config.manualOverrides?.person2
+  );
+  let person3Roi = mergeOverride(
+    interval.regions?.person3 ?? {
+      x: 0.05,
+      y: 0.5,
+      width: 0.42,
+      height: 0.45,
+      faceCx: 0.28,
+      faceCy: 0.7,
+      faceHeight: 0.2,
+      zoom: 1,
+    },
+    config.manualOverrides?.person3
+  );
+  let person4Roi = mergeOverride(
+    interval.regions?.person4 ?? {
+      x: 0.53,
+      y: 0.5,
+      width: 0.42,
+      height: 0.45,
+      faceCx: 0.72,
+      faceCy: 0.7,
+      faceHeight: 0.2,
+      zoom: 1,
+    },
+    config.manualOverrides?.person4
+  );
+
+  if (mode === 'four_speakers') {
+    [person1Roi, person2Roi, person3Roi, person4Roi] = computeNonOverlappingParticipantBounds([
+      person1Roi,
+      person2Roi,
+      person3Roi,
+      person4Roi,
+    ]);
+  } else if (mode === 'three_speakers') {
+    [person1Roi, person2Roi, person3Roi] = computeNonOverlappingParticipantBounds([
+      person1Roi,
+      person2Roi,
+      person3Roi,
+    ]);
+  } else if (mode === 'two_speakers' || mode === 'two_speakers_content') {
+    [person1Roi, person2Roi] = computeNonOverlappingParticipantBounds([person1Roi, person2Roi]);
+  }
+
+  const contentFocusX = interval.focus?.x ?? 0.5;
+  const contentFocusY = interval.focus?.y ?? 0.5;
+  const contentRoi = mergeOverride(
+    interval.regions?.contentRegion ?? {
+      x: clamp(contentFocusX - 0.32, 0, 0.36),
+      y: clamp(contentFocusY - 0.44, 0, 0.12),
+      width: interval.focus?.width ?? 0.64,
+      height: interval.focus?.height ?? 0.88,
+      zoom: 1,
+    },
+    config.manualOverrides?.content
+  );
+
+  const hasCompactPipPerson1 = Boolean(
+    interval.regions?.person1 && person1Roi.width <= 0.42 && person1Roi.height <= 0.48
+  );
+  const isPipWebcamSpeaker = Boolean(
+    (config.facecamDetected &&
+      (config.autoDetected === false || p1FaceInsideCam || hasCompactPipPerson1)) ||
+      (interval.contentFitContain && hasCompactPipPerson1)
+  );
+  const useGlobalWebcamForSpeaker = Boolean(
+    config.facecamDetected &&
+      (config.autoDetected === false ||
+        config.manualOverrides?.webcam ||
+        p1FaceInsideCam ||
+        !hasCompactPipPerson1)
+  );
+  const speakerTopRoi = isPipWebcamSpeaker
+    ? useGlobalWebcamForSpeaker
+      ? config.autoDetected === false || config.manualOverrides?.webcam
+        ? webcamRoi
+        : mergeOverride(webcamRoi, config.manualOverrides?.person1)
+      : mergeOverride(person1Roi, config.manualOverrides?.webcam)
+    : person1Roi;
+
+  const wideMidX = clamp(((person1Roi.faceCx ?? 0.3) + (person2Roi.faceCx ?? 0.7)) / 2, 0.25, 0.75);
+
+  return frame.cells.map((cell, idx) => {
+    let roi: Partial<SmartLayoutRegionAdjustment> = contentRoi;
+    let keepWithinRoi = false;
+
+    if (cell.id === 'webcam') {
+      roi = webcamRoi;
+      keepWithinRoi = mode === 'camera_full' ? config.facecamDetected !== false : true;
+    } else if (cell.id === 'person1') {
+      if (mode === 'speaker_content') {
+        roi = speakerTopRoi;
+        keepWithinRoi = isPipWebcamSpeaker;
+      } else if (mode === 'single_speaker' && !interval.regions?.person1) {
+        roi = mergeOverride(
+          {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            faceCx: interval.focus?.x ?? 0.5,
+            faceCy: interval.focus?.y ?? 0.42,
+            faceHeight: 0.24,
+            zoom: 1,
+          },
+          config.manualOverrides?.person1
+        );
+      } else {
+        roi = person1Roi;
+      }
+    } else if (cell.id === 'person2') {
+      roi = person2Roi;
+    } else if (cell.id === 'person3') {
+      roi = person3Roi;
+    } else if (cell.id === 'person4') {
+      roi = person4Roi;
+    } else if (cell.id === 'wide') {
+      roi = {
+        x: clamp(wideMidX - 0.45, 0, 0.1),
+        y: 0.05,
+        width: 0.9,
+        height: 0.9,
+      };
+    } else if (idx === 0 && mode === 'single_speaker') {
+      roi = person1Roi;
+    }
+
+    return {
+      id: cell.id,
+      label: cell.label,
+      roi,
+      keepWithinRoi,
+      ...(cell.fitContain ? { fitContain: true, fixedCrop: cell.crop } : {}),
+    };
+  });
 }

@@ -1,15 +1,20 @@
+import os from 'os';
 import {
   clamp,
   resolveIntervalCompositionGeometry,
 } from '../../src/lib/smartLayoutGeometry.ts';
 import type { KeptIntervalMap } from '../talking/SmartCutEngine.ts';
-import type { SmartLayoutConfig, SmartLayoutInterval } from '../types.ts';
+import type { SmartLayoutConfig, SmartLayoutInterval, TranscriptSegment } from '../types.ts';
+import { buildDynamicAnimatedLayoutGraph } from './DynamicAnimationFfmpeg.ts';
 
 export interface SmartLayoutFilterGraphResult {
   filters: string[];
   outLabel: string;
   outWidth: number;
   outHeight: number;
+  extraInputArgs?: string[];
+  extraInputCount?: number;
+  cleanupPaths?: string[];
 }
 
 function mapIntervalsForCutPlan(params: {
@@ -59,7 +64,8 @@ function mapIntervalsForCutPlan(params: {
 
 /**
  * Builds the complete FFmpeg filter_complex graph for AI Smart Layout (all 6+ composition modes),
- * including aspect-matched cover crops, horizontal/vertical multi-panel stacking, and smooth xfade transitions.
+ * including aspect-matched cover crops, horizontal/vertical multi-panel stacking, smooth xfade transitions,
+ * and optional Dynamic Layout Animation container interpolation.
  */
 export function buildSmartLayoutFilterGraph(params: {
   config: SmartLayoutConfig;
@@ -72,6 +78,12 @@ export function buildSmartLayoutFilterGraph(params: {
   cutPlanApplied: boolean;
   keptIntervals: KeptIntervalMap[];
   mapTime: (t: number, kept: KeptIntervalMap[]) => number;
+  fps?: number;
+  firstInputIndex?: number;
+  cacheDir?: string;
+  workDir?: string;
+  transcriptSegments?: TranscriptSegment[];
+  clipStartSec?: number;
 }): SmartLayoutFilterGraphResult {
   const {
     config,
@@ -84,6 +96,12 @@ export function buildSmartLayoutFilterGraph(params: {
     cutPlanApplied,
     keptIntervals,
     mapTime,
+    fps,
+    firstInputIndex = 1,
+    cacheDir,
+    workDir,
+    transcriptSegments,
+    clipStartSec = 0,
   } = params;
 
   if (!config?.intervals?.length) {
@@ -101,6 +119,37 @@ export function buildSmartLayoutFilterGraph(params: {
 
   if (!scenes.length) {
     throw new Error('A timeline do Smart Layout está vazia.');
+  }
+
+  if (config.dynamicAnimation?.enabled) {
+    const resolvedWorkDir = workDir ?? os.tmpdir();
+    const resolvedCacheDir = cacheDir ?? resolvedWorkDir;
+    const dynGraph = buildDynamicAnimatedLayoutGraph({
+      mode: 'smart_layout',
+      animationConfig: config.dynamicAnimation,
+      smartLayout: config,
+      scenes,
+      vSourceLabel,
+      cutPlanFilters,
+      srcWidth,
+      srcHeight,
+      effectiveDuration,
+      fps,
+      firstInputIndex,
+      cacheDir: resolvedCacheDir,
+      workDir: resolvedWorkDir,
+      transcriptSegments,
+      clipStartSec,
+    });
+    return {
+      filters: dynGraph.filters,
+      outLabel: dynGraph.outLabel,
+      outWidth: dynGraph.outWidth,
+      outHeight: dynGraph.outHeight,
+      extraInputArgs: dynGraph.extraInputArgs,
+      extraInputCount: dynGraph.extraInputCount,
+      cleanupPaths: dynGraph.cleanupPaths,
+    };
   }
 
   const geometries = scenes.map((scene) =>

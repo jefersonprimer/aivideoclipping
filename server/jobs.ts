@@ -1378,7 +1378,7 @@ async function resolveEffectiveClipMainMedia(
       endTime: clip.endTime,
       width: media.width,
       height: media.height,
-      hasAudio: media.hasAudio,
+      hasAudio: swapped?.muted ? false : media.hasAudio,
       isSwapped: false,
       selectedAiLayoutOverride: clip.selectedAiLayout,
     };
@@ -1847,6 +1847,10 @@ export async function renderClipAsset(
         enhancedAudioPath,
         emojiOverlays,
         manualCrop: clip.manualCrop,
+        mainTransform: clip.mainTransform,
+        mainBackground: clip.mainBackground,
+        srcFps: media.fps,
+        transcriptSegments: activeTranscript?.segments ?? renderSegments,
       });
 
       let finalDurationSec = renderRes.editedDurationSec;
@@ -1962,8 +1966,12 @@ export async function renderClipAsset(
       emojiOverlays,
       pipOverlay: clip.pipOverlay,
       manualCrop: clip.manualCrop,
+      mainTransform: clip.mainTransform,
+      mainBackground: clip.mainBackground,
       pipVideoPath,
       pipOverlayCacheDir,
+      srcFps: media.fps,
+      transcriptSegments: activeTranscript?.segments ?? renderSegments,
     });
 
     let finalDurationSec = scRemap.editedDuration;
@@ -2179,6 +2187,10 @@ export async function renderLocalizedClipVariant(params: {
       enhancedAudioPath,
       emojiOverlays,
       manualCrop: clip.manualCrop,
+      mainTransform: clip.mainTransform,
+      mainBackground: clip.mainBackground,
+      srcFps: media.fps,
+      transcriptSegments: transcript?.segments ?? renderSegments,
     });
     return outAbsPath;
   }
@@ -2263,8 +2275,12 @@ export async function renderLocalizedClipVariant(params: {
     emojiOverlays,
     pipOverlay: clip.pipOverlay,
     manualCrop: clip.manualCrop,
+    mainTransform: clip.mainTransform,
+    mainBackground: clip.mainBackground,
     pipVideoPath,
     pipOverlayCacheDir,
+    srcFps: media.fps,
+    transcriptSegments: transcript?.segments ?? renderSegments,
   });
 
   if (clipHasTimelineMedia(clip)) {

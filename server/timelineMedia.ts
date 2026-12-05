@@ -16,7 +16,9 @@ import type {
   PipOverlayAspectRatio,
   TimelineAudioOverlayItem,
   TimelineLayerFramingMode,
+  TimelineMainBackgroundConfig,
   TimelineMainSourceConfig,
+  TimelineMainTransformConfig,
   TimelineMediaOverlayFit,
   TimelineMediaOverlayItem,
   TimelineMediaSequenceConfig,
@@ -289,6 +291,250 @@ export function sanitizeMainSource(
   };
 }
 
+export function sanitizeMainTransform(
+  raw: unknown
+): TimelineMainTransformConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<TimelineMainTransformConfig>;
+  const scale = Number(clamp(Number(obj.scale ?? 1), 0.2, 1, 1).toFixed(3));
+  const fitMode: TimelineMediaOverlayFit =
+    obj.fitMode === 'contain' ? 'contain' : 'cover';
+  const borderRadius = Math.round(
+    clamp(Number(obj.borderRadius ?? 0), 0, 48, 0)
+  );
+  const rawX = Number(obj.x ?? (1 - scale) / 2);
+  const rawY = Number(obj.y ?? (1 - scale) / 2);
+  const x = Number(clamp(rawX, 0, 0.85, 0).toFixed(3));
+  const y = Number(clamp(rawY, 0, 0.85, 0).toFixed(3));
+
+  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0) {
+    return undefined;
+  }
+
+  return {
+    scale,
+    x,
+    y,
+    fitMode,
+    borderRadius,
+  };
+}
+
+function sanitizeHexColor(raw: unknown, fallback = '#09090B'): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return fallback;
+}
+
+export function sanitizeMainBackground(
+  raw: unknown,
+  projectId: string
+): TimelineMainBackgroundConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<TimelineMainBackgroundConfig>;
+  if (obj.type === 'color') {
+    return {
+      type: 'color',
+      color: sanitizeHexColor(obj.color, '#09090B'),
+    };
+  }
+  if (obj.type === 'image') {
+    const cleanRel = sanitizeAllowedClipAssetPath(obj.imageRelativePath, projectId);
+    if (!cleanRel) return undefined;
+    return {
+      type: 'image',
+      imageRelativePath: cleanRel,
+      imageLibraryItemId:
+        typeof obj.imageLibraryItemId === 'string' && obj.imageLibraryItemId.trim()
+          ? obj.imageLibraryItemId.trim().slice(0, 64)
+          : undefined,
+      originalFilename:
+        typeof obj.originalFilename === 'string' && obj.originalFilename.trim()
+          ? obj.originalFilename.trim().slice(0, 140)
+          : path.basename(cleanRel),
+      fitMode: obj.fitMode === 'contain' ? 'contain' : 'cover',
+      blur: Math.round(clamp(Number(obj.blur ?? 0), 0, 20, 0)),
+    };
+  }
+  return undefined;
+}
+
+export interface MainCanvasTransformPlan {
+  applied: boolean;
+  inputArgs: string[];
+  inputCount: number;
+  filterChain: string[];
+  outLabel: string;
+}
+
+export async function buildMainCanvasTransformAndBackgroundPlan(params: {
+  inVideoLabel: string;
+  outVideoLabel: string;
+  outW: number;
+  outH: number;
+  durationSec: number;
+  mainTransform?: TimelineMainTransformConfig | null;
+  mainBackground?: TimelineMainBackgroundConfig | null;
+  cacheDir: string;
+  firstInputIndex: number;
+  mediaAspectRatio?: number;
+}): Promise<MainCanvasTransformPlan> {
+  const {
+    inVideoLabel,
+    outVideoLabel,
+    outW,
+    outH,
+    durationSec,
+    mainTransform,
+    mainBackground,
+    cacheDir,
+    firstInputIndex,
+    mediaAspectRatio,
+  } = params;
+
+  const scale = clamp(Number(mainTransform?.scale ?? 1), 0.2, 1, 1);
+  const fitMode: TimelineMediaOverlayFit =
+    mainTransform?.fitMode === 'contain' ? 'contain' : 'cover';
+  const borderRadius = Math.round(
+    clamp(Number(mainTransform?.borderRadius ?? 0), 0, 48, 0)
+  );
+  const hasCustomBg = Boolean(
+    mainBackground &&
+      (mainBackground.type === 'color' ||
+        (mainBackground.type === 'image' &&
+          mainBackground.imageRelativePath &&
+          storage.fileExists(mainBackground.imageRelativePath)))
+  );
+
+  const isIdentity =
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    !hasCustomBg;
+
+  if (isIdentity) {
+    return {
+      applied: false,
+      inputArgs: [],
+      inputCount: 0,
+      filterChain: [],
+      outLabel: inVideoLabel,
+    };
+  }
+
+  const canvasRatio = outW / Math.max(1, outH);
+  let widthNorm = scale;
+  let heightNorm = scale;
+  if (
+    fitMode === 'contain' &&
+    typeof mediaAspectRatio === 'number' &&
+    Number.isFinite(mediaAspectRatio) &&
+    mediaAspectRatio > 0.1
+  ) {
+    if (mediaAspectRatio >= canvasRatio) {
+      widthNorm = scale;
+      heightNorm = Math.min(scale, Math.max(0.05, scale * (canvasRatio / mediaAspectRatio)));
+    } else {
+      heightNorm = scale;
+      widthNorm = Math.min(scale, Math.max(0.05, scale * (mediaAspectRatio / canvasRatio)));
+    }
+  }
+
+  const maxX = Math.max(0, 1 - widthNorm);
+  const maxY = Math.max(0, 1 - heightNorm);
+  const normX = clamp(Number(mainTransform?.x ?? maxX / 2), 0, maxX, maxX / 2);
+  const normY = clamp(Number(mainTransform?.y ?? maxY / 2), 0, maxY, maxY / 2);
+
+  const boxW = Math.max(16, Math.min(outW, Math.round((outW * widthNorm) / 2) * 2));
+  const boxH = Math.max(16, Math.min(outH, Math.round((outH * heightNorm) / 2) * 2));
+  const xPx = Math.max(0, Math.min(outW - boxW, Math.round(outW * normX)));
+  const yPx = Math.max(0, Math.min(outH - boxH, Math.round(outH * normY)));
+
+  const safeDur = Math.max(0.5, durationSec).toFixed(3);
+  const inputArgs: string[] = [];
+  const filterChain: string[] = [];
+  let curIdx = firstInputIndex;
+
+  if (
+    mainBackground?.type === 'image' &&
+    mainBackground.imageRelativePath &&
+    storage.fileExists(mainBackground.imageRelativePath)
+  ) {
+    const bgAbs = storage.getFilePath(mainBackground.imageRelativePath);
+    const bgIdx = curIdx++;
+    inputArgs.push('-loop', '1', '-t', safeDur, '-i', bgAbs);
+    const blur = Math.round(clamp(Number(mainBackground.blur ?? 0), 0, 20, 0));
+    const blurStr = blur > 0 ? `,gblur=sigma=${blur}` : '';
+    if (mainBackground.fitMode === 'contain') {
+      filterChain.push(
+        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1${blurStr},format=yuv420p[vmain_bg]`
+      );
+    } else {
+      filterChain.push(
+        `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${blurStr},format=yuv420p[vmain_bg]`
+      );
+    }
+  } else {
+    const cleanHex = sanitizeHexColor(
+      mainBackground?.type === 'color' ? mainBackground.color : '#000000',
+      '#000000'
+    ).slice(1);
+    const bgIdx = curIdx++;
+    inputArgs.push(
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=0x${cleanHex}:s=${outW}x${outH}:r=30:d=${safeDur}`
+    );
+    filterChain.push(`[${bgIdx}:v]setsar=1,format=yuv420p[vmain_bg]`);
+  }
+
+  const fgScaleLabel = '[vmain_fg_s]';
+  filterChain.push(
+    `${inVideoLabel}scale=${boxW}:${boxH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${boxW}:${boxH},setsar=1,format=rgba${fgScaleLabel}`
+  );
+
+  let readyFgLabel = fgScaleLabel;
+  const maxRadius = Math.floor(Math.min(boxW, boxH) / 2);
+  const scaledRadiusPx = Math.min(
+    maxRadius,
+    Math.round(borderRadius * (Math.min(outW, outH) / 640))
+  );
+  if (scaledRadiusPx > 0) {
+    const { maskPngPath } = await ensurePipOverlayPngAssets({
+      cacheDir,
+      width: boxW,
+      height: boxH,
+      radiusPx: scaledRadiusPx,
+      borderPx: 0,
+      borderColor: '#FFFFFF',
+      opacity: 1,
+    });
+    if (maskPngPath) {
+      const maskIdx = curIdx++;
+      inputArgs.push('-i', maskPngPath);
+      filterChain.push(`[${maskIdx}:v]format=gray[vmain_mask]`);
+      filterChain.push(`${readyFgLabel}[vmain_mask]alphamerge[vmain_masked]`);
+      readyFgLabel = '[vmain_masked]';
+    }
+  }
+
+  filterChain.push(
+    `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+  );
+
+  return {
+    applied: true,
+    inputArgs,
+    inputCount: curIdx - firstInputIndex,
+    filterChain,
+    outLabel: outVideoLabel,
+  };
+}
+
 export function sanitizeMediaOverlays(
   rawList: unknown,
   projectId: string,
@@ -400,6 +646,7 @@ export function sanitizeAudioOverlays(
       originalFilename: String(item.originalFilename || path.basename(cleanRel)).slice(0, 140),
       startSec,
       endSec,
+      muted: Boolean(item.muted),
       volume: Number(clamp(Number(item.volume ?? 0.75), 0, 1, 0.75).toFixed(2)),
       durationSec:
         typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
@@ -530,7 +777,7 @@ export async function applyTimelineMediaComposition(params: {
     mainProbe.hasAudio ||
     hasAnySequenceAudio ||
     hasAnyVideoOverlayAudio ||
-    audioItems.length > 0;
+    audioItems.some((ao) => !ao.muted);
 
   const inputArgs: string[] = ['-y'];
   const filters: string[] = [];
@@ -871,6 +1118,7 @@ export async function applyTimelineMediaComposition(params: {
 
   for (let i = 0; i < audioItems.length; i++) {
     const ao = audioItems[i];
+    if (ao.muted) continue;
     const start = clamp(ao.startSec, 0, Math.max(0.1, totalDur - 0.3), 0);
     const end = clamp(ao.endSec, start + 0.3, totalDur, Math.min(totalDur, start + 5));
     const dur = Math.max(0.3, end - start);

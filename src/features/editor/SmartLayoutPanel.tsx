@@ -25,6 +25,10 @@ import type {
   SmartLayoutSceneClass,
   SmartLayoutVisualElement,
 } from '../../types/studio';
+import {
+  DynamicLayoutAnimationPanel,
+  type DynamicElementSlot,
+} from './DynamicLayoutAnimationPanel';
 
 interface SmartLayoutPanelProps {
   smartLayout: SmartLayoutConfig;
@@ -40,6 +44,9 @@ interface SmartLayoutPanelProps {
       segmentRange?: { start: number; end: number };
     }
   ) => void;
+  dynamicElementSlots?: DynamicElementSlot[];
+  dynamicPhaseLabel?: string;
+  dynamicSpeechFallback?: boolean;
 }
 
 const PRESET_OPTIONS: Array<{
@@ -141,6 +148,9 @@ export function SmartLayoutPanel({
   onToggleSelectCamera,
   detecting,
   onAnalyzeAndGenerate,
+  dynamicElementSlots,
+  dynamicPhaseLabel,
+  dynamicSpeechFallback,
 }: SmartLayoutPanelProps) {
   const [regionTab, setRegionTab] = useState<
     'webcam' | 'person1' | 'person2' | 'person3' | 'person4' | 'content'
@@ -599,6 +609,27 @@ export function SmartLayoutPanel({
           </div>
         </div>
       </div>
+
+      {/* Dynamic Layout Animation Controls */}
+      <DynamicLayoutAnimationPanel
+        value={smartLayout.dynamicAnimation}
+        onChange={(nextDyn) =>
+          setSmartLayout((prev) => ({
+            ...prev,
+            dynamicAnimation: nextDyn,
+          }))
+        }
+        elementSlots={
+          dynamicElementSlots && dynamicElementSlots.length > 0
+            ? dynamicElementSlots
+            : [
+                { id: 'webcam', label: 'Criador / Câmera' },
+                { id: 'content', label: 'Conteúdo Principal' },
+              ]
+        }
+        activePhaseLabel={dynamicPhaseLabel}
+        usedSpeechFallback={dynamicSpeechFallback}
+      />
 
       {/* AI Layout Decisions Console (Inspection + 1-click Repair) */}
       <div className="space-y-2 border-t border-zinc-800/80 pt-2.5">

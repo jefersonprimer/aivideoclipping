@@ -83,7 +83,9 @@ import {
   probeMediaLibraryAsset,
   sanitizeAllowedClipAssetPath,
   sanitizeAudioOverlays,
+  sanitizeMainBackground,
   sanitizeMainSource,
+  sanitizeMainTransform,
   sanitizeMediaCropRect,
   sanitizeMediaOverlays,
   sanitizeMediaSequence,
@@ -2707,6 +2709,8 @@ async function bootstrap() {
       pipOverlay?: Partial<PipOverlayConfig> | null;
       manualCrop?: unknown;
       mainSource?: unknown;
+      mainTransform?: unknown;
+      mainBackground?: unknown;
       mediaOverlays?: unknown;
       audioOverlays?: unknown;
       mediaSequence?: unknown;
@@ -2717,9 +2721,25 @@ async function bootstrap() {
     } else if (body.mainSource !== undefined) {
       const sanitizedMain = sanitizeMainSource(body.mainSource, clip.projectId);
       clip.mainSource =
-        sanitizedMain && media && sanitizedMain.relativePath === media.relativePath
+        sanitizedMain &&
+        media &&
+        sanitizedMain.relativePath === media.relativePath &&
+        !sanitizedMain.muted &&
+        sanitizedMain.fitMode !== 'contain'
           ? undefined
           : sanitizedMain;
+    }
+
+    if (body.mainTransform === null) {
+      clip.mainTransform = undefined;
+    } else if (body.mainTransform !== undefined) {
+      clip.mainTransform = sanitizeMainTransform(body.mainTransform);
+    }
+
+    if (body.mainBackground === null) {
+      clip.mainBackground = undefined;
+    } else if (body.mainBackground !== undefined) {
+      clip.mainBackground = sanitizeMainBackground(body.mainBackground, clip.projectId);
     }
 
     const maxDur = clip.mainSource

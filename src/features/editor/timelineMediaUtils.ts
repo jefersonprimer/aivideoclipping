@@ -1,10 +1,13 @@
 import type React from 'react';
 import type {
   AspectRatio,
+  FramingMode,
   MediaCropRect,
   MediaLibraryItem,
   PipOverlayAspectRatio,
   TimelineAudioOverlayItem,
+  TimelineMainBackgroundConfig,
+  TimelineMainTransformConfig,
   TimelineMediaOverlayFit,
   TimelineMediaOverlayItem,
   TimelineMediaOverlayMode,
@@ -335,6 +338,158 @@ export function computeTimelineOverlayBoxLayout(params: {
     widthPct: widthNorm * 100,
     heightPct: heightNorm * 100,
   };
+}
+
+export interface ComputedMainStageLayout {
+  scale: number;
+  fitMode: TimelineMediaOverlayFit;
+  borderRadius: number;
+  widthNorm: number;
+  heightNorm: number;
+  maxX: number;
+  maxY: number;
+  clampedX: number;
+  clampedY: number;
+  leftPct: number;
+  topPct: number;
+  widthPct: number;
+  heightPct: number;
+  isIdentity: boolean;
+}
+
+export function computeMainStageBoxLayout(params: {
+  transform?: Partial<TimelineMainTransformConfig> | null;
+  aspectRatio: AspectRatio;
+  mediaWidth?: number;
+  mediaHeight?: number;
+  manualCrop?: MediaCropRect | null;
+  framingMode?: FramingMode;
+  fallbackFitMode?: TimelineMediaOverlayFit;
+}): ComputedMainStageLayout {
+  const {
+    transform,
+    aspectRatio,
+    mediaWidth,
+    mediaHeight,
+    manualCrop,
+    framingMode,
+    fallbackFitMode = 'cover',
+  } = params;
+
+  const canvasRatio = getCanvasAspectNumeric(aspectRatio);
+  const scale = clamp(Number(transform?.scale ?? 1), 0.2, 1, 1);
+  const fitMode: TimelineMediaOverlayFit =
+    transform?.fitMode === 'contain' ||
+    (!transform?.fitMode && fallbackFitMode === 'contain')
+      ? 'contain'
+      : 'cover';
+  const borderRadius = Math.round(
+    clamp(Number(transform?.borderRadius ?? 0), 0, 48, 0)
+  );
+
+  let widthNorm = scale;
+  let heightNorm = scale;
+  if (fitMode === 'contain') {
+    let effMediaAspect = canvasRatio;
+    if (framingMode === 'split_screen' || framingMode === 'smart_layout') {
+      effMediaAspect = canvasRatio;
+    } else if (manualCrop) {
+      effMediaAspect = getCroppedMediaAspect(mediaWidth, mediaHeight, manualCrop);
+    } else {
+      const safeW = mediaWidth && mediaWidth > 0 ? mediaWidth : 16;
+      const safeH = mediaHeight && mediaHeight > 0 ? mediaHeight : 9;
+      effMediaAspect = Math.max(0.15, safeW / safeH);
+    }
+
+    if (effMediaAspect >= canvasRatio) {
+      widthNorm = scale;
+      heightNorm = Math.min(
+        scale,
+        Math.max(0.05, scale * (canvasRatio / effMediaAspect))
+      );
+    } else {
+      heightNorm = scale;
+      widthNorm = Math.min(
+        scale,
+        Math.max(0.05, scale * (effMediaAspect / canvasRatio))
+      );
+    }
+  }
+
+  const maxX = Math.max(0, 1 - widthNorm);
+  const maxY = Math.max(0, 1 - heightNorm);
+  const clampedX = Math.max(
+    0,
+    Math.min(maxX, clamp(Number(transform?.x ?? maxX / 2), 0, 1, maxX / 2))
+  );
+  const clampedY = Math.max(
+    0,
+    Math.min(maxY, clamp(Number(transform?.y ?? maxY / 2), 0, 1, maxY / 2))
+  );
+
+  return {
+    scale,
+    fitMode,
+    borderRadius,
+    widthNorm,
+    heightNorm,
+    maxX,
+    maxY,
+    clampedX,
+    clampedY,
+    leftPct: clampedX * 100,
+    topPct: clampedY * 100,
+    widthPct: widthNorm * 100,
+    heightPct: heightNorm * 100,
+    isIdentity:
+      scale >= 0.995 && fitMode === 'cover' && borderRadius === 0,
+  };
+}
+
+export function sanitizeClientMainTransform(
+  raw?: Partial<TimelineMainTransformConfig> | null
+): TimelineMainTransformConfig | null {
+  if (!raw) return null;
+  const scale = Number(clamp(Number(raw.scale ?? 1), 0.2, 1, 1).toFixed(3));
+  const fitMode: TimelineMediaOverlayFit =
+    raw.fitMode === 'contain' ? 'contain' : 'cover';
+  const borderRadius = Math.round(
+    clamp(Number(raw.borderRadius ?? 0), 0, 48, 0)
+  );
+  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0) {
+    return null;
+  }
+  return {
+    scale,
+    x: Number(clamp(Number(raw.x ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
+    y: Number(clamp(Number(raw.y ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
+    fitMode,
+    borderRadius,
+  };
+}
+
+export function sanitizeClientMainBackground(
+  raw?: Partial<TimelineMainBackgroundConfig> | null
+): TimelineMainBackgroundConfig | null {
+  if (!raw || raw.type === 'none') return null;
+  if (raw.type === 'color') {
+    const clean =
+      typeof raw.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.color.trim())
+        ? raw.color.trim().toUpperCase()
+        : '#09090B';
+    return { type: 'color', color: clean };
+  }
+  if (raw.type === 'image' && raw.imageRelativePath) {
+    return {
+      type: 'image',
+      imageRelativePath: raw.imageRelativePath,
+      imageLibraryItemId: raw.imageLibraryItemId,
+      originalFilename: raw.originalFilename,
+      fitMode: raw.fitMode === 'contain' ? 'contain' : 'cover',
+      blur: Math.round(clamp(Number(raw.blur ?? 0), 0, 20, 0)),
+    };
+  }
+  return null;
 }
 
 function makeLayerId(prefix: string): string {
