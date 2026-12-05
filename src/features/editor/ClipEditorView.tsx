@@ -58,6 +58,7 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  Waves,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -79,7 +80,7 @@ import { AiTitleGeneratorPanel } from './AiTitleGeneratorPanel';
 import { CropStageOverlay } from './CropStageOverlay';
 import { ExportSidebar, type ExportSidebarPayload } from './ExportSidebar';
 import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
-import { PipOverlayPanel } from './PipOverlayPanel';
+import { PipOverlayPanel, type PipVideoChoice } from './PipOverlayPanel';
 import { StageAlignmentGuidesOverlay } from './StageAlignmentGuidesOverlay';
 import {
   collectStageAlignBoxesFromContainer,
@@ -113,10 +114,25 @@ import {
   sanitizeClientMainTransform,
   sanitizeClientMediaSequence,
 } from './timelineMediaUtils';
+import { DynamicLayoutAnimationPanel } from './DynamicLayoutAnimationPanel';
 import { SmartLayoutPanel } from './SmartLayoutPanel';
+import {
+  buildSplitScreenBaseAndSpecs,
+  evaluateDynamicLayoutFrame,
+  sanitizeDynamicLayoutAnimationConfig,
+} from '../../lib/dynamicLayoutAnimation';
+import {
+  buildDefaultPipSwapCustomStates,
+  evaluatePipSwapFrame,
+  fitBoxToAspectRatio,
+  isPipSwapActive,
+  resolveSwapBoxAspectNumeric,
+  sanitizePipSwapBoxConfig,
+} from '../../lib/pipSwapLayout';
 import {
   computeCoverCropRect,
   resolveIntervalCompositionGeometry,
+  resolveIntervalCompositionWithSpecs,
 } from '../../lib/smartLayoutGeometry';
 import {
   createDefaultClientCaptionTranslationConfig,
@@ -213,6 +229,9 @@ import {
   type MotionGraphicsElement,
   type MusicLibraryTrack,
   type PipOverlayConfig,
+  type PipSwapBoxAspectRatio,
+  type PipSwapBoxConfig,
+  type PipSwapCustomState,
   type SfxCategory,
   type SmartCropMode,
   type SpeechCleanupConfig,
@@ -639,6 +658,8 @@ export function ClipEditorView({
   const [pipAnimTimeSec, setPipAnimTimeSec] = useState(0);
   const pipAnimClockRef = useRef(0);
   const pipAnimLastTickRef = useRef<number | null>(null);
+  const [pipCustomEditState, setPipCustomEditState] = useState<'auto' | 'A' | 'B'>('A');
+  const [dynamicAnimRelSec, setDynamicAnimRelSec] = useState(0);
   const latestRelPlayheadRef = useRef(0);
   const [mediaLibraryItems, setMediaLibraryItems] = useState<MediaLibraryItem[]>([]);
   const [loadingMediaLibrary, setLoadingMediaLibrary] = useState(false);
@@ -1272,6 +1293,17 @@ export function ClipEditorView({
         rgt.pause();
       }
     }
+    const fth = fourthVideoRef.current;
+    if (fth && framingMode === 'smart_layout') {
+      if (fth.readyState >= 1 && !fth.seeking && !video.seeking && Math.abs(fth.currentTime - video.currentTime) > 0.3) {
+        fth.currentTime = video.currentTime;
+      }
+      if (!video.paused && fth.paused) {
+        void fth.play().catch(() => undefined);
+      } else if (video.paused && !fth.paused) {
+        fth.pause();
+      }
+    }
   }, [startTime, endTime, previewMode, framingMode]);
 
   const syncCutSkip = useCallback(
@@ -1651,6 +1683,10 @@ export function ClipEditorView({
               rightVideoRef.current.currentTime = startTime;
               void rightVideoRef.current.play().catch(() => undefined);
             }
+            if (fourthVideoRef.current && framingMode === 'smart_layout') {
+              fourthVideoRef.current.currentTime = startTime;
+              void fourthVideoRef.current.play().catch(() => undefined);
+            }
             void video.play().catch(() => undefined);
           }
           setCurrentTime(startTime);
@@ -1787,6 +1823,12 @@ export function ClipEditorView({
         if (bottomVideoRef.current) {
           bottomVideoRef.current.currentTime = startTime;
         }
+        if (rightVideoRef.current) {
+          rightVideoRef.current.currentTime = startTime;
+        }
+        if (fourthVideoRef.current) {
+          fourthVideoRef.current.currentTime = startTime;
+        }
         if (beforeCompareVideoRef.current) {
           beforeCompareVideoRef.current.currentTime = startTime;
         }
@@ -1820,6 +1862,15 @@ export function ClipEditorView({
           Math.abs(rightVideoRef.current.currentTime - video.currentTime) > 0.3
         ) {
           rightVideoRef.current.currentTime = video.currentTime;
+        }
+        if (
+          fourthVideoRef.current &&
+          framingMode === 'smart_layout' &&
+          fourthVideoRef.current.readyState >= 1 &&
+          !fourthVideoRef.current.seeking &&
+          Math.abs(fourthVideoRef.current.currentTime - video.currentTime) > 0.3
+        ) {
+          fourthVideoRef.current.currentTime = video.currentTime;
         }
         if (
           beforeCompareVideoRef.current &&
@@ -2060,6 +2111,12 @@ export function ClipEditorView({
         }
         void rgt.play().catch(() => undefined);
       }
+      if (fourthVideoRef.current && previewMode === 'live' && framingMode === 'smart_layout') {
+        if (fourthVideoRef.current.readyState >= 1) {
+          fourthVideoRef.current.currentTime = video.currentTime;
+        }
+        void fourthVideoRef.current.play().catch(() => undefined);
+      }
       if (cmp && previewMode === 'live' && colorSplitActive) {
         if (cmp.readyState >= 1) {
           cmp.currentTime = video.currentTime;
@@ -2118,6 +2175,7 @@ export function ClipEditorView({
       video.pause();
       bot?.pause();
       rgt?.pause();
+      fourthVideoRef.current?.pause();
       cmp?.pause();
       da?.pause();
       ea?.pause();
@@ -2166,6 +2224,7 @@ export function ClipEditorView({
     pipAnimClockRef.current = nextRel;
     pipAnimLastTickRef.current = null;
     setPipAnimTimeSec(nextRel);
+    setDynamicAnimRelSec(nextRel);
     if (pipVideoRef.current && previewMode === 'live' && pipOverlay.enabled) {
       const relMain = nextRel;
       const pipDur =
@@ -4537,6 +4596,251 @@ export function ClipEditorView({
     [pipOverlay, aspectRatio, media?.width, media?.height, pipAnimTimeSec, relPlayheadSec]
   );
 
+  const pipSwapEval = useMemo(() => {
+    if (
+      previewMode !== 'live' ||
+      compareView !== 'after' ||
+      activeComposedSegment.kind !== 'main' ||
+      !isPipSwapActive(pipOverlay) ||
+      !pipStreamUrl
+    ) {
+      return null;
+    }
+    const canvasDims =
+      aspectRatio === '9:16'
+        ? { w: 1080, h: 1920 }
+        : aspectRatio === '4:5'
+          ? { w: 1080, h: 1350 }
+          : aspectRatio === '1:1'
+            ? { w: 1080, h: 1080 }
+            : { w: 1920, h: 1080 };
+    const holdSec = Math.max(1, Math.min(60, Number(pipOverlay.swapIntervalSec ?? 5)));
+    const transSec = Math.max(0.2, Math.min(3, Number(pipOverlay.swapTransitionSec ?? 0.85)));
+    const lockCustomEdit =
+      !isPlaying &&
+      (pipOverlay.swapStyle ?? 'floating_cards') === 'custom' &&
+      pipCustomEditState !== 'auto';
+    const evalTSec = lockCustomEdit
+      ? pipCustomEditState === 'B'
+        ? holdSec + transSec + 0.05
+        : 0
+      : isPlaying
+        ? pipAnimTimeSec
+        : relPlayheadSec;
+    return evaluatePipSwapFrame({
+      pip: pipOverlay,
+      outW: canvasDims.w,
+      outH: canvasDims.h,
+      mainSrcW: effectiveMainMedia.width || 1080,
+      mainSrcH: effectiveMainMedia.height || 1920,
+      pipSrcW: pipOverlay.srcWidth || media?.width || 1080,
+      pipSrcH: pipOverlay.srcHeight || media?.height || 1920,
+      mainCropOffsetX: cropOffsetX,
+      tSec: evalTSec,
+      durationSec: clipDuration,
+      roundToEven: false,
+    });
+  }, [
+    previewMode,
+    compareView,
+    activeComposedSegment.kind,
+    pipOverlay,
+    pipStreamUrl,
+    aspectRatio,
+    effectiveMainMedia.width,
+    effectiveMainMedia.height,
+    media?.width,
+    media?.height,
+    cropOffsetX,
+    isPlaying,
+    pipCustomEditState,
+    pipAnimTimeSec,
+    relPlayheadSec,
+    clipDuration,
+  ]);
+
+  const isCustomSwapInteractive = Boolean(
+    pipSwapEval && pipSwapEval.style === 'custom' && !isPlaying
+  );
+
+  const activeDynAnimConfig = useMemo(() => {
+    if (framingMode === 'smart_layout' && smartLayout.enabled !== false) {
+      return smartLayout.dynamicAnimation;
+    }
+    if (framingMode === 'split_screen') {
+      return splitScreen.dynamicAnimation;
+    }
+    return undefined;
+  }, [
+    framingMode,
+    smartLayout.enabled,
+    smartLayout.dynamicAnimation,
+    splitScreen.dynamicAnimation,
+  ]);
+
+  const isDynamicLayoutAnimPlayingLive =
+    previewMode === 'live' &&
+    activeComposedSegment.kind === 'main' &&
+    Boolean(activeDynAnimConfig?.enabled) &&
+    isPlaying &&
+    effectiveMainMedia.kind !== 'image';
+
+  // 60fps video-synced clock while Dynamic Layout Animation is playing in live preview
+  useEffect(() => {
+    if (!isDynamicLayoutAnimPlayingLive) {
+      setDynamicAnimRelSec(relPlayheadSec);
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      const vid = videoRef.current;
+      if (vid) {
+        setDynamicAnimRelSec(Math.max(0, vid.currentTime - startTime));
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [isDynamicLayoutAnimPlayingLive, startTime]);
+
+  const effectiveDynAnimRelSec = isDynamicLayoutAnimPlayingLive
+    ? dynamicAnimRelSec
+    : relPlayheadSec;
+
+  const dynamicLayoutEval = useMemo(() => {
+    const srcW = Math.max(16, effectiveMainMedia.width || 1920);
+    const srcH = Math.max(16, effectiveMainMedia.height || 1080);
+
+    if (framingMode === 'smart_layout' && smartLayout.enabled !== false) {
+      const activeInterval =
+        smartLayout.intervals.find(
+          (item) =>
+            effectiveDynAnimRelSec >= item.start &&
+            effectiveDynAnimRelSec < item.end
+        ) ??
+        smartLayout.intervals[smartLayout.intervals.length - 1] ?? {
+          start: 0,
+          end: Math.max(1, clipDuration),
+          mode: 'webcam_gameplay' as const,
+        };
+
+      const resolved = resolveIntervalCompositionWithSpecs({
+        config: {
+          ...smartLayout,
+          targetAspectRatio: aspectRatio,
+          fitCropRatio: smartLayout.fitCropRatio ?? clip?.fitCropRatio,
+        },
+        interval: activeInterval,
+        srcWidth: srcW,
+        srcHeight: srcH,
+        roundToEven: false,
+      });
+
+      const elementSlots = resolved.frame.cells.map((c) => ({
+        id: c.id,
+        label: c.label,
+      }));
+
+      if (smartLayout.dynamicAnimation?.enabled) {
+        const evalFrame = evaluateDynamicLayoutFrame({
+          config: sanitizeDynamicLayoutAnimationConfig(
+            smartLayout.dynamicAnimation
+          ),
+          baseFrame: resolved.frame,
+          cellSpecs: resolved.cellSpecs,
+          tSec: effectiveDynAnimRelSec,
+          durationSec: clipDuration,
+          srcWidth: srcW,
+          srcHeight: srcH,
+          roundToEven: false,
+          intervals: smartLayout.intervals,
+          transcriptSegments: previewTranscriptSegments,
+          clipStartSec: startTime,
+        });
+        return {
+          mode: 'smart_layout' as const,
+          animated: true as const,
+          evalFrame,
+          baseFrame: resolved.frame,
+          elementSlots,
+        };
+      }
+
+      return {
+        mode: 'smart_layout' as const,
+        animated: false as const,
+        evalFrame: null,
+        baseFrame: resolved.frame,
+        elementSlots,
+      };
+    }
+
+    if (framingMode === 'split_screen' && splitScreen.dynamicAnimation?.enabled) {
+      const { frame: baseFrame, cellSpecs } = buildSplitScreenBaseAndSpecs({
+        splitScreen,
+        srcWidth: srcW,
+        srcHeight: srcH,
+        relTimeSec: effectiveDynAnimRelSec,
+        roundToEven: false,
+      });
+      const evalFrame = evaluateDynamicLayoutFrame({
+        config: sanitizeDynamicLayoutAnimationConfig(
+          splitScreen.dynamicAnimation
+        ),
+        baseFrame,
+        cellSpecs,
+        tSec: effectiveDynAnimRelSec,
+        durationSec: clipDuration,
+        srcWidth: srcW,
+        srcHeight: srcH,
+        roundToEven: false,
+        transcriptSegments: previewTranscriptSegments,
+        clipStartSec: startTime,
+      });
+      return {
+        mode: 'split_screen' as const,
+        animated: true as const,
+        evalFrame,
+        baseFrame,
+        elementSlots: baseFrame.cells.map((c) => ({
+          id: c.id,
+          label: c.label,
+        })),
+      };
+    }
+
+    return null;
+  }, [
+    framingMode,
+    smartLayout,
+    splitScreen,
+    aspectRatio,
+    clip?.fitCropRatio,
+    effectiveMainMedia.width,
+    effectiveMainMedia.height,
+    effectiveDynAnimRelSec,
+    clipDuration,
+    previewTranscriptSegments,
+    startTime,
+  ]);
+
+  const dynamicAnimPhaseLabel = useMemo(() => {
+    if (!dynamicLayoutEval?.animated) return undefined;
+    const st = dynamicLayoutEval.evalFrame.state;
+    if (st.phase === 'pulse') {
+      return `Pulso ativo (${Math.round(st.pulseAmount * 100)}%)`;
+    }
+    const curSlot = dynamicLayoutEval.elementSlots[st.activeFocusIndex];
+    const focusName =
+      curSlot?.label ?? (st.activeFocusIndex === 0 ? 'Criador' : 'Conteúdo');
+    if (st.phase === 'transition') {
+      return `Em transição → ${focusName}`;
+    }
+    return `Destaque: ${focusName}`;
+  }, [dynamicLayoutEval]);
+
   const handleUploadPipVideo = async (file: File) => {
     if (!clip) return;
     setUploadingPip(true);
@@ -5568,6 +5872,277 @@ export function ClipEditorView({
     window.addEventListener('pointercancel', onUp);
   };
 
+  const getPipCanvasDims = () =>
+    aspectRatio === '9:16'
+      ? { w: 1080, h: 1920 }
+      : aspectRatio === '4:5'
+        ? { w: 1080, h: 1350 }
+        : aspectRatio === '1:1'
+          ? { w: 1080, h: 1080 }
+          : { w: 1920, h: 1080 };
+
+  const resolveCustomSwapEditTargets = (prev: PipOverlayConfig) => {
+    const dims = getPipCanvasDims();
+    const defaults = buildDefaultPipSwapCustomStates({
+      outW: dims.w,
+      outH: dims.h,
+      mainSrcW: effectiveMainMedia.width || 1920,
+      mainSrcH: effectiveMainMedia.height || 1080,
+      pipSrcW: prev.srcWidth || media?.width || 1280,
+      pipSrcH: prev.srcHeight || media?.height || 720,
+      initialFocus: prev.swapInitialFocus ?? 'pip_first',
+      borderRadius: prev.borderRadius ?? 16,
+    });
+    const stateA: PipSwapCustomState = prev.swapStateA
+      ? {
+          main: sanitizePipSwapBoxConfig(prev.swapStateA.main, defaults.stateA.main),
+          pip: sanitizePipSwapBoxConfig(prev.swapStateA.pip, defaults.stateA.pip),
+        }
+      : defaults.stateA;
+    const stateB: PipSwapCustomState = prev.swapStateB
+      ? {
+          main: sanitizePipSwapBoxConfig(prev.swapStateB.main, defaults.stateB.main),
+          pip: sanitizePipSwapBoxConfig(prev.swapStateB.pip, defaults.stateB.pip),
+        }
+      : defaults.stateB;
+    return { dims, stateA, stateB };
+  };
+
+  const getActiveCustomSwapKey = (): 'swapStateA' | 'swapStateB' => {
+    if (pipCustomEditState === 'B') return 'swapStateB';
+    if (pipCustomEditState === 'A') return 'swapStateA';
+    return (pipSwapEval?.state.morphP ?? 0) >= 0.5 ? 'swapStateB' : 'swapStateA';
+  };
+
+  const updateCustomSwapBox = (
+    target: 'main' | 'pip',
+    stateKey: 'swapStateA' | 'swapStateB',
+    updater: (box: PipSwapBoxConfig) => PipSwapBoxConfig
+  ) => {
+    setPipOverlay((prev) => {
+      const { stateA, stateB } = resolveCustomSwapEditTargets(prev);
+      const st = stateKey === 'swapStateB' ? stateB : stateA;
+      const nextBox = sanitizePipSwapBoxConfig(updater(st[target]), st[target]);
+      const nextState: PipSwapCustomState = { ...st, [target]: nextBox };
+      return {
+        ...prev,
+        swapStyle: 'custom',
+        swapStateA: stateKey === 'swapStateA' ? nextState : stateA,
+        swapStateB: stateKey === 'swapStateB' ? nextState : stateB,
+      };
+    });
+  };
+
+  const startCustomSwapBoxDrag = (
+    target: 'main' | 'pip',
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    e.stopPropagation();
+    setSelectedMediaLayer(null);
+    setSelectedStageComponent({ kind: target });
+    if (target === 'main') setPreferMainLayout(true);
+    const parentEl = pipPreviewContainerRef.current;
+    if (!parentEl) return;
+    const stateKey = getActiveCustomSwapKey();
+    if (pipCustomEditState === 'auto') {
+      setPipCustomEditState(stateKey === 'swapStateB' ? 'B' : 'A');
+    }
+    const { stateA, stateB } = resolveCustomSwapEditTargets(pipOverlay);
+    const activeState = stateKey === 'swapStateB' ? stateB : stateA;
+    const box = activeState[target];
+    const targetEl = e.currentTarget;
+    targetEl.setPointerCapture?.(e.pointerId);
+    const rect = parentEl.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const initialX = box.x;
+    const initialY = box.y;
+    const maxX = Math.max(0, 1 - box.width);
+    const maxY = Math.max(0, 1 - box.height);
+    const siblings = collectStageAlignBoxesFromContainer(
+      parentEl,
+      target === 'main' ? 'main' : '__pip__'
+    );
+    let didMove = false;
+    let didPushUndo = false;
+
+    const onMove = (moveEvt: PointerEvent) => {
+      const dxPx = moveEvt.clientX - startX;
+      const dyPx = moveEvt.clientY - startY;
+      if (!didMove && Math.hypot(dxPx, dyPx) < 2) return;
+      didMove = true;
+      if (!didPushUndo) {
+        pushEditorSnapshot();
+        didPushUndo = true;
+      }
+      const dxNorm = dxPx / Math.max(1, rect.width);
+      const dyNorm = dyPx / Math.max(1, rect.height);
+      const rawX = Math.max(0, Math.min(maxX, initialX + dxNorm));
+      const rawY = Math.max(0, Math.min(maxY, initialY + dyNorm));
+      const aligned = computeStageAlignment({
+        rawLeft: rawX,
+        rawTop: rawY,
+        width: box.width,
+        height: box.height,
+        minLeft: 0,
+        maxLeft: maxX,
+        minTop: 0,
+        maxTop: maxY,
+        siblings,
+        disableSnap: moveEvt.altKey,
+      });
+      setStageAlignmentGuides(aligned.guides);
+      const nextX = Number(aligned.snappedLeft.toFixed(3));
+      const nextY = Number(aligned.snappedTop.toFixed(3));
+      updateCustomSwapBox(target, stateKey, (b) => ({
+        ...b,
+        x: nextX,
+        y: nextY,
+      }));
+    };
+
+    const onUp = (upEvt: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setStageAlignmentGuides([]);
+      try {
+        if (targetEl.hasPointerCapture(upEvt.pointerId)) {
+          targetEl.releasePointerCapture(upEvt.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const startCustomSwapCornerResize = (
+    target: 'main' | 'pip',
+    corner: 'nw' | 'ne' | 'sw' | 'se',
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    e.stopPropagation();
+    setSelectedMediaLayer(null);
+    setSelectedStageComponent({ kind: target });
+    const parentEl = pipPreviewContainerRef.current;
+    if (!parentEl) return;
+    const stateKey = getActiveCustomSwapKey();
+    if (pipCustomEditState === 'auto') {
+      setPipCustomEditState(stateKey === 'swapStateB' ? 'B' : 'A');
+    }
+    const { dims, stateA, stateB } = resolveCustomSwapEditTargets(pipOverlay);
+    const activeState = stateKey === 'swapStateB' ? stateB : stateA;
+    const box = activeState[target];
+    const srcW =
+      target === 'main'
+        ? effectiveMainMedia.width || 1920
+        : pipOverlay.srcWidth || media?.width || 1280;
+    const srcH =
+      target === 'main'
+        ? effectiveMainMedia.height || 1080
+        : pipOverlay.srcHeight || media?.height || 720;
+    const handleEl = e.currentTarget;
+    handleEl.setPointerCapture?.(e.pointerId);
+    const rect = parentEl.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const initialX = box.x;
+    const initialY = box.y;
+    const initialW = box.width;
+    const initialH = box.height;
+    const initialRight = initialX + initialW;
+    const initialBottom = initialY + initialH;
+    const canvasRatio = Math.max(0.1, dims.w / Math.max(1, dims.h));
+    const fixedNumAspect = resolveSwapBoxAspectNumeric(box.aspectRatio, srcW, srcH);
+    let didPushUndo = false;
+
+    const onMove = (moveEvt: PointerEvent) => {
+      if (!didPushUndo) {
+        pushEditorSnapshot();
+        didPushUndo = true;
+      }
+      const dxNorm = (moveEvt.clientX - startX) / Math.max(1, rect.width);
+      const dyNorm = (moveEvt.clientY - startY) / Math.max(1, rect.height);
+      const availMaxW =
+        corner === 'nw' || corner === 'sw'
+          ? Math.max(0.1, initialRight)
+          : Math.max(0.1, 1 - initialX);
+      const availMaxH =
+        corner === 'nw' || corner === 'ne'
+          ? Math.max(0.1, initialBottom)
+          : Math.max(0.1, 1 - initialY);
+
+      const useAspect = !moveEvt.shiftKey ? fixedNumAspect : null;
+      let candW = initialW;
+      let candH = initialH;
+
+      if (useAspect && useAspect > 0) {
+        const normRatio = useAspect / canvasRatio;
+        const dwFromX = corner === 'se' || corner === 'ne' ? dxNorm : -dxNorm;
+        const dwFromY =
+          (corner === 'se' || corner === 'sw' ? dyNorm : -dyNorm) * normRatio;
+        const deltaW =
+          Math.abs(dxNorm) >= Math.abs(dyNorm) ? dwFromX : dwFromY;
+        candW = Math.max(0.1, Math.min(availMaxW, initialW + deltaW));
+        candH = candW / normRatio;
+        if (candH > availMaxH) {
+          candH = availMaxH;
+          candW = Math.min(availMaxW, candH * normRatio);
+        }
+        if (candH < 0.1) {
+          candH = 0.1;
+          candW = Math.min(availMaxW, candH * normRatio);
+        }
+      } else {
+        const rawW = corner === 'se' || corner === 'ne' ? initialW + dxNorm : initialW - dxNorm;
+        const rawH = corner === 'se' || corner === 'sw' ? initialH + dyNorm : initialH - dyNorm;
+        candW = Math.max(0.1, Math.min(availMaxW, rawW));
+        candH = Math.max(0.1, Math.min(availMaxH, rawH));
+      }
+
+      candW = Number(Math.max(0.1, Math.min(1, candW)).toFixed(3));
+      candH = Number(Math.max(0.1, Math.min(1, candH)).toFixed(3));
+      const rawNextX =
+        corner === 'nw' || corner === 'sw' ? initialRight - candW : initialX;
+      const rawNextY =
+        corner === 'nw' || corner === 'ne' ? initialBottom - candH : initialY;
+      const nextX = Number(Math.max(0, Math.min(1 - candW, rawNextX)).toFixed(3));
+      const nextY = Number(Math.max(0, Math.min(1 - candH, rawNextY)).toFixed(3));
+      const nextRatio: PipSwapBoxAspectRatio =
+        moveEvt.shiftKey ? 'free' : box.aspectRatio ?? 'free';
+
+      updateCustomSwapBox(target, stateKey, (b) => ({
+        ...b,
+        x: nextX,
+        y: nextY,
+        width: candW,
+        height: candH,
+        aspectRatio: nextRatio,
+      }));
+    };
+
+    const onUp = (upEvt: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+          handleEl.releasePointerCapture(upEvt.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
   const handleJoinOverlayToMainSequence = (
     overlayId: string,
     edge: 'before' | 'after'
@@ -5784,6 +6359,127 @@ export function ClipEditorView({
     setPreviewMode('live');
     setCompareView('after');
     flashShortcutToast(`${item.originalFilename} definido como Principal (Main)`);
+  };
+
+  const handleSelectMainVideoChoice = (choice: PipVideoChoice) => {
+    if (!media) return;
+    if (isPlaying) togglePlay();
+    pushEditorSnapshot();
+    const isOriginal = choice.relativePath === media.relativePath;
+    const curDur = Math.max(1, endTime - startTime);
+    const maxSourceDur = choice.durationSec ?? curDur;
+    const nextDur = Math.max(0.5, Math.min(maxSourceDur, curDur));
+
+    setMainSource(
+      isOriginal
+        ? null
+        : {
+            libraryItemId: choice.libraryItemId,
+            kind: 'video',
+            relativePath: choice.relativePath,
+            originalFilename: choice.originalFilename,
+            fitMode: 'cover',
+            muted: false,
+            volume: 1,
+            srcWidth: choice.width,
+            srcHeight: choice.height,
+            durationSec: choice.durationSec,
+            hasAudio: choice.hasAudio,
+          }
+    );
+    if (isOriginal) {
+      const maxOrig = Math.max(1, media.durationSec);
+      const nextStart = Math.max(0, Math.min(maxOrig - 0.5, startTime));
+      const nextEnd = Math.max(nextStart + 0.5, Math.min(maxOrig, nextStart + nextDur));
+      setStartTime(Number(nextStart.toFixed(2)));
+      setEndTime(Number(nextEnd.toFixed(2)));
+      setCurrentTime(nextStart);
+    } else {
+      setStartTime(0);
+      setEndTime(Number(nextDur.toFixed(2)));
+      setCurrentTime(0);
+    }
+    setManualCrop(null);
+    setCropOffsetX(0.5);
+    setFramingMode('center');
+    setComposedTimeSec(composedMetrics.beforeDuration);
+    setSelectedMediaLayer(null);
+    setPreferMainLayout(true);
+    setSelectedStageComponent(null);
+    setPreviewMode('live');
+    setCompareView('after');
+    flashShortcutToast(`${choice.originalFilename} definido como Vídeo 1 (Principal)`);
+  };
+
+  const handleSwapMainAndPip = () => {
+    if (!media || !pipOverlay.videoRelativePath) return;
+    if (isPlaying) togglePlay();
+    pushEditorSnapshot();
+
+    const oldMain = {
+      relativePath: effectiveMainMedia.relativePath,
+      originalFilename: effectiveMainMedia.originalFilename,
+      width: effectiveMainMedia.width,
+      height: effectiveMainMedia.height,
+      durationSec: effectiveMainMedia.durationSec,
+      hasAudio: effectiveMainMedia.hasAudio,
+    };
+    const oldPip: PipVideoChoice = {
+      relativePath: pipOverlay.videoRelativePath,
+      originalFilename: pipOverlay.originalFilename || 'Vídeo PiP',
+      width: pipOverlay.srcWidth,
+      height: pipOverlay.srcHeight,
+      durationSec: pipOverlay.durationSec,
+      hasAudio: pipOverlay.hasAudio,
+    };
+
+    const isOldPipOriginal = oldPip.relativePath === media.relativePath;
+    const curDur = Math.max(1, endTime - startTime);
+    const nextDur = Math.max(0.5, Math.min(oldPip.durationSec ?? curDur, curDur));
+
+    setMainSource(
+      isOldPipOriginal
+        ? null
+        : {
+            kind: 'video',
+            relativePath: oldPip.relativePath,
+            originalFilename: oldPip.originalFilename,
+            fitMode: 'cover',
+            muted: false,
+            volume: 1,
+            srcWidth: oldPip.width,
+            srcHeight: oldPip.height,
+            durationSec: oldPip.durationSec,
+            hasAudio: oldPip.hasAudio,
+          }
+    );
+    setPipOverlay((prev) => ({
+      ...prev,
+      enabled: true,
+      videoRelativePath: oldMain.relativePath,
+      originalFilename: oldMain.originalFilename,
+      srcWidth: oldMain.width,
+      srcHeight: oldMain.height,
+      durationSec: oldMain.durationSec,
+      hasAudio: oldMain.hasAudio,
+    }));
+
+    if (isOldPipOriginal) {
+      const maxOrig = Math.max(1, media.durationSec);
+      setStartTime(0);
+      setEndTime(Number(Math.min(maxOrig, Math.max(1, nextDur)).toFixed(2)));
+    } else {
+      setStartTime(0);
+      setEndTime(Number(nextDur.toFixed(2)));
+    }
+    setManualCrop(null);
+    setCropOffsetX(0.5);
+    setFramingMode('center');
+    setCurrentTime(0);
+    setComposedTimeSec(composedMetrics.beforeDuration);
+    setPreviewMode('live');
+    setCompareView('after');
+    flashShortcutToast('Vídeos 1 e 2 invertidos!');
   };
 
   const handleRestoreOriginalMain = () => {
@@ -7559,6 +8255,13 @@ export function ClipEditorView({
                       </div>
                     )}
 
+                  {pipSwapEval?.usesCanvasBackdrop && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 z-0 bg-[#09090B]"
+                    />
+                  )}
+
                   {/* Interactive Resizable / Movable Main Video Box */}
                   <div
                     data-stage-align-id="main"
@@ -7568,45 +8271,59 @@ export function ClipEditorView({
                       setSelectedMediaLayer(null);
                       setPreferMainLayout(true);
                     }}
-                    onPointerDown={startMainDragMove}
+                    onPointerDown={
+                      isCustomSwapInteractive
+                        ? (e) => startCustomSwapBoxDrag('main', e)
+                        : pipSwapEval
+                          ? undefined
+                          : startMainDragMove
+                    }
                     style={{
-                      left: `${mainStageBoxLayout.leftPct}%`,
-                      top: `${mainStageBoxLayout.topPct}%`,
-                      width: `${mainStageBoxLayout.widthPct}%`,
-                      height: `${mainStageBoxLayout.heightPct}%`,
-                      borderRadius: `${Math.round(mainStageBoxLayout.borderRadius * 0.5)}px`,
+                      left: `${pipSwapEval ? pipSwapEval.main.leftPct : mainStageBoxLayout.leftPct}%`,
+                      top: `${pipSwapEval ? pipSwapEval.main.topPct : mainStageBoxLayout.topPct}%`,
+                      width: `${pipSwapEval ? pipSwapEval.main.widthPct : mainStageBoxLayout.widthPct}%`,
+                      height: `${pipSwapEval ? pipSwapEval.main.heightPct : mainStageBoxLayout.heightPct}%`,
+                      zIndex: pipSwapEval ? pipSwapEval.main.zIndex : 1,
+                      opacity: pipSwapEval ? pipSwapEval.main.opacity : 1,
+                      borderRadius: pipSwapEval
+                        ? pipSwapEval.main.borderRadius > 0
+                          ? `${(pipSwapEval.main.borderRadius / Math.max(1, pipSwapEval.main.outW)) * 100}% / ${(pipSwapEval.main.borderRadius / Math.max(1, pipSwapEval.main.outH)) * 100}%`
+                          : '0px'
+                        : `${Math.round(mainStageBoxLayout.borderRadius * 0.5)}px`,
+                      border:
+                        pipSwapEval && pipSwapEval.main.borderWidth > 0
+                          ? `${Math.max(1, Math.round(pipSwapEval.main.borderWidth * 0.45))}px solid ${pipSwapEval.main.borderColor}`
+                          : undefined,
                     }}
-                    className={`absolute z-[1] overflow-hidden ${
-                      mainStageBoxLayout.maxX > 0.001 || mainStageBoxLayout.maxY > 0.001
+                    className={`group absolute overflow-hidden ${
+                      isCustomSwapInteractive ||
+                      (!pipSwapEval &&
+                        (mainStageBoxLayout.maxX > 0.001 || mainStageBoxLayout.maxY > 0.001))
                         ? 'cursor-grab active:cursor-grabbing'
                         : 'cursor-default'
                     } ${
-                      selectedStageComponent?.kind === 'main' &&
-                      activeComposedSegment.kind === 'main'
-                        ? 'ring-2 ring-inset ring-white shadow-2xl'
-                        : mainStageBoxLayout.scale < 0.995 || mainStageBoxLayout.borderRadius > 0
-                          ? 'ring-1 ring-inset ring-white/20 hover:ring-white/50 shadow-xl'
-                          : ''
+                      isCustomSwapInteractive
+                        ? selectedStageComponent?.kind === 'main'
+                          ? 'ring-2 ring-inset ring-emerald-400 shadow-2xl'
+                          : 'ring-1 ring-inset ring-white/30 hover:ring-emerald-300/70 shadow-xl'
+                        : selectedStageComponent?.kind === 'main' &&
+                            activeComposedSegment.kind === 'main' &&
+                            !pipSwapEval
+                          ? 'ring-2 ring-inset ring-white shadow-2xl'
+                          : !pipSwapEval &&
+                              (mainStageBoxLayout.scale < 0.995 || mainStageBoxLayout.borderRadius > 0)
+                            ? 'ring-1 ring-inset ring-white/20 hover:ring-white/50 shadow-xl'
+                            : ''
                     }`}
                   >
-                    {framingMode === 'smart_layout' ? (
+                    {framingMode === 'smart_layout' ||
+                    (framingMode === 'split_screen' &&
+                      Boolean(splitScreen.dynamicAnimation?.enabled)) ? (
                       (() => {
-                        const relative = Math.max(0, currentTime - startTime);
-                        const activeInterval =
-                          smartLayout.intervals.find(
-                            (item) => relative >= item.start && relative < item.end
-                          ) ??
-                          smartLayout.intervals[smartLayout.intervals.length - 1] ?? {
-                            start: 0,
-                            end: Math.max(1, endTime - startTime),
-                            mode: 'webcam_gameplay' as const,
-                          };
-
-                        const transMs = Math.round(
-                          (smartLayout.transitionDurationSec ?? 0.35) * 1000
-                        );
-
-                        if (smartLayout.enabled === false) {
+                        if (
+                          framingMode === 'smart_layout' &&
+                          smartLayout.enabled === false
+                        ) {
                           const fallbackCrop = computeCoverCropRect({
                             srcWidth: effectiveMainMedia.width,
                             srcHeight: effectiveMainMedia.height,
@@ -7665,17 +8382,41 @@ export function ClipEditorView({
                           );
                         }
 
-                        const geom = resolveIntervalCompositionGeometry({
-                          config: {
-                            ...smartLayout,
-                            targetAspectRatio: aspectRatio,
-                            fitCropRatio: smartLayout.fitCropRatio ?? clip?.fitCropRatio,
-                          },
-                          interval: activeInterval,
-                          srcWidth: effectiveMainMedia.width,
-                          srcHeight: effectiveMainMedia.height,
-                          roundToEven: false,
-                        });
+                        const isDynAnimated = Boolean(dynamicLayoutEval?.animated);
+                        const geom =
+                          dynamicLayoutEval?.animated
+                            ? dynamicLayoutEval.evalFrame
+                            : dynamicLayoutEval?.baseFrame ??
+                              resolveIntervalCompositionGeometry({
+                                config: {
+                                  ...smartLayout,
+                                  targetAspectRatio: aspectRatio,
+                                  fitCropRatio:
+                                    smartLayout.fitCropRatio ?? clip?.fitCropRatio,
+                                },
+                                interval:
+                                  smartLayout.intervals.find(
+                                    (item) =>
+                                      effectiveDynAnimRelSec >= item.start &&
+                                      effectiveDynAnimRelSec < item.end
+                                  ) ??
+                                  smartLayout.intervals[
+                                    smartLayout.intervals.length - 1
+                                  ] ?? {
+                                    start: 0,
+                                    end: Math.max(1, endTime - startTime),
+                                    mode: 'webcam_gameplay' as const,
+                                  },
+                                srcWidth: effectiveMainMedia.width,
+                                srcHeight: effectiveMainMedia.height,
+                                roundToEven: false,
+                              });
+
+                        const transMs = isDynAnimated
+                          ? 0
+                          : Math.round(
+                              (smartLayout.transitionDurationSec ?? 0.35) * 1000
+                            );
 
                         const renderVideoCell = (
                           cell: (typeof geom.cells)[number],
@@ -7703,35 +8444,58 @@ export function ClipEditorView({
                             objectFit: 'fill',
                             transform: `translate3d(${-crop.normX * 100}%, ${-crop.normY * 100}%, 0)`,
                             transition:
-                              transMs > 0
+                              !isDynAnimated && transMs > 0
                                 ? `transform ${Math.min(450, transMs)}ms ease-out`
                                 : undefined,
                           };
 
+                          const animCell = isDynAnimated
+                            ? (cell as typeof cell & {
+                                borderRadius?: number;
+                                zIndex?: number;
+                                fitBox?: { x: number; y: number; w: number; h: number };
+                              })
+                            : null;
+
                           const fitInnerAspect = crop.cropW / Math.max(1, crop.cropH);
-                          const cellContainerAspect = cell.outW / Math.max(1, cell.outH);
+                          const cellContainerAspect =
+                            cell.outW / Math.max(1, cell.outH);
                           const fitBoxStyle: React.CSSProperties =
-                            fitInnerAspect >= cellContainerAspect
+                            animCell?.fitBox
                               ? {
-                                  width: '100%',
-                                  height: `${(cellContainerAspect / fitInnerAspect) * 100}%`,
+                                  width: `${(animCell.fitBox.w / Math.max(1, cell.outW)) * 100}%`,
+                                  height: `${(animCell.fitBox.h / Math.max(1, cell.outH)) * 100}%`,
                                 }
-                              : {
-                                  height: '100%',
-                                  width: `${(fitInnerAspect / cellContainerAspect) * 100}%`,
-                                };
+                              : fitInnerAspect >= cellContainerAspect
+                                ? {
+                                    width: '100%',
+                                    height: `${(cellContainerAspect / fitInnerAspect) * 100}%`,
+                                  }
+                                : {
+                                    height: '100%',
+                                    width: `${(fitInnerAspect / cellContainerAspect) * 100}%`,
+                                  };
+
+                          const cellRadius =
+                            animCell?.borderRadius && animCell.borderRadius > 0
+                              ? `${(animCell.borderRadius / Math.max(1, cell.outW)) * 100}% / ${(animCell.borderRadius / Math.max(1, cell.outH)) * 100}%`
+                              : undefined;
 
                           return (
                             <div
                               key={`${cell.id}-${cellIdx}`}
-                              className="absolute overflow-hidden bg-black flex items-center justify-center"
+                              className={`absolute overflow-hidden flex items-center justify-center ${
+                                isDynAnimated ? 'bg-[#09090B]' : 'bg-black'
+                              }`}
                               style={{
                                 left: `${(cell.outX / geom.canvasWidth) * 100}%`,
                                 top: `${(cell.outY / geom.canvasHeight) * 100}%`,
                                 width: `${(cell.outW / geom.canvasWidth) * 100}%`,
                                 height: `${(cell.outH / geom.canvasHeight) * 100}%`,
+                                zIndex: animCell?.zIndex,
+                                borderRadius: cellRadius,
                                 transition:
-                                  transMs > 0
+                                  !isDynAnimated && transMs > 0
                                     ? `top ${transMs}ms ease, height ${transMs}ms ease, left ${transMs}ms ease, width ${transMs}ms ease`
                                     : undefined,
                               }}
@@ -7788,7 +8552,9 @@ export function ClipEditorView({
                                       videoRef.current &&
                                       !videoRef.current.paused
                                     ) {
-                                      void event.currentTarget.play().catch(() => undefined);
+                                      void event.currentTarget
+                                        .play()
+                                        .catch(() => undefined);
                                     }
                                   }}
                                   onPlay={
@@ -7803,7 +8569,8 @@ export function ClipEditorView({
                                             fourthVideoRef.current,
                                           ].forEach((sec) => {
                                             if (!sec) return;
-                                            if (sec.readyState >= 1) sec.currentTime = mainT;
+                                            if (sec.readyState >= 1)
+                                              sec.currentTime = mainT;
                                             void sec.play().catch(() => undefined);
                                           });
                                         }
@@ -7819,7 +8586,9 @@ export function ClipEditorView({
                                         }
                                       : undefined
                                   }
-                                  onTimeUpdate={isPrimary ? handleTimeUpdate : undefined}
+                                  onTimeUpdate={
+                                    isPrimary ? handleTimeUpdate : undefined
+                                  }
                                   onError={
                                     isPrimary
                                       ? (e) =>
@@ -7838,14 +8607,18 @@ export function ClipEditorView({
 
                         return (
                           <div
-                            className="relative h-full w-full overflow-hidden bg-black"
+                            className={`relative h-full w-full overflow-hidden ${
+                              isDynAnimated ? 'bg-[#09090B]' : 'bg-black'
+                            }`}
                             style={{
                               transform: liveTransitionEval.videoStyle.transform,
                               opacity: liveTransitionEval.videoStyle.opacity,
                               filter: composedLiveFilter,
                             }}
                           >
-                            {geom.cells.map((cell, idx) => renderVideoCell(cell, idx))}
+                            {geom.cells.map((cell, idx) =>
+                              renderVideoCell(cell, idx)
+                            )}
                           </div>
                         );
                       })()
@@ -8170,7 +8943,35 @@ export function ClipEditorView({
                     )}
 
                     {/* Main Selection Corner Resize Handles */}
-                    {selectedStageComponent?.kind === 'main' &&
+                    {isCustomSwapInteractive ? (
+                      <>
+                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-emerald-950/85 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40">
+                          Vídeo 1
+                        </span>
+                        {(
+                          [
+                            { key: 'nw' as const, pos: 'top-1.5 left-1.5 cursor-nwse-resize' },
+                            { key: 'ne' as const, pos: 'top-1.5 right-1.5 cursor-nesw-resize' },
+                            { key: 'sw' as const, pos: 'bottom-1.5 left-1.5 cursor-nesw-resize' },
+                            { key: 'se' as const, pos: 'bottom-1.5 right-1.5 cursor-nwse-resize' },
+                          ] as const
+                        ).map((handle) => (
+                          <div
+                            key={`custom-main-${handle.key}`}
+                            onPointerDown={(e) => startCustomSwapCornerResize('main', handle.key, e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Arraste para redimensionar Vídeo 1 (Shift = proporção livre)"
+                            className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-transform hover:scale-125 ${
+                              selectedStageComponent?.kind === 'main'
+                                ? 'bg-emerald-500'
+                                : 'bg-[#18181B]/90 opacity-75 group-hover:opacity-100'
+                            }`}
+                          />
+                        ))}
+                      </>
+                    ) : (
+                      !pipSwapEval &&
+                      selectedStageComponent?.kind === 'main' &&
                       activeComposedSegment.kind === 'main' && (
                         <>
                           {(
@@ -8202,11 +9003,13 @@ export function ClipEditorView({
                             />
                           ))}
                         </>
-                      )}
+                      )
+                    )}
                   </div>
 
                   {/* Floating Stage Resize & Background Bar for Main Timeline */}
-                  {selectedStageComponent?.kind === 'main' &&
+                  {!pipSwapEval &&
+                    selectedStageComponent?.kind === 'main' &&
                     activeComposedSegment.kind === 'main' && (
                       <div
                         onClick={(e) => e.stopPropagation()}
@@ -9167,7 +9970,9 @@ export function ClipEditorView({
                   const isPipSelected = selectedStageComponent?.kind === 'pip';
                   return (
                   <>
-                    {inspectorTab === 'pip' && pipOverlay.animationEnabled && (
+                    {inspectorTab === 'pip' &&
+                      pipOverlay.animationEnabled &&
+                      pipOverlay.animationMode !== 'swap_focus' && (
                       <div
                         className="pointer-events-none absolute z-[17]"
                         style={{
@@ -9202,7 +10007,12 @@ export function ClipEditorView({
                         e.stopPropagation();
                         setSelectedMediaLayer(null);
                         setSelectedStageComponent({ kind: 'pip' });
+                        if (isCustomSwapInteractive) {
+                          startCustomSwapBoxDrag('pip', e);
+                          return;
+                        }
                         if (inspectorTab !== 'pip') return;
+                        if (pipSwapEval && pipSwapEval.style !== 'pip_corner') return;
                         const parentEl = pipPreviewContainerRef.current;
                         if (!parentEl) return;
                         const targetEl = e.currentTarget;
@@ -9276,23 +10086,39 @@ export function ClipEditorView({
                         window.addEventListener('pointercancel', onUp);
                       }}
                       style={{
-                        left: `${pipBoxLayout.leftPct}%`,
-                        top: `${pipBoxLayout.topPct}%`,
-                        width: `${pipBoxLayout.widthPct}%`,
-                        height: `${pipBoxLayout.heightPct}%`,
-                        borderRadius: `${Math.max(0, Math.round(pipOverlay.borderRadius * 0.38))}px`,
-                        border:
-                          pipOverlay.borderWidth > 0
+                        left: `${pipSwapEval ? pipSwapEval.pip.leftPct : pipBoxLayout.leftPct}%`,
+                        top: `${pipSwapEval ? pipSwapEval.pip.topPct : pipBoxLayout.topPct}%`,
+                        width: `${pipSwapEval ? pipSwapEval.pip.widthPct : pipBoxLayout.widthPct}%`,
+                        height: `${pipSwapEval ? pipSwapEval.pip.heightPct : pipBoxLayout.heightPct}%`,
+                        zIndex: pipSwapEval ? pipSwapEval.pip.zIndex : 18,
+                        borderRadius: pipSwapEval
+                          ? pipSwapEval.pip.borderRadius > 0
+                            ? `${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outW)) * 100}% / ${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outH)) * 100}%`
+                            : '0px'
+                          : `${Math.max(0, Math.round(pipOverlay.borderRadius * 0.38))}px`,
+                        border: pipSwapEval
+                          ? pipSwapEval.pip.borderWidth > 0
+                            ? `${Math.max(1, Math.round(pipSwapEval.pip.borderWidth * 0.45))}px solid ${pipSwapEval.pip.borderColor}`
+                            : 'none'
+                          : pipOverlay.borderWidth > 0
                             ? `${Math.max(1, Math.round(pipOverlay.borderWidth * 0.45))}px solid ${pipOverlay.borderColor}`
                             : 'none',
-                        opacity: pipOverlay.opacity,
+                        opacity: pipSwapEval ? pipSwapEval.pip.opacity : pipOverlay.opacity,
                       }}
-                      className={`group absolute z-[18] overflow-hidden bg-black shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
-                        inspectorTab === 'pip'
-                          ? 'cursor-grab active:cursor-grabbing ring-2 ring-indigo-400/80'
-                          : isPipSelected
-                            ? 'cursor-pointer ring-2 ring-white'
-                            : 'cursor-pointer hover:ring-1 hover:ring-white/60'
+                      className={`group absolute overflow-hidden bg-black ${
+                        pipSwapEval && pipSwapEval.style !== 'pip_corner' && !isCustomSwapInteractive
+                          ? ''
+                          : 'shadow-[0_12px_32px_rgba(0,0,0,0.65)]'
+                      } ${
+                        isCustomSwapInteractive
+                          ? isPipSelected
+                            ? 'cursor-grab active:cursor-grabbing ring-2 ring-inset ring-indigo-400 shadow-2xl'
+                            : 'cursor-grab active:cursor-grabbing ring-1 ring-inset ring-white/30 hover:ring-indigo-400/80'
+                          : inspectorTab === 'pip' && (!pipSwapEval || pipSwapEval.style === 'pip_corner')
+                            ? 'cursor-grab active:cursor-grabbing ring-2 ring-indigo-400/80'
+                            : isPipSelected && !pipSwapEval
+                              ? 'cursor-pointer ring-2 ring-white'
+                              : 'cursor-pointer hover:ring-1 hover:ring-white/60'
                       }`}
                     >
                       <video
@@ -9329,7 +10155,13 @@ export function ClipEditorView({
                         className="pointer-events-none h-full w-full object-cover"
                       />
 
-                      {isPipSelected && (
+                      {isCustomSwapInteractive && (
+                        <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-indigo-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-indigo-200 ring-1 ring-indigo-400/40">
+                          Vídeo 2 (PiP)
+                        </span>
+                      )}
+
+                      {isPipSelected && !isCustomSwapInteractive && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -9346,61 +10178,220 @@ export function ClipEditorView({
                         </button>
                       )}
 
-                      {inspectorTab === 'pip' && (
-                        <div
-                          title="Arraste para redimensionar o PiP"
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            const parentEl = pipPreviewContainerRef.current;
-                            if (!parentEl) return;
-                            const handleEl = e.currentTarget;
-                            handleEl.setPointerCapture?.(e.pointerId);
-                            const rect = parentEl.getBoundingClientRect();
-                            const startClientX = e.clientX;
-                            const initialWidth = pipOverlay.width;
-                            let didPushUndo = false;
+                      {isCustomSwapInteractive ? (
+                        <>
+                          {(
+                            [
+                              { key: 'nw' as const, pos: 'top-1.5 left-1.5 cursor-nwse-resize' },
+                              { key: 'ne' as const, pos: 'top-1.5 right-1.5 cursor-nesw-resize' },
+                              { key: 'sw' as const, pos: 'bottom-1.5 left-1.5 cursor-nesw-resize' },
+                              { key: 'se' as const, pos: 'bottom-1.5 right-1.5 cursor-nwse-resize' },
+                            ] as const
+                          ).map((handle) => (
+                            <div
+                              key={`custom-pip-${handle.key}`}
+                              onPointerDown={(e) => startCustomSwapCornerResize('pip', handle.key, e)}
+                              onClick={(e) => e.stopPropagation()}
+                              title="Arraste para redimensionar Vídeo 2 (Shift = proporção livre)"
+                              className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white shadow-md transition-transform hover:scale-125 ${
+                                isPipSelected
+                                  ? 'bg-indigo-500'
+                                  : 'bg-[#18181B]/90 opacity-75 group-hover:opacity-100'
+                              }`}
+                            />
+                          ))}
+                        </>
+                      ) : (
+                        inspectorTab === 'pip' &&
+                        (!pipSwapEval || pipSwapEval.style === 'pip_corner') && (
+                          <div
+                            title="Arraste para redimensionar o PiP"
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              const parentEl = pipPreviewContainerRef.current;
+                              if (!parentEl) return;
+                              const handleEl = e.currentTarget;
+                              handleEl.setPointerCapture?.(e.pointerId);
+                              const rect = parentEl.getBoundingClientRect();
+                              const startClientX = e.clientX;
+                              const initialWidth = pipOverlay.width;
+                              let didPushUndo = false;
 
-                            const onMove = (moveEvt: PointerEvent) => {
-                              if (!didPushUndo) {
-                                pushEditorSnapshot();
-                                didPushUndo = true;
-                              }
-                              const dxNorm =
-                                (moveEvt.clientX - startClientX) /
-                                Math.max(1, rect.width);
-                              const nextWidth = Number(
-                                Math.max(
-                                  0.14,
-                                  Math.min(0.85, initialWidth + dxNorm)
-                                ).toFixed(3)
-                              );
-                              setPipOverlay((prev) => ({
-                                ...prev,
-                                width: nextWidth,
-                              }));
-                            };
-
-                            const onUp = (upEvt: PointerEvent) => {
-                              window.removeEventListener('pointermove', onMove);
-                              window.removeEventListener('pointerup', onUp);
-                              window.removeEventListener('pointercancel', onUp);
-                              try {
-                                if (handleEl.hasPointerCapture(upEvt.pointerId)) {
-                                  handleEl.releasePointerCapture(upEvt.pointerId);
+                              const onMove = (moveEvt: PointerEvent) => {
+                                if (!didPushUndo) {
+                                  pushEditorSnapshot();
+                                  didPushUndo = true;
                                 }
-                              } catch {
-                                // ignore
-                              }
-                            };
+                                const dxNorm =
+                                  (moveEvt.clientX - startClientX) /
+                                  Math.max(1, rect.width);
+                                const nextWidth = Number(
+                                  Math.max(
+                                    0.14,
+                                    Math.min(0.85, initialWidth + dxNorm)
+                                  ).toFixed(3)
+                                );
+                                setPipOverlay((prev) => ({
+                                  ...prev,
+                                  width: nextWidth,
+                                }));
+                              };
 
-                            window.addEventListener('pointermove', onMove);
-                            window.addEventListener('pointerup', onUp);
-                            window.addEventListener('pointercancel', onUp);
-                          }}
-                          className="absolute right-1 bottom-1 h-3.5 w-3.5 cursor-nwse-resize rounded-sm border border-white bg-indigo-600 shadow"
-                        />
+                              const onUp = (upEvt: PointerEvent) => {
+                                window.removeEventListener('pointermove', onMove);
+                                window.removeEventListener('pointerup', onUp);
+                                window.removeEventListener('pointercancel', onUp);
+                                try {
+                                  if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+                                    handleEl.releasePointerCapture(upEvt.pointerId);
+                                  }
+                                } catch {
+                                  // ignore
+                                }
+                              };
+
+                              window.addEventListener('pointermove', onMove);
+                              window.addEventListener('pointerup', onUp);
+                              window.addEventListener('pointercancel', onUp);
+                            }}
+                            className="absolute right-1 bottom-1 h-3.5 w-3.5 cursor-nwse-resize rounded-sm border border-white bg-indigo-600 shadow"
+                          />
+                        )
                       )}
                     </div>
+
+                    {/* Floating Stage Bar for Layout Livre Custom State Editing */}
+                    {isCustomSwapInteractive && (() => {
+                      const activeKey = getActiveCustomSwapKey();
+                      const { dims, stateA, stateB } = resolveCustomSwapEditTargets(pipOverlay);
+                      const activeSt = activeKey === 'swapStateB' ? stateB : stateA;
+                      const selTarget: 'main' | 'pip' =
+                        selectedStageComponent?.kind === 'main' ? 'main' : 'pip';
+                      const selBox = activeSt[selTarget];
+                      const otherBox = selTarget === 'main' ? activeSt.pip : activeSt.main;
+                      const selSrcW =
+                        selTarget === 'main'
+                          ? effectiveMainMedia.width || 1920
+                          : pipOverlay.srcWidth || media?.width || 1280;
+                      const selSrcH =
+                        selTarget === 'main'
+                          ? effectiveMainMedia.height || 1080
+                          : pipOverlay.srcHeight || media?.height || 720;
+                      const selZ = selBox.zIndex ?? (selTarget === 'pip' ? 2 : 1);
+                      const otherZ = otherBox.zIndex ?? (selTarget === 'pip' ? 1 : 2);
+                      const selIsFront =
+                        selZ > otherZ ||
+                        (selTarget === 'pip' && selZ === otherZ);
+
+                      return (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          className="absolute top-2.5 left-1/2 z-40 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-lg border border-white/15 bg-[#14141A]/95 px-2 py-1 shadow-2xl backdrop-blur-md"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setPipCustomEditState('A')}
+                            className={`rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                              activeKey === 'swapStateA' && pipCustomEditState !== 'auto'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-zinc-300 hover:bg-white/10'
+                            }`}
+                          >
+                            Estado A
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPipCustomEditState('B')}
+                            className={`rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                              activeKey === 'swapStateB' && pipCustomEditState !== 'auto'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-zinc-300 hover:bg-white/10'
+                            }`}
+                          >
+                            Estado B
+                          </button>
+                          <div className="h-3.5 w-px bg-white/15" />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedStageComponent({
+                                kind: selTarget === 'main' ? 'pip' : 'main',
+                              })
+                            }
+                            title="Alternar seleção entre Vídeo 1 e Vídeo 2"
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                              selTarget === 'main'
+                                ? 'bg-emerald-500/25 text-emerald-200'
+                                : 'bg-indigo-500/25 text-indigo-200'
+                            }`}
+                          >
+                            {selTarget === 'main' ? 'Vídeo 1' : 'Vídeo 2'}
+                          </button>
+                          {(['free', '1:1', '16:9', '9:16', '4:5'] as PipSwapBoxAspectRatio[]).map(
+                            (rOpt) => (
+                              <button
+                                key={`stage-r-${rOpt}`}
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  if (pipCustomEditState === 'auto') {
+                                    setPipCustomEditState(activeKey === 'swapStateB' ? 'B' : 'A');
+                                  }
+                                  updateCustomSwapBox(selTarget, activeKey, (b) =>
+                                    fitBoxToAspectRatio({
+                                      box: b,
+                                      targetAspect: rOpt,
+                                      canvasWidth: dims.w,
+                                      canvasHeight: dims.h,
+                                      srcWidth: selSrcW,
+                                      srcHeight: selSrcH,
+                                    })
+                                  );
+                                }}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-medium cursor-pointer ${
+                                  (selBox.aspectRatio ?? 'free') === rOpt
+                                    ? 'bg-white text-zinc-950'
+                                    : 'text-zinc-300 hover:bg-white/10'
+                                }`}
+                              >
+                                {rOpt === 'free' ? 'Livre' : rOpt}
+                              </button>
+                            )
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              pushEditorSnapshot();
+                              const frontTarget = selIsFront
+                                ? selTarget === 'main'
+                                  ? 'pip'
+                                  : 'main'
+                                : selTarget;
+                              setPipOverlay((prev) => {
+                                const res = resolveCustomSwapEditTargets(prev);
+                                const st = activeKey === 'swapStateB' ? res.stateB : res.stateA;
+                                const nextSt: PipSwapCustomState = {
+                                  main: { ...st.main, zIndex: frontTarget === 'main' ? 2 : 1 },
+                                  pip: { ...st.pip, zIndex: frontTarget === 'pip' ? 2 : 1 },
+                                };
+                                return {
+                                  ...prev,
+                                  swapStyle: 'custom',
+                                  swapStateA: activeKey === 'swapStateA' ? nextSt : res.stateA,
+                                  swapStateB: activeKey === 'swapStateB' ? nextSt : res.stateB,
+                                };
+                              });
+                            }}
+                            title="Alternar camada na frente / atrás"
+                            className="inline-flex items-center gap-1 rounded bg-white/10 px-1.5 py-0.5 text-[9px] font-medium text-zinc-200 hover:bg-white/20 cursor-pointer"
+                          >
+                            <Layers className="h-2.5 w-2.5" />
+                            <span>{selIsFront ? 'Frente' : 'Atrás'}</span>
+                          </button>
+                        </div>
+                      );
+                    })()}
                   </>
                   );
                 })()}
@@ -10036,8 +11027,22 @@ export function ClipEditorView({
                 value={pipOverlay}
                 aspectRatio={aspectRatio}
                 projectMedia={media}
+                mainVideoInfo={{
+                  relativePath: effectiveMainMedia.relativePath,
+                  originalFilename: effectiveMainMedia.originalFilename,
+                  width: effectiveMainMedia.width,
+                  height: effectiveMainMedia.height,
+                  durationSec: effectiveMainMedia.durationSec,
+                  hasAudio: effectiveMainMedia.hasAudio,
+                }}
+                libraryVideos={mediaLibraryItems.filter((it) => it.kind === 'video')}
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
+                editSwapState={pipCustomEditState}
+                onChangeEditSwapState={(next) => {
+                  if (next !== 'auto' && isPlaying) togglePlay();
+                  setPipCustomEditState(next);
+                }}
                 onChange={(next) => {
                   setPipOverlay(next);
                   setPreviewMode('live');
@@ -10045,6 +11050,8 @@ export function ClipEditorView({
                 }}
                 onUploadFile={(file) => void handleUploadPipVideo(file)}
                 onRemoveVideo={() => void handleRemovePipVideo()}
+                onSelectMainVideo={handleSelectMainVideoChoice}
+                onSwapMainAndPip={handleSwapMainAndPip}
               />
             )}
 
@@ -11335,6 +12342,11 @@ export function ClipEditorView({
                           if (framingMode === 'split_screen' && ratio !== '9:16') {
                             setFramingMode('center');
                             setCropOffsetX(0.5);
+                          } else if (framingMode === 'smart_layout') {
+                            setSmartLayout((prev) => ({
+                              ...prev,
+                              targetAspectRatio: ratio,
+                            }));
                           }
                         }}
                         className={`rounded-lg border py-2 font-mono text-xs font-medium transition-colors ${
@@ -11652,6 +12664,36 @@ export function ClipEditorView({
                           </div>
                         );
                       })}
+
+                      <DynamicLayoutAnimationPanel
+                        value={splitScreen.dynamicAnimation}
+                        onChange={(nextDyn) =>
+                          setSplitScreen((prev) => ({
+                            ...prev,
+                            dynamicAnimation: nextDyn,
+                          }))
+                        }
+                        elementSlots={[
+                          {
+                            id: 'person1',
+                            label: splitScreen.swapPositions
+                              ? 'Pessoa Inferior (Slot 1)'
+                              : 'Pessoa Superior (Slot 1)',
+                          },
+                          {
+                            id: 'person2',
+                            label: splitScreen.swapPositions
+                              ? 'Pessoa Superior (Slot 2)'
+                              : 'Pessoa Inferior (Slot 2)',
+                          },
+                        ]}
+                        activePhaseLabel={dynamicAnimPhaseLabel}
+                        usedSpeechFallback={
+                          dynamicLayoutEval?.animated
+                            ? dynamicLayoutEval.evalFrame.state.usedSpeechFallback
+                            : false
+                        }
+                      />
                     </div>
                   )}
 
@@ -11672,6 +12714,13 @@ export function ClipEditorView({
                       }}
                       detecting={detectingSplit}
                       onAnalyzeAndGenerate={handleSuggestSmartLayout}
+                      dynamicElementSlots={dynamicLayoutEval?.elementSlots}
+                      dynamicPhaseLabel={dynamicAnimPhaseLabel}
+                      dynamicSpeechFallback={
+                        dynamicLayoutEval?.animated
+                          ? dynamicLayoutEval.evalFrame.state.usedSpeechFallback
+                          : false
+                      }
                     />
                   )}
                 </div>
@@ -16200,6 +17249,167 @@ export function ClipEditorView({
                   setInspectorOpen(true);
                 }}
               />
+            )}
+
+            {dynamicLayoutEval?.animated &&
+              dynamicLayoutEval.evalFrame.state.timelineBlocks.length > 0 && (
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorTab('trim');
+                        setInspectorOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
+                    >
+                      <Waves className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>Animação de Layout</span>
+                    </button>
+                    <span className="font-mono tabular-nums text-zinc-500">
+                      {activeDynAnimConfig?.mode === 'pulse'
+                        ? `Pulso · ${Math.round((activeDynAnimConfig.zoomIntensity ?? 0.15) * 100)}%`
+                        : activeDynAnimConfig?.mode === 'smart'
+                          ? dynamicLayoutEval.evalFrame.state.usedSpeechFallback
+                            ? 'Smart (Fallback Alternado)'
+                            : 'Smart (Fala IA)'
+                          : `Alternado · ${activeDynAnimConfig?.transitionDurationSec.toFixed(1)}s`}
+                      {' · '}
+                      {activeDynAnimConfig?.loopInfinite
+                        ? 'Loop ∞'
+                        : `${activeDynAnimConfig?.repeatCount ?? 1}× ciclos`}
+                    </span>
+                  </div>
+                  <div
+                    className="relative h-5 w-full overflow-hidden rounded border border-white/[0.07] bg-[#0D0D10] cursor-pointer"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const ratio = Math.max(
+                        0,
+                        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                      );
+                      seekToAbsolute(startTime + ratio * clipDuration);
+                    }}
+                  >
+                    {dynamicLayoutEval.evalFrame.state.timelineBlocks.map(
+                      (blk, bIdx) => {
+                        const clampedStart = Math.max(0, Math.min(clipDuration, blk.startSec));
+                        const clampedEnd = Math.max(clampedStart, Math.min(clipDuration, blk.endSec));
+                        const span = clampedEnd - clampedStart;
+                        if (span <= 0.01) return null;
+                        const left = (clampedStart / clipDuration) * 100;
+                        const width = Math.max(0.8, (span / clipDuration) * 100);
+                        const tone =
+                          blk.kind === 'transition'
+                            ? 'bg-violet-500/65 border border-violet-400/50 hover:bg-violet-400/80'
+                            : blk.kind === 'pulse'
+                              ? 'bg-cyan-500/45 border border-cyan-400/40 hover:bg-cyan-400/65'
+                              : blk.fromFocusIdx === 0
+                                ? 'bg-indigo-500/55 border border-indigo-400/40 hover:bg-indigo-400/75'
+                                : 'bg-emerald-500/45 border border-emerald-400/40 hover:bg-emerald-400/65';
+                        return (
+                          <button
+                            key={`${blk.kind}-${bIdx}-${blk.startSec.toFixed(2)}`}
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              seekToAbsolute(startTime + clampedStart);
+                            }}
+                            title={`${blk.label} (${clampedStart.toFixed(1)}s–${clampedEnd.toFixed(1)}s)`}
+                            style={{ left: `${left}%`, width: `${width}%` }}
+                            className={`absolute top-0.5 bottom-0.5 flex items-center justify-center overflow-hidden rounded-sm px-1 text-[9px] font-medium text-white/90 ${tone}`}
+                          >
+                            {width >= 9 ? (
+                              <span className="truncate">{blk.label}</span>
+                            ) : null}
+                          </button>
+                        );
+                      }
+                    )}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.8)]"
+                      style={{
+                        left: `${Math.max(0, Math.min(100, (effectiveDynAnimRelSec / clipDuration) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+            {pipSwapEval && pipSwapEval.state.timelineBlocks.length > 0 && (
+              <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectorTab('pip');
+                      setInspectorOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
+                  >
+                    <PictureInPicture2 className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>Animação PiP (Grande ↔ Pequeno)</span>
+                  </button>
+                  <span className="font-mono tabular-nums text-zinc-500">
+                    Troca a cada {pipSwapEval.state.holdSec.toFixed(1)}s · Loop ∞
+                  </span>
+                </div>
+                <div
+                  className="relative h-5 w-full overflow-hidden rounded border border-white/[0.07] bg-[#0D0D10] cursor-pointer"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const ratio = Math.max(
+                      0,
+                      Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                    );
+                    setPipCustomEditState('auto');
+                    seekToAbsolute(startTime + ratio * clipDuration);
+                  }}
+                >
+                  {pipSwapEval.state.timelineBlocks.map((blk, bIdx) => {
+                    const clampedStart = Math.max(0, Math.min(clipDuration, blk.startSec));
+                    const clampedEnd = Math.max(clampedStart, Math.min(clipDuration, blk.endSec));
+                    const span = clampedEnd - clampedStart;
+                    if (span <= 0.01) return null;
+                    const left = (clampedStart / clipDuration) * 100;
+                    const width = Math.max(0.8, (span / clipDuration) * 100);
+                    const tone =
+                      blk.kind === 'transition'
+                        ? 'bg-violet-500/65 border border-violet-400/50 hover:bg-violet-400/80'
+                        : blk.activeBig === 'pip'
+                          ? 'bg-indigo-500/55 border border-indigo-400/40 hover:bg-indigo-400/75'
+                          : 'bg-emerald-500/45 border border-emerald-400/40 hover:bg-emerald-400/65';
+                    return (
+                      <button
+                        key={`pip-swap-${blk.kind}-${bIdx}`}
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setPipCustomEditState('auto');
+                          seekToAbsolute(startTime + clampedStart);
+                        }}
+                        title={`${blk.label} (${clampedStart.toFixed(1)}s–${clampedEnd.toFixed(1)}s)`}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        className={`absolute top-0.5 bottom-0.5 flex items-center justify-center overflow-hidden rounded-sm px-1 text-[9px] font-medium text-white/90 ${tone}`}
+                      >
+                        {width >= 9 ? <span className="truncate">{blk.label}</span> : null}
+                      </button>
+                    );
+                  })}
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.8)]"
+                    style={{
+                      left: `${Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          ((isPlaying ? pipAnimTimeSec : relPlayheadSec) / clipDuration) * 100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
             )}
           </div>
         )}

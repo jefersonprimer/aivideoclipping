@@ -134,7 +134,7 @@ export function sanitizeDynamicLayoutAnimationConfig(
       num(raw.transitionDurationSec, 0.2, 5.0, base.transitionDurationSec).toFixed(2)
     ),
     holdDurationSec: Number(
-      num(raw.holdDurationSec, 0.2, 10.0, base.holdDurationSec).toFixed(2)
+      num(raw.holdDurationSec, 0.2, 30.0, base.holdDurationSec).toFixed(2)
     ),
     zoomIntensity: Number(
       num(raw.zoomIntensity, 0, 0.45, base.zoomIntensity).toFixed(3)
@@ -211,7 +211,7 @@ export function resolveEffectiveTimings(config: DynamicLayoutAnimationConfig): {
 } {
   const mult = getSpeedMultiplier(config.speed);
   const transitionSec = clamp(config.transitionDurationSec / mult, 0.15, 8.0);
-  const holdSec = clamp(config.holdDurationSec / mult, 0.1, 15.0);
+  const holdSec = clamp(config.holdDurationSec / mult, 0.1, 45.0);
   const cycleSec = 2 * holdSec + 2 * transitionSec;
   const pulsePeriodSec = Math.max(0.4, holdSec + transitionSec);
   const minSwitchSec = clamp(
@@ -527,11 +527,32 @@ function buildSmartFocusState(params: {
   // Stabilize with hysteresis / minSwitchSec cooldown so state never flickers
   const rawSwitches: Array<{ startSec: number; focusIdx: number }> = [];
   let currentFocus = samples[0]?.target ?? initialFocus;
+  // If speech starts just after t=0 (e.g. 0.1s-0.35s), adopt it cleanly as the initial state
+  const earlyActive = samples.find(
+    (s) => s.t > 0 && s.t <= 0.45 && s.target !== currentFocus && s.target !== defaultContentIdx
+  );
+  if (earlyActive) {
+    currentFocus = earlyActive.target;
+  }
+
   let lastSwitchT = 0;
+  let hasSwitched = false;
   rawSwitches.push({ startSec: 0, focusIdx: currentFocus });
 
-  for (const smp of samples) {
-    if (smp.target !== currentFocus && smp.t - lastSwitchT >= minSwitchSec) {
+  for (let i = 0; i < samples.length; i++) {
+    const smp = samples[i];
+    if (smp.target === currentFocus) continue;
+    const nextMatch = i + 1 >= samples.length || samples[i + 1].target === smp.target;
+    if (!hasSwitched) {
+      if (smp.t >= 0.3 && nextMatch) {
+        currentFocus = smp.target;
+        lastSwitchT = smp.t;
+        hasSwitched = true;
+        rawSwitches.push({ startSec: Number(smp.t.toFixed(2)), focusIdx: currentFocus });
+      }
+      continue;
+    }
+    if (smp.t - lastSwitchT >= minSwitchSec && nextMatch) {
       currentFocus = smp.target;
       lastSwitchT = smp.t;
       rawSwitches.push({ startSec: Number(smp.t.toFixed(2)), focusIdx: currentFocus });

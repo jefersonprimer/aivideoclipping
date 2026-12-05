@@ -78,6 +78,7 @@ import type {
 } from './server/types.ts';
 import { downloadVideoFromUrl } from './server/urlImporter.ts';
 import { createDefaultSmartLayout, suggestSmartLayout } from './server/smartLayout.ts';
+import { sanitizeDynamicLayoutAnimationConfig } from './src/lib/dynamicLayoutAnimation.ts';
 import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
 import {
   probeMediaLibraryAsset,
@@ -1337,7 +1338,11 @@ async function bootstrap() {
       prevPath &&
       prevPath !== relativePath &&
       prevPath.startsWith(`pip_assets${path.sep}`) &&
-      !state.clips.some((c) => c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath)
+      !state.clips.some(
+        (c) =>
+          (c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath) ||
+          c.mainSource?.relativePath === prevPath
+      )
     ) {
       storage.deleteFile(prevPath);
     }
@@ -2916,6 +2921,14 @@ async function bootstrap() {
             ? body.splitScreen.autoDetected
             : base.autoDetected,
         detectedAt: base.detectedAt,
+        ...(body.splitScreen.dynamicAnimation !== undefined || base.dynamicAnimation
+          ? {
+              dynamicAnimation: sanitizeDynamicLayoutAnimationConfig(
+                body.splitScreen.dynamicAnimation,
+                base.dynamicAnimation
+              ),
+            }
+          : {}),
       };
     } else if (
       clip.splitScreen &&
@@ -3086,16 +3099,25 @@ async function bootstrap() {
         facecamConfidence: typeof incoming.facecamConfidence === 'number' ? clamp01(incoming.facecamConfidence, 0.5) : base.facecamConfidence,
         contentType: base.contentType,
         analysisSummary: incoming.analysisSummary ?? base.analysisSummary,
+        ...(incoming.dynamicAnimation !== undefined || base.dynamicAnimation
+          ? {
+              dynamicAnimation: sanitizeDynamicLayoutAnimationConfig(
+                incoming.dynamicAnimation,
+                base.dynamicAnimation
+              ),
+            }
+          : {}),
       };
     } else if (clip.smartLayout && (clip.startTime !== prevStart || clip.endTime !== prevEnd)) {
       clip.smartLayout.autoDetected = false;
     }
 
-    if (
-      clip.framingMode === 'split_screen' ||
-      (clip.framingMode === 'smart_layout' && !clip.talkingEdit)
-    ) {
+    if (clip.framingMode === 'split_screen') {
       clip.aspectRatio = '9:16';
+    }
+    if (clip.smartLayout) {
+      clip.smartLayout.targetAspectRatio = clip.aspectRatio;
+      if (clip.fitCropRatio) clip.smartLayout.fitCropRatio = clip.fitCropRatio;
     }
 
     if (body.subtitleStyle) {
@@ -3111,23 +3133,19 @@ async function bootstrap() {
       if (
         prevPath &&
         prevPath.startsWith(`pip_assets${path.sep}`) &&
-        !state.clips.some((c) => c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath)
+        !state.clips.some(
+          (c) =>
+            (c.id !== clip.id && c.pipOverlay?.videoRelativePath === prevPath) ||
+            c.mainSource?.relativePath === prevPath
+        )
       ) {
         storage.deleteFile(prevPath);
       }
     } else if (body.pipOverlay && typeof body.pipOverlay === 'object') {
       const incoming = { ...body.pipOverlay };
       if (typeof incoming.videoRelativePath === 'string' && incoming.videoRelativePath.length > 0) {
-        const cleanRel = incoming.videoRelativePath.replace(/^\/+/, '');
-        const allowedSelfMedia = media?.relativePath === cleanRel;
-        const allowedPipAsset =
-          cleanRel.startsWith(`pip_assets${path.sep}${clip.projectId}${path.sep}`) ||
-          cleanRel.startsWith(`pip_assets/${clip.projectId}/`);
-        if (
-          cleanRel.includes('..') ||
-          (!allowedSelfMedia && !allowedPipAsset) ||
-          !storage.fileExists(cleanRel)
-        ) {
+        const cleanRel = sanitizeAllowedClipAssetPath(incoming.videoRelativePath, clip.projectId);
+        if (!cleanRel) {
           delete incoming.videoRelativePath;
         } else {
           incoming.videoRelativePath = cleanRel;
@@ -6314,7 +6332,10 @@ async function bootstrap() {
           }
           nextLayout.intervals = mergedIntervals;
         }
-        clip.smartLayout = nextLayout;
+        clip.smartLayout = {
+          ...nextLayout,
+          ...(base.dynamicAnimation ? { dynamicAnimation: base.dynamicAnimation } : {}),
+        };
       }
 
       clip.framingMode = 'smart_layout';
@@ -6558,8 +6579,22 @@ async function bootstrap() {
       if (plan.framingMode !== 'manual') {
         clip.manualCrop = undefined;
       }
-      if (plan.splitScreen) clip.splitScreen = plan.splitScreen;
-      if (plan.smartLayout) clip.smartLayout = plan.smartLayout;
+      if (plan.splitScreen) {
+        clip.splitScreen = {
+          ...plan.splitScreen,
+          ...(clip.splitScreen?.dynamicAnimation
+            ? { dynamicAnimation: clip.splitScreen.dynamicAnimation }
+            : {}),
+        };
+      }
+      if (plan.smartLayout) {
+        clip.smartLayout = {
+          ...plan.smartLayout,
+          ...(clip.smartLayout?.dynamicAnimation
+            ? { dynamicAnimation: clip.smartLayout.dynamicAnimation }
+            : {}),
+        };
+      }
       if (clip.longVideo) clip.longVideo.smartCropMode = plan.smartCropMode;
       clip.updatedAt = new Date().toISOString();
       db.commit();

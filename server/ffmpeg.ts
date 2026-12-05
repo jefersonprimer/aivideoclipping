@@ -1198,7 +1198,13 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
   ];
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
-  await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+  try {
+    await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+  } finally {
+    for (const cp of pipPlan.cleanupPaths ?? []) {
+      await fs.promises.rm(cp, { force: true }).catch(() => undefined);
+    }
+  }
 }
 
 export async function renderClipVideo(params: RenderClipParams): Promise<void> {
@@ -1397,9 +1403,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outClipPath,
     ];
     try {
-      await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 20 * 1024 * 20 });
     } finally {
-      for (const cp of dynCleanupPaths) {
+      for (const cp of [...dynCleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
         await fs.promises.rm(cp, { force: true }).catch(() => undefined);
       }
     }
@@ -1531,7 +1537,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       try {
         await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 1024 * 1024 * 20 });
       } finally {
-        for (const cp of dynGraph.cleanupPaths) {
+        for (const cp of [...dynGraph.cleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
           await fs.promises.rm(cp, { force: true }).catch(() => undefined);
         }
       }
@@ -1655,9 +1661,15 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         outClipPath,
       ];
 
-      await execFileAsync(FFMPEG_PATH, args, {
-        maxBuffer: 1024 * 1024 * 20,
-      });
+      try {
+        await execFileAsync(FFMPEG_PATH, args, {
+          maxBuffer: 1024 * 1024 * 20,
+        });
+      } finally {
+        for (const cp of pipPlan.cleanupPaths ?? []) {
+          await fs.promises.rm(cp, { force: true }).catch(() => undefined);
+        }
+      }
     }
   } else {
     const { width: outW, height: outH } = getTargetDimensions(aspectRatio);
@@ -1784,6 +1796,22 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       ];
     }
 
+    const bypassBaseForPipSwap = Boolean(
+      params.pipOverlay?.enabled &&
+        params.pipOverlay?.animationEnabled &&
+        params.pipOverlay?.animationMode === 'swap_focus' &&
+        params.pipVideoPath &&
+        fs.existsSync(params.pipVideoPath) &&
+        !params.manualCrop &&
+        params.selectedAiLayout !== 'fit' &&
+        !wantsContainMain &&
+        !hasCustomMainBg &&
+        !hasMainTransform
+    );
+    if (bypassBaseForPipSwap) {
+      baseFilters = [];
+    }
+
     const audioPlan = await buildAudioGraphAndArgs(
       hasAudio,
       enhancements,
@@ -1798,18 +1826,20 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         dubIsPreMixed: params.dubIsPreMixed,
       }
     );
-    const mainCanvasPlan = await buildMainCanvasTransformAndBackgroundPlan({
-      inVideoLabel: '[vbase]',
-      outVideoLabel: '[vbase_main]',
-      outW,
-      outH,
-      durationSec: effectiveDuration,
-      mainTransform: params.mainTransform,
-      mainBackground: params.mainBackground,
-      cacheDir: pipCacheDir,
-      firstInputIndex: 1 + audioPlan.extraInputCount,
-      mediaAspectRatio: mainContentAspectRatio,
-    });
+    const mainCanvasPlan = bypassBaseForPipSwap
+      ? { inputArgs: [], inputCount: 0, filterChain: [], outLabel: vSourceLabel }
+      : await buildMainCanvasTransformAndBackgroundPlan({
+          inVideoLabel: '[vbase]',
+          outVideoLabel: '[vbase_main]',
+          outW,
+          outH,
+          durationSec: effectiveDuration,
+          mainTransform: params.mainTransform,
+          mainBackground: params.mainBackground,
+          cacheDir: pipCacheDir,
+          firstInputIndex: 1 + audioPlan.extraInputCount,
+          mediaAspectRatio: mainContentAspectRatio,
+        });
     const pipPlan = await buildFfmpegPipOverlayPlan({
       pip: params.pipOverlay,
       pipVideoAbsPath: params.pipVideoPath,
@@ -1823,6 +1853,15 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       outHeight: outH,
       clipDurationSec: effectiveDuration,
       firstInputIndex: 1 + audioPlan.extraInputCount + mainCanvasPlan.inputCount,
+      ...(bypassBaseForPipSwap
+        ? {
+            mainSourceLabel: vSourceLabel,
+            mainSrcWidth: srcWidth,
+            mainSrcHeight: srcHeight,
+            mainCropOffsetX: cropOffsetX,
+          }
+        : {}),
+      fps: params.srcFps,
     });
     const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
     const postOutLabel = hasEmojiOverlays ? '[v_pre_emo]' : '[vout]';
@@ -1876,9 +1915,15 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       outClipPath,
     ];
 
-    await execFileAsync(FFMPEG_PATH, args, {
-      maxBuffer: 1024 * 1024 * 20,
-    });
+    try {
+      await execFileAsync(FFMPEG_PATH, args, {
+        maxBuffer: 1024 * 1024 * 20,
+      });
+    } finally {
+      for (const cp of pipPlan.cleanupPaths ?? []) {
+        await fs.promises.rm(cp, { force: true }).catch(() => undefined);
+      }
+    }
   }
 
   if (params.autoHook?.enabled && params.autoHook.mode === 'visual_intro') {

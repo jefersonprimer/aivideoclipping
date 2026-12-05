@@ -65,17 +65,17 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-function encodeGrayscalePng(width: number, height: number, rawScanlines: Buffer): Buffer {
+function encodeRgbaPng(width: number, height: number, rawScanlines: Buffer): Buffer {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8; // bit depth
-  ihdr[9] = 0; // grayscale
+  ihdr[9] = 6; // RGBA
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const compressed = zlib.deflateSync(rawScanlines, { level: 3 });
+  const compressed = zlib.deflateSync(rawScanlines, { level: 4 });
   return Buffer.concat([
     sig,
     pngChunk('IHDR', ihdr),
@@ -84,40 +84,44 @@ function encodeGrayscalePng(width: number, height: number, rawScanlines: Buffer)
   ]);
 }
 
-function roundedRectSdf(px: number, py: number, w: number, h: number, r: number): number {
-  if (r <= 0) {
-    const dx = Math.abs(px + 0.5 - w / 2) - w / 2;
-    const dy = Math.abs(py + 0.5 - h / 2) - h / 2;
-    return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0);
-  }
-  const qx = Math.abs(px + 0.5 - w / 2) - (w / 2 - r);
-  const qy = Math.abs(py + 0.5 - h / 2) - (h / 2 - r);
-  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
-}
+export type CornerKey = 'tl' | 'tr' | 'bl' | 'br';
 
-function ensureRoundedMaskPngSync(cacheDir: string, radiusPx: number): string {
+export function ensureCornerSpandrelPngSync(
+  cacheDir: string,
+  corner: CornerKey,
+  radiusPx: number
+): string {
   const safeR = Math.max(2, Math.min(48, Math.round(radiusPx)));
   fs.mkdirSync(cacheDir, { recursive: true });
-  const filePath = path.join(cacheDir, `dyn_mask_r${safeR}.png`);
+  const filePath = path.join(cacheDir, `dyn_corner_${corner}_r${safeR}_v1.png`);
   if (fs.existsSync(filePath)) return filePath;
 
-  const size = 256;
-  // Scale radius relative to typical 480px card width so corners match preview visually
-  const maskR = clamp((safeR / 480) * size, 3, size * 0.42);
-  const rowStride = 1 + size;
-  const raw = Buffer.alloc(rowStride * size);
+  // Background color 0x09090B -> RGB (9, 9, 11)
+  const bgR = 9;
+  const bgG = 9;
+  const bgB = 11;
+  const rowStride = 1 + safeR * 4;
+  const raw = Buffer.alloc(rowStride * safeR);
 
-  for (let y = 0; y < size; y++) {
+  const cx = corner === 'tl' || corner === 'bl' ? safeR : 0;
+  const cy = corner === 'tl' || corner === 'tr' ? safeR : 0;
+
+  for (let y = 0; y < safeR; y++) {
     const rowOff = y * rowStride;
     raw[rowOff] = 0; // filter none
-    for (let x = 0; x < size; x++) {
-      const dist = roundedRectSdf(x, y, size, size, maskR);
-      const coverage = Math.max(0, Math.min(1, 0.5 - dist));
-      raw[rowOff + 1 + x] = Math.round(coverage * 255);
+    for (let x = 0; x < safeR; x++) {
+      const dist = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      // Outside radius -> opaque canvas bg; inside radius -> transparent (shows video)
+      const alpha = Math.round(Math.max(0, Math.min(1, dist - safeR + 0.5)) * 255);
+      const pxOff = rowOff + 1 + x * 4;
+      raw[pxOff] = bgR;
+      raw[pxOff + 1] = bgG;
+      raw[pxOff + 2] = bgB;
+      raw[pxOff + 3] = alpha;
     }
   }
 
-  fs.writeFileSync(filePath, encodeGrayscalePng(size, size, raw));
+  fs.writeFileSync(filePath, encodeRgbaPng(safeR, safeR, raw));
   return filePath;
 }
 
@@ -338,15 +342,21 @@ export function buildDynamicAnimatedLayoutGraph(params: {
   const filters: string[] = [...cutPlanFilters];
   const extraInputArgs: string[] = [];
   const cleanupPaths: string[] = [];
-  const maskInputByRadius = new Map<number, number>();
-  const maskConsumers = new Map<number, string[]>();
+  const cornerInputByKey = new Map<string, number>();
+  const cornerConsumers = new Map<number, string[]>();
   let nextInputIdx = firstInputIndex;
 
-  const allocateMaskStream = (radiusPx: number, groupIdx: number, cellIdx: number): string => {
+  const allocateCornerStream = (
+    corner: CornerKey,
+    radiusPx: number,
+    groupIdx: number,
+    cellIdx: number
+  ): string => {
     const safeR = Math.max(2, Math.min(48, Math.round(radiusPx)));
-    let idx = maskInputByRadius.get(safeR);
+    const key = `${corner}_${safeR}`;
+    let idx = cornerInputByKey.get(key);
     if (idx === undefined) {
-      const pngPath = ensureRoundedMaskPngSync(cacheDir, safeR);
+      const pngPath = ensureCornerSpandrelPngSync(cacheDir, corner, safeR);
       idx = nextInputIdx++;
       extraInputArgs.push(
         '-loop',
@@ -354,16 +364,16 @@ export function buildDynamicAnimatedLayoutGraph(params: {
         '-framerate',
         String(fps),
         '-t',
-        safeDur.toFixed(3),
+        (safeDur + 1).toFixed(3),
         '-i',
         pngPath
       );
-      maskInputByRadius.set(safeR, idx);
+      cornerInputByKey.set(key, idx);
     }
-    const label = `[dl_msrc_${idx}_${groupIdx}_${cellIdx}]`;
-    const list = maskConsumers.get(idx) ?? [];
+    const label = `[dl_csrc_${idx}_${groupIdx}_${cellIdx}_${corner}]`;
+    const list = cornerConsumers.get(idx) ?? [];
     list.push(label);
-    maskConsumers.set(idx, list);
+    cornerConsumers.set(idx, list);
     return label;
   };
 
@@ -404,8 +414,8 @@ export function buildDynamicAnimatedLayoutGraph(params: {
     outHeight = initEval.canvasHeight;
     const initSnap = snapshotFrame(initEval, srcEvenW, srcEvenH);
 
-    // Sample [0 .. gDur] at fps and write compact sendcmd timeline
-    const cmdLines: string[] = [];
+    // Pre-sample [0 .. gDur] at fps so we know minimum box sizes & build compact sendcmd timeline
+    const sampledFrames: Array<{ tLocal: number; snap: CellSnapshot[] }> = [];
     let prevSnap: CellSnapshot[] | null = null;
     const totalFrames = Math.max(1, Math.ceil(gDur * fps));
 
@@ -430,15 +440,33 @@ export function buildDynamicAnimatedLayoutGraph(params: {
       if (prevSnap && snapshotsEqual(prevSnap, snap)) {
         continue;
       }
+      sampledFrames.push({ tLocal, snap });
+      prevSnap = snap;
+    }
 
+    // Clamp per-cell corner radius so the 4 corner overlays can never overlap on small frames
+    const cellEffectiveRadii: number[] = initEval.cells.map((cell, ci) => {
+      const reqR = Math.round(cell.borderRadius);
+      if (reqR <= 0) return 0;
+      const minCellDim = sampledFrames.reduce(
+        (acc, item) => Math.min(acc, item.snap[ci].ow, item.snap[ci].oh),
+        Math.min(initSnap[ci].ow, initSnap[ci].oh)
+      );
+      const maxAllowedR = Math.floor(minCellDim / 2);
+      if (maxAllowedR < 2) return 0;
+      return Math.max(2, Math.min(48, reqR, maxAllowedR));
+    });
+
+    const cmdLines: string[] = [];
+    for (const sample of sampledFrames) {
       const parts: string[] = [];
-      for (let ci = 0; ci < ev.cells.length; ci++) {
-        const cell = ev.cells[ci];
-        const s = snap[ci];
+      for (let ci = 0; ci < initEval.cells.length; ci++) {
+        const cell = initEval.cells[ci];
+        const s = sample.snap[ci];
         const cTag = `dlc${gIdx}_${ci}`;
         const sTag = `dls${gIdx}_${ci}`;
         const oTag = `dlo${gIdx}_${ci}`;
-        const mTag = `dlm${gIdx}_${ci}`;
+        const effR = cellEffectiveRadii[ci];
 
         if (cell.fitContain) {
           const bgsTag = `dlbgs${gIdx}_${ci}`;
@@ -448,9 +476,6 @@ export function buildDynamicAnimatedLayoutGraph(params: {
           parts.push(
             `scale@${bgsTag} w ${s.ow}`,
             `scale@${bgsTag} h ${s.oh}`,
-            ...(cell.borderRadius > 0
-              ? [`scale@${mTag} w ${s.ow}`, `scale@${mTag} h ${s.oh}`]
-              : []),
             `overlay@${bgoTag} x ${s.ox}`,
             `overlay@${bgoTag} y ${s.oy}`,
             `scale@${fgsTag} w ${s.fw ?? s.ow}`,
@@ -469,19 +494,28 @@ export function buildDynamicAnimatedLayoutGraph(params: {
             `crop@${cTag} y ${s.cy}`,
             `scale@${sTag} w ${s.ow}`,
             `scale@${sTag} h ${s.oh}`,
-            ...(cell.borderRadius > 0
-              ? [`scale@${mTag} w ${s.ow}`, `scale@${mTag} h ${s.oh}`]
-              : []),
             `overlay@${oTag} x ${s.ox}`,
             `overlay@${oTag} y ${s.oy}`
+          );
+        }
+
+        if (effR > 0) {
+          parts.push(
+            `overlay@dlrtl_${gIdx}_${ci} x ${s.ox}`,
+            `overlay@dlrtl_${gIdx}_${ci} y ${s.oy}`,
+            `overlay@dlrtr_${gIdx}_${ci} x ${s.ox + s.ow - effR}`,
+            `overlay@dlrtr_${gIdx}_${ci} y ${s.oy}`,
+            `overlay@dlrbl_${gIdx}_${ci} x ${s.ox}`,
+            `overlay@dlrbl_${gIdx}_${ci} y ${s.oy + s.oh - effR}`,
+            `overlay@dlrbr_${gIdx}_${ci} x ${s.ox + s.ow - effR}`,
+            `overlay@dlrbr_${gIdx}_${ci} y ${s.oy + s.oh - effR}`
           );
         }
       }
 
       if (parts.length > 0) {
-        cmdLines.push(`${tLocal.toFixed(4)} ${parts.join(', ')};`);
+        cmdLines.push(`${sample.tLocal.toFixed(4)} ${parts.join(', ')};`);
       }
-      prevSnap = snap;
     }
 
     const cmdFilePath = path.join(cmdDir, `dyn_layout_${runUid}_g${gIdx}.txt`);
@@ -519,7 +553,7 @@ export function buildDynamicAnimatedLayoutGraph(params: {
       const cTag = `dlc${gIdx}_${ci}`;
       const sTag = `dls${gIdx}_${ci}`;
       const oTag = `dlo${gIdx}_${ci}`;
-      const mTag = `dlm${gIdx}_${ci}`;
+      const effR = cellEffectiveRadii[ci];
 
       if (cell.fitContain) {
         const bgIn = `[dl_fit_bgin_${gIdx}_${ci}]`;
@@ -532,23 +566,9 @@ export function buildDynamicAnimatedLayoutGraph(params: {
         const fgoTag = `dlfgo${gIdx}_${ci}`;
 
         groupFilters.push(`${inLabel}split=2${bgIn}${fgIn}`);
-        const bgPre = `[dl_fit_bgpre_${gIdx}_${ci}]`;
         groupFilters.push(
-          `${bgIn}scale=360:-2:flags=bilinear,gblur=sigma=12,eq=brightness=-0.12,scale@${bgsTag}=${s.ow}:${s.oh}:eval=frame:flags=bilinear,setsar=1${bgPre}`
+          `${bgIn}scale=360:-2:flags=bilinear,gblur=sigma=12,eq=brightness=-0.12,scale@${bgsTag}=${s.ow}:${s.oh}:eval=frame:flags=bilinear,setsar=1${bgReady}`
         );
-
-        if (cell.borderRadius > 0) {
-          const maskSrc = allocateMaskStream(cell.borderRadius, gIdx, ci);
-          const maskScaled = `[dl_mask_${gIdx}_${ci}]`;
-          groupFilters.push(
-            `${maskSrc}trim=duration=${gDur.toFixed(3)},setpts=PTS-STARTPTS,scale@${mTag}=${s.ow}:${s.oh}:eval=frame:flags=bilinear,format=gray${maskScaled}`
-          );
-          groupFilters.push(
-            `${bgPre}format=yuva420p[dl_fit_bga_${gIdx}_${ci}];[dl_fit_bga_${gIdx}_${ci}]${maskScaled}alphamerge${bgReady}`
-          );
-        } else {
-          groupFilters.push(`${bgPre}null${bgReady}`);
-        }
 
         const midAfterBg = `[dl_comp_${gIdx}_${ci}_bg]`;
         groupFilters.push(
@@ -558,37 +578,44 @@ export function buildDynamicAnimatedLayoutGraph(params: {
         groupFilters.push(
           `${fgIn}crop=${s.cw}:${s.ch}:${s.cx}:${s.cy},scale@${fgsTag}=${s.fw ?? s.ow}:${s.fh ?? s.oh}:eval=frame:flags=lanczos,setsar=1${fgReady}`
         );
-        const nextComp = `[dl_comp_${gIdx}_${ci}]`;
+        const nextComp = `[dl_comp_${gIdx}_${ci}_pre]`;
         groupFilters.push(
           `${midAfterBg}${fgReady}overlay@${fgoTag}=${s.fx ?? s.ox}:${s.fy ?? s.oy}:eval=frame:shortest=1,format=yuv420p${nextComp}`
         );
         currentComposite = nextComp;
       } else {
-        const cellPre = `[dl_cellpre_${gIdx}_${ci}]`;
         const cellReady = `[dl_cell_${gIdx}_${ci}]`;
         groupFilters.push(
-          `${inLabel}crop@${cTag}=${s.cw}:${s.ch}:${s.cx}:${s.cy},scale@${sTag}=${s.ow}:${s.oh}:eval=frame:flags=lanczos,setsar=1${cellPre}`
+          `${inLabel}crop@${cTag}=${s.cw}:${s.ch}:${s.cx}:${s.cy},scale@${sTag}=${s.ow}:${s.oh}:eval=frame:flags=lanczos,setsar=1${cellReady}`
         );
 
-        if (cell.borderRadius > 0) {
-          const maskSrc = allocateMaskStream(cell.borderRadius, gIdx, ci);
-          const maskScaled = `[dl_mask_${gIdx}_${ci}]`;
-          const cellAlpha = `[dl_cella_${gIdx}_${ci}]`;
-          groupFilters.push(
-            `${maskSrc}trim=duration=${gDur.toFixed(3)},setpts=PTS-STARTPTS,scale@${mTag}=${s.ow}:${s.oh}:eval=frame:flags=bilinear,format=gray${maskScaled}`
-          );
-          groupFilters.push(
-            `${cellPre}format=yuva420p${cellAlpha};${cellAlpha}${maskScaled}alphamerge${cellReady}`
-          );
-        } else {
-          groupFilters.push(`${cellPre}null${cellReady}`);
-        }
-
-        const nextComp = `[dl_comp_${gIdx}_${ci}]`;
+        const nextComp = `[dl_comp_${gIdx}_${ci}_pre]`;
         groupFilters.push(
           `${currentComposite}${cellReady}overlay@${oTag}=${s.ox}:${s.oy}:eval=frame:shortest=1,format=yuv420p${nextComp}`
         );
         currentComposite = nextComp;
+      }
+
+      if (effR > 0) {
+        const corners: Array<{ key: CornerKey; x: number; y: number; tag: string }> = [
+          { key: 'tl', x: s.ox, y: s.oy, tag: `dlrtl_${gIdx}_${ci}` },
+          { key: 'tr', x: s.ox + s.ow - effR, y: s.oy, tag: `dlrtr_${gIdx}_${ci}` },
+          { key: 'bl', x: s.ox, y: s.oy + s.oh - effR, tag: `dlrbl_${gIdx}_${ci}` },
+          {
+            key: 'br',
+            x: s.ox + s.ow - effR,
+            y: s.oy + s.oh - effR,
+            tag: `dlrbr_${gIdx}_${ci}`,
+          },
+        ];
+        for (const c of corners) {
+          const cSrc = allocateCornerStream(c.key, effR, gIdx, ci);
+          const cOut = `[dl_comp_${gIdx}_${ci}_${c.key}]`;
+          groupFilters.push(
+            `${currentComposite}${cSrc}overlay@${c.tag}=${c.x}:${c.y}:eval=frame:shortest=1,format=yuv420p${cOut}`
+          );
+          currentComposite = cOut;
+        }
       }
     });
 
@@ -597,13 +624,13 @@ export function buildDynamicAnimatedLayoutGraph(params: {
     groupOutLabels.push(grpOut);
   });
 
-  // Prepend mask split chains before group filters
-  for (const [mIdx, consumers] of maskConsumers.entries()) {
+  // Prepend corner overlay split chains before group filters
+  for (const [cIdx, consumers] of cornerConsumers.entries()) {
     if (consumers.length === 1) {
-      filters.push(`[${mIdx}:v]fps=${fps},setpts=PTS-STARTPTS,format=gray${consumers[0]}`);
+      filters.push(`[${cIdx}:v]setpts=PTS-STARTPTS,format=rgba${consumers[0]}`);
     } else {
       filters.push(
-        `[${mIdx}:v]fps=${fps},setpts=PTS-STARTPTS,format=gray,split=${consumers.length}${consumers.join('')}`
+        `[${cIdx}:v]setpts=PTS-STARTPTS,format=rgba,split=${consumers.length}${consumers.join('')}`
       );
     }
   }
@@ -623,7 +650,7 @@ export function buildDynamicAnimatedLayoutGraph(params: {
     outWidth,
     outHeight,
     extraInputArgs,
-    extraInputCount: maskInputByRadius.size,
+    extraInputCount: cornerInputByKey.size,
     cleanupPaths,
   };
 }

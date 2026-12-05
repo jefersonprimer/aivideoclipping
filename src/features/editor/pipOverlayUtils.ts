@@ -1,3 +1,4 @@
+import { getMediaLibraryAssetUrl } from '../../lib/api';
 import type {
   AspectRatio,
   PipOverlayAspectRatio,
@@ -35,9 +36,30 @@ export function createDefaultClientPipOverlay(
     muted: overrides?.muted !== false,
     volume: clamp(Number(overrides?.volume ?? 0.8), 0, 1, 0.8),
     animationEnabled: Boolean(overrides?.animationEnabled),
+    animationMode:
+      overrides?.animationMode === 'swap_focus' ? 'swap_focus' : 'vertical_bounce',
     cycleDurationSec: clamp(Number(overrides?.cycleDurationSec ?? 10), 2, 120, 10),
     topY,
     bottomY,
+    swapIntervalSec: clamp(Number(overrides?.swapIntervalSec ?? 5), 1, 60, 5),
+    swapTransitionSec: clamp(Number(overrides?.swapTransitionSec ?? 0.85), 0.2, 3, 0.85),
+    swapStyle:
+      overrides?.swapStyle === 'split_swap' ||
+      overrides?.swapStyle === 'pip_corner' ||
+      overrides?.swapStyle === 'custom'
+        ? overrides.swapStyle
+        : 'floating_cards',
+    swapInitialFocus:
+      overrides?.swapInitialFocus === 'main_first' ? 'main_first' : 'pip_first',
+    swapBigShare: clamp(Number(overrides?.swapBigShare ?? 0.68), 0.55, 0.82, 0.68),
+    swapEasing:
+      overrides?.swapEasing === 'linear' ||
+      overrides?.swapEasing === 'ease-in' ||
+      overrides?.swapEasing === 'ease-out'
+        ? overrides.swapEasing
+        : 'ease-in-out',
+    swapStateA: overrides?.swapStateA,
+    swapStateB: overrides?.swapStateB,
   };
 }
 
@@ -158,10 +180,8 @@ export function resolvePipStreamUrl(
   fallbackMediaId?: string
 ): string | undefined {
   if (!pip.videoRelativePath) return undefined;
-  const parts = pip.videoRelativePath.split('/');
-  if (parts.length >= 3 && parts[0] === 'pip_assets') {
-    return `/api/v1/pip/${encodeURIComponent(parts[1])}/${encodeURIComponent(parts[2])}`;
-  }
+  const resolved = getMediaLibraryAssetUrl(pip.videoRelativePath, fallbackMediaId);
+  if (resolved) return resolved;
   if (fallbackMediaId) {
     return `/api/v1/media/${encodeURIComponent(fallbackMediaId)}/stream?layer=pip`;
   }

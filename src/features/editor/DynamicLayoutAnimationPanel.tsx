@@ -226,7 +226,24 @@ export function DynamicLayoutAnimationPanel({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => patchConfig({ arrangement: opt.id })}
+                    onClick={() => {
+                      if (opt.id === 'floating_focus') {
+                        patchConfig({
+                          arrangement: opt.id,
+                          borderRadius: cfg.borderRadius || 18,
+                          cardGapPx: cfg.cardGapPx || 18,
+                        });
+                      } else {
+                        const wasFloatingDefault =
+                          cfg.borderRadius === 18 && cfg.cardGapPx === 18;
+                        patchConfig({
+                          arrangement: opt.id,
+                          ...(wasFloatingDefault
+                            ? { borderRadius: 0, cardGapPx: 0 }
+                            : {}),
+                        });
+                      }
+                    }}
                     title={opt.desc}
                     className={`rounded-md border px-2 py-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
                       cfg.arrangement === opt.id
@@ -295,9 +312,9 @@ export function DynamicLayoutAnimationPanel({
               </span>
               <input
                 type="range"
-                min={0.2}
-                max={8.0}
-                step={0.1}
+                min={0.5}
+                max={30.0}
+                step={0.5}
                 value={cfg.holdDurationSec}
                 onChange={(e) =>
                   patchConfig({ holdDurationSec: Number(e.target.value) })
@@ -305,6 +322,26 @@ export function DynamicLayoutAnimationPanel({
                 className="w-full accent-indigo-500"
               />
             </label>
+          </div>
+
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[10px] text-zinc-500">Trocar a cada:</span>
+            <div className="grid grid-cols-4 gap-1">
+              {[2, 5, 10, 15].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => patchConfig({ holdDurationSec: sec })}
+                  className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors cursor-pointer ${
+                    Math.abs(cfg.holdDurationSec - sec) < 0.2
+                      ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {sec}s
+                </button>
+              ))}
+            </div>
           </div>
 
           <label className="block text-[10px] text-zinc-400">

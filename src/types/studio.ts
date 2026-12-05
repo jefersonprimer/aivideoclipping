@@ -1884,6 +1884,25 @@ export interface SplitScreenConfig {
 }
 
 export type PipOverlayAspectRatio = 'original' | '16:9' | '9:16' | '1:1' | '4:5';
+export type PipSwapBoxAspectRatio = PipOverlayAspectRatio | 'free';
+export type PipAnimationMode = 'vertical_bounce' | 'swap_focus';
+export type PipSwapStyle = 'floating_cards' | 'split_swap' | 'pip_corner' | 'custom';
+export type PipSwapInitialFocus = 'main_first' | 'pip_first';
+
+export interface PipSwapBoxConfig {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  aspectRatio?: PipSwapBoxAspectRatio;
+  borderRadius?: number;
+  zIndex?: number;
+}
+
+export interface PipSwapCustomState {
+  main: PipSwapBoxConfig;
+  pip: PipSwapBoxConfig;
+}
 
 export interface PipOverlayConfig {
   enabled: boolean;
@@ -1905,9 +1924,18 @@ export interface PipOverlayConfig {
   muted: boolean;
   volume: number;
   animationEnabled: boolean;
+  animationMode?: PipAnimationMode;
   cycleDurationSec: number;
   topY: number;
   bottomY: number;
+  swapIntervalSec?: number;
+  swapTransitionSec?: number;
+  swapStyle?: PipSwapStyle;
+  swapInitialFocus?: PipSwapInitialFocus;
+  swapBigShare?: number;
+  swapEasing?: DynamicLayoutEasing;
+  swapStateA?: PipSwapCustomState;
+  swapStateB?: PipSwapCustomState;
 }
 
 export type MediaLibraryKind = 'image' | 'video' | 'audio';

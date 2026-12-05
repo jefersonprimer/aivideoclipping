@@ -360,6 +360,7 @@ export async function detectSplitScreenTracks(
       swapPositions: existing?.swapPositions ?? false,
       autoDetected: true,
       detectedAt: new Date().toISOString(),
+      ...(existing?.dynamicAnimation ? { dynamicAnimation: existing.dynamicAnimation } : {}),
     };
   } finally {
     await fs.promises

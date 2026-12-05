@@ -1,0 +1,895 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { promisify } from 'util';
+import {
+  DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+  applyEasing,
+  buildSplitScreenBaseAndSpecs,
+  evaluateDynamicAnimationState,
+  evaluateDynamicLayoutFrame,
+  sanitizeDynamicLayoutAnimationConfig,
+} from '../../src/lib/dynamicLayoutAnimation.ts';
+import {
+  evaluatePipSwapFrame,
+} from '../../src/lib/pipSwapLayout.ts';
+import { resolveIntervalCompositionWithSpecs } from '../../src/lib/smartLayoutGeometry.ts';
+import { probeVideo, renderClipVideo } from '../ffmpeg.ts';
+import type {
+  DynamicLayoutAnimationConfig,
+  PipOverlayConfig,
+  SmartLayoutConfig,
+  SplitScreenConfig,
+  TranscriptSegment,
+} from '../types.ts';
+
+const execFileAsync = promisify(execFile);
+const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
+
+async function runFfmpeg(args: string[]): Promise<void> {
+  await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 25 * 1024 * 1024 });
+}
+
+async function sampleFrameRgbAtTime(
+  videoPath: string,
+  tSec: number,
+  width: number,
+  height: number
+): Promise<Buffer> {
+  const tmpRaw = `${videoPath}.${tSec.toFixed(2)}.rgb`;
+  await runFfmpeg([
+    '-y',
+    '-ss',
+    tSec.toFixed(3),
+    '-i',
+    videoPath,
+    '-frames:v',
+    '1',
+    '-f',
+    'rawvideo',
+    '-pix_fmt',
+    'rgb24',
+    tmpRaw,
+  ]);
+  const buf = await fs.promises.readFile(tmpRaw);
+  await fs.promises.rm(tmpRaw, { force: true }).catch(() => undefined);
+  assert.equal(buf.length, width * height * 3);
+  return buf;
+}
+
+function getRgbAt(buf: Buffer, width: number, x: number, y: number): [number, number, number] {
+  const ix = Math.max(0, Math.min(width - 1, Math.round(x)));
+  const iy = Math.max(0, Math.round(y));
+  const off = (iy * width + ix) * 3;
+  return [buf[off], buf[off + 1], buf[off + 2]];
+}
+
+test('dynamicLayoutAnimation: defaults, easings, finite vs infinite loops, pulse mode, and multi-panel aspect integrity', () => {
+  assert.equal(DEFAULT_DYNAMIC_LAYOUT_ANIMATION.transitionDurationSec, 1.5);
+  assert.equal(DEFAULT_DYNAMIC_LAYOUT_ANIMATION.holdDurationSec, 2.0);
+  assert.equal(DEFAULT_DYNAMIC_LAYOUT_ANIMATION.zoomIntensity, 0.15);
+  assert.equal(DEFAULT_DYNAMIC_LAYOUT_ANIMATION.easing, 'ease-in-out');
+  assert.equal(DEFAULT_DYNAMIC_LAYOUT_ANIMATION.loopInfinite, true);
+
+  assert.equal(applyEasing(0, 'ease-in-out'), 0);
+  assert.equal(applyEasing(1, 'ease-in-out'), 1);
+  assert.ok(applyEasing(0.25, 'ease-in') < applyEasing(0.25, 'ease-out'));
+
+  const baseCfg: SmartLayoutConfig = {
+    enabled: true,
+    autoDetected: true,
+    preset: 'webcam_gameplay',
+    targetAspectRatio: '9:16',
+    camera: { x: 0.05, y: 0.1, width: 0.3, height: 0.45 },
+    webcamRatio: 0.4,
+    intervals: [
+      {
+        start: 0,
+        end: 12,
+        mode: 'webcam_gameplay',
+        regions: {
+          person1: { x: 0.05, y: 0.1, width: 0.3, height: 0.45, faceCx: 0.2, faceCy: 0.3, faceHeight: 0.2 },
+          contentRegion: { x: 0.4, y: 0.05, width: 0.55, height: 0.9 },
+        },
+      },
+    ],
+  };
+
+  const resolved = resolveIntervalCompositionWithSpecs({
+    config: baseCfg,
+    interval: baseCfg.intervals[0],
+    srcWidth: 1920,
+    srcHeight: 1080,
+    roundToEven: false,
+  });
+
+  // 1. Alternating mode with content_first vs creator_first
+  const altCfg: DynamicLayoutAnimationConfig = {
+    ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+    enabled: true,
+    mode: 'alternating',
+    transitionDurationSec: 1.0,
+    holdDurationSec: 1.0,
+    initialDirection: 'content_first',
+    arrangement: 'split_swap',
+    loopInfinite: false,
+    repeatCount: 1,
+  };
+
+  const fHoldA = evaluateDynamicLayoutFrame({
+    config: altCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 0.4,
+    durationSec: 12,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  const fTrans = evaluateDynamicLayoutFrame({
+    config: altCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 1.5,
+    durationSec: 12,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  const fHoldB = evaluateDynamicLayoutFrame({
+    config: altCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 2.5,
+    durationSec: 12,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  // After 1 complete cycle (4s), finite loop holds cleanly at end state without further transitions
+  const fAfterEnd = evaluateDynamicLayoutFrame({
+    config: altCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 10.0,
+    durationSec: 12,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+
+  assert.equal(fHoldA.state.phase, 'hold');
+  assert.equal(fHoldA.state.activeFocusIndex, 1);
+  assert.equal(fTrans.state.phase, 'transition');
+  assert.equal(fHoldB.state.phase, 'hold');
+  assert.equal(fHoldB.state.activeFocusIndex, 0);
+  assert.ok(fHoldA.cells[0].outH < fTrans.cells[0].outH && fTrans.cells[0].outH < fHoldB.cells[0].outH);
+  assert.ok(fHoldA.cells[1].outH > fTrans.cells[1].outH && fTrans.cells[1].outH > fHoldB.cells[1].outH);
+  assert.equal(fAfterEnd.state.phase, 'hold');
+
+  // Aspect ratio preservation (cover crop aspect matches outW/outH)
+  for (const fr of [fHoldA, fTrans, fHoldB]) {
+    for (const c of fr.cells) {
+      assert.ok(c.outX >= 0 && c.outY >= 0);
+      assert.ok(c.outX + c.outW <= fr.canvasWidth + 0.5);
+      assert.ok(c.outY + c.outH <= fr.canvasHeight + 0.5);
+      const cellRatio = c.outW / c.outH;
+      const cropRatio = c.crop.cropW / c.crop.cropH;
+      assert.ok(Math.abs(cellRatio - cropRatio) / cellRatio < 0.03);
+    }
+  }
+
+  // 2. Pulse mode keeps containers fixed and scales zoom smoothly; fixed override stays 1
+  const pulseCfg: DynamicLayoutAnimationConfig = {
+    ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+    enabled: true,
+    mode: 'pulse',
+    zoomIntensity: 0.2,
+    elements: { content: { enabled: false } },
+  };
+  const pStart = evaluateDynamicLayoutFrame({
+    config: pulseCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 0,
+    durationSec: 10,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  const pPeak = evaluateDynamicLayoutFrame({
+    config: pulseCfg,
+    baseFrame: resolved.frame,
+    cellSpecs: resolved.cellSpecs,
+    tSec: 1.75,
+    durationSec: 10,
+    srcWidth: 1920,
+    srcHeight: 1080,
+  });
+  assert.equal(pStart.cells[0].outW, pPeak.cells[0].outW);
+  assert.equal(pStart.cells[0].outH, pPeak.cells[0].outH);
+  assert.ok(pPeak.cells[0].zoomMul > 1.15);
+  assert.equal(pPeak.cells[1].zoomMul, 1);
+
+  // 3. Smart mode with transcript cooldown + fallback when no speech data
+  const noSpeechState = evaluateDynamicAnimationState({
+    tSec: 1.0,
+    durationSec: 10,
+    config: { ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION, enabled: true, mode: 'smart' },
+    cellsCount: 2,
+    cellIds: ['webcam', 'content'],
+    transcriptSegments: [],
+    intervals: [],
+  });
+  assert.equal(noSpeechState.usedSpeechFallback, true);
+  assert.equal(noSpeechState.activeMode, 'alternating');
+
+  const segments: TranscriptSegment[] = [
+    { id: 's1', start: 0.1, end: 3.2, text: 'Criador falando agora', speaker: 'Host', words: [] },
+    // Rapid tiny 0.4s silence shouldn't oscillate because minSwitchIntervalSec = 2.5s
+    { id: 's2', start: 3.6, end: 5.0, text: 'Continua falando', speaker: 'Host', words: [] },
+    { id: 's3', start: 8.5, end: 9.8, text: 'Outro momento', speaker: 'Host', words: [] },
+  ];
+  const smartStateStart = evaluateDynamicAnimationState({
+    tSec: 0.5,
+    durationSec: 10,
+    config: { ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION, enabled: true, mode: 'smart', minSwitchIntervalSec: 2.5 },
+    cellsCount: 2,
+    cellIds: ['webcam', 'content'],
+    transcriptSegments: segments,
+    intervals: baseCfg.intervals,
+    clipStartSec: 0,
+  });
+  assert.equal(smartStateStart.usedSpeechFallback, false);
+  assert.equal(smartStateStart.activeMode, 'smart');
+  assert.equal(smartStateStart.activeFocusIndex, 0); // creator highlighted when speaking
+  const smartStateContent = evaluateDynamicAnimationState({
+    tSec: 7.5,
+    durationSec: 10,
+    config: { ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION, enabled: true, mode: 'smart', minSwitchIntervalSec: 2.5 },
+    cellsCount: 2,
+    cellIds: ['webcam', 'content'],
+    transcriptSegments: segments,
+    intervals: baseCfg.intervals,
+    clipStartSec: 0,
+  });
+  assert.equal(smartStateContent.activeFocusIndex, 1); // content highlighted during extended non-speech
+
+  // Delayed speech starting at 1.2s (after silent intro) should switch cleanly on first speech
+  const delayedSegs: TranscriptSegment[] = [
+    { id: 'd1', start: 1.2, end: 4.5, text: 'Agora começou a falar', speaker: 'Host', words: [] },
+  ];
+  const delayedBefore = evaluateDynamicAnimationState({
+    tSec: 0.4,
+    durationSec: 6,
+    config: { ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION, enabled: true, mode: 'smart', minSwitchIntervalSec: 2.5 },
+    cellsCount: 2,
+    cellIds: ['webcam', 'content'],
+    transcriptSegments: delayedSegs,
+    intervals: baseCfg.intervals,
+    clipStartSec: 0,
+  });
+  const delayedDuring = evaluateDynamicAnimationState({
+    tSec: 2.0,
+    durationSec: 6,
+    config: { ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION, enabled: true, mode: 'smart', minSwitchIntervalSec: 2.5 },
+    cellsCount: 2,
+    cellIds: ['webcam', 'content'],
+    transcriptSegments: delayedSegs,
+    intervals: baseCfg.intervals,
+    clipStartSec: 0,
+  });
+  assert.equal(delayedBefore.activeFocusIndex, 1);
+  assert.equal(delayedDuring.activeFocusIndex, 0);
+
+  // 4. Sanitization clamps out-of-range fields cleanly and preserves custom element overrides
+  const sanitized = sanitizeDynamicLayoutAnimationConfig({
+    enabled: true,
+    transitionDurationSec: 99,
+    holdDurationSec: 0.01,
+    zoomIntensity: 2.0,
+    repeatCount: 100,
+    borderRadius: 999,
+    arrangement: 'floating_focus',
+    cardGapPx: 120,
+    minSwitchIntervalSec: 0.1,
+    elements: {
+      webcam: { stateBScale: 1.35, highlightShare: 0.72 },
+    },
+  });
+  assert.equal(sanitized.transitionDurationSec, 5);
+  assert.equal(sanitized.holdDurationSec, 0.2);
+  assert.equal(sanitized.zoomIntensity, 0.45);
+  assert.equal(sanitized.repeatCount, 30);
+  assert.equal(sanitized.borderRadius, 48);
+  assert.equal(sanitized.arrangement, 'floating_focus');
+  assert.equal(sanitized.cardGapPx, 36);
+  assert.equal(sanitized.minSwitchIntervalSec, 0.8);
+  assert.equal(sanitized.elements?.webcam?.stateBScale, 1.35);
+});
+
+test('dynamicLayoutAnimation FFmpeg E2E: renders floating_focus rounded cards, 16:9 horizontal reaction, pulse, split_screen, and 4-speaker grid with 1:1 preview-to-export spatial parity', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'dyn-layout-e2e-'));
+
+  try {
+    // Source 1280x720 with distinct left (amber #F59E0B) creator cam and right (sky blue #38BDF8) content
+    const srcPath = path.join(tmpDir, 'reaction_src.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x111827:s=1280x720:d=5:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=320:duration=5',
+      '-vf', 'drawbox=x=0:y=20:w=560:h=680:color=0xf59e0b:t=fill,drawbox=x=600:y=20:w=680:h=680:color=0x38bdf8:t=fill',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', srcPath,
+    ]);
+
+    // Case 1: 9:16 Vertical floating_focus + fitContain + rounded corners (borderRadius: 18)
+    const dynFloatingCfg: DynamicLayoutAnimationConfig = {
+      ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+      enabled: true,
+      mode: 'alternating',
+      speed: 'normal',
+      transitionDurationSec: 1.0,
+      holdDurationSec: 1.0,
+      easing: 'ease-in-out',
+      initialDirection: 'content_first',
+      arrangement: 'floating_focus',
+      borderRadius: 18,
+      cardGapPx: 16,
+      stateACreatorShare: 0.3,
+      stateBCreatorShare: 0.65,
+    };
+
+    const smartVertical: SmartLayoutConfig = {
+      enabled: true,
+      autoDetected: true,
+      preset: 'speaker_content',
+      targetAspectRatio: '9:16',
+      camera: { x: 0.02, y: 0.06, width: 0.4, height: 0.86 },
+      webcamRatio: 0.4,
+      speakerTopRatio: 0.4,
+      intervals: [
+        {
+          start: 0,
+          end: 5,
+          mode: 'speaker_content',
+          contentFitContain: true,
+          regions: {
+            person1: { x: 0.02, y: 0.06, width: 0.4, height: 0.86, faceCx: 0.21, faceCy: 0.48, faceHeight: 0.28 },
+            contentRegion: { x: 0.49, y: 0.06, width: 0.49, height: 0.88 },
+          },
+        },
+      ],
+      dynamicAnimation: dynFloatingCfg,
+    };
+
+    const outVertical = path.join(tmpDir, 'vertical_floating.mp4');
+    await renderClipVideo({
+      originalPath: srcPath,
+      outClipPath: outVertical,
+      startTime: 0,
+      endTime: 5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'smart_layout',
+      cropOffsetX: 0.5,
+      smartLayout: smartVertical,
+      subtitleEnabled: false,
+    });
+
+    const probeV = await probeVideo(outVertical);
+    assert.equal(probeV.width, 1080);
+    assert.equal(probeV.height, 1920);
+    assert.equal(probeV.hasAudio, true);
+    assert.ok(Math.abs(probeV.durationSec - 5) < 0.35);
+
+    // Preview-to-Export 1:1 Spatial Parity Check at State A (t=0.4s) & State B (t=2.5s)
+    const resolvedV = resolveIntervalCompositionWithSpecs({
+      config: smartVertical,
+      interval: smartVertical.intervals[0],
+      srcWidth: 1280,
+      srcHeight: 720,
+      roundToEven: true,
+    });
+    const predA = evaluateDynamicLayoutFrame({
+      config: dynFloatingCfg,
+      baseFrame: resolvedV.frame,
+      cellSpecs: resolvedV.cellSpecs,
+      tSec: 0.4,
+      durationSec: 5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      roundToEven: true,
+    });
+    const predB = evaluateDynamicLayoutFrame({
+      config: dynFloatingCfg,
+      baseFrame: resolvedV.frame,
+      cellSpecs: resolvedV.cellSpecs,
+      tSec: 2.5,
+      durationSec: 5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      roundToEven: true,
+    });
+
+    const rgbA = await sampleFrameRgbAtTime(outVertical, 0.4, 1080, 1920);
+    const rgbB = await sampleFrameRgbAtTime(outVertical, 2.5, 1080, 1920);
+
+    // At State A: creator cell center should be warm amber (R > B + 60), outer rounded corner should be dark #09090B
+    const creatorCenterA = getRgbAt(
+      rgbA,
+      1080,
+      predA.cells[0].outX + predA.cells[0].outW / 2,
+      predA.cells[0].outY + predA.cells[0].outH / 2
+    );
+    assert.ok(creatorCenterA[0] > creatorCenterA[2] + 60, `Expected amber creator in State A, got RGB=${creatorCenterA}`);
+    const outerCornerA = getRgbAt(rgbA, 1080, predA.cells[0].outX + 1, predA.cells[0].outY + 1);
+    assert.ok(outerCornerA[0] < 30 && outerCornerA[1] < 30 && outerCornerA[2] < 30, `Expected rounded dark corner in State A, got RGB=${outerCornerA}`);
+
+    // At State B: creator expanded lower down (at y = predB.cells[0].outY + predB.cells[0].outH * 0.8) must STILL be amber (whereas at State A that y was in the gap/content region!)
+    const testY = predB.cells[0].outY + predB.cells[0].outH * 0.8;
+    assert.ok(testY > predA.cells[0].outY + predA.cells[0].outH + 40);
+    const expandedCreatorB = getRgbAt(rgbB, 1080, 540, testY);
+    assert.ok(expandedCreatorB[0] > expandedCreatorB[2] + 60, `Expected expanded amber creator in State B at y=${testY}, got RGB=${expandedCreatorB}`);
+
+    // Case 2: 16:9 Horizontal Reaction Cards (left/right swapping widths)
+    const smartHoriz: SmartLayoutConfig = {
+      ...smartVertical,
+      targetAspectRatio: '16:9',
+      intervals: [
+        {
+          ...smartVertical.intervals[0],
+          contentFitContain: false,
+        },
+      ],
+    };
+    const outHoriz = path.join(tmpDir, 'horiz_floating.mp4');
+    await renderClipVideo({
+      originalPath: srcPath,
+      outClipPath: outHoriz,
+      startTime: 0,
+      endTime: 5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '16:9',
+      framingMode: 'smart_layout',
+      cropOffsetX: 0.5,
+      smartLayout: smartHoriz,
+      subtitleEnabled: false,
+    });
+    const probeH = await probeVideo(outHoriz);
+    assert.equal(probeH.width, 1920);
+    assert.equal(probeH.height, 1080);
+
+    // Mid-screen X=960 is inside right Content (sky-blue) in State A, and inside expanded left Creator (amber) in State B!
+    const rgbHA = await sampleFrameRgbAtTime(outHoriz, 0.4, 1920, 1080);
+    const rgbHB = await sampleFrameRgbAtTime(outHoriz, 2.5, 1920, 1080);
+    const midA = getRgbAt(rgbHA, 1920, 960, 540);
+    const midB = getRgbAt(rgbHB, 1920, 960, 540);
+    assert.ok(midA[2] > midA[0] + 40, `Expected sky-blue content at center in 16:9 State A, got RGB=${midA}`);
+    assert.ok(midB[0] > midB[2] + 40, `Expected amber creator at center in 16:9 State B, got RGB=${midB}`);
+
+    // Case 3: Split Screen mode with Dynamic Layout Animation enabled
+    const splitCfg: SplitScreenConfig = {
+      top: { offsetX: 0, offsetY: 0, zoom: 1, keyframes: [{ t: 0, x: 0.18, y: 0.45, faceHeight: 0.28 }] },
+      bottom: { offsetX: 0, offsetY: 0, zoom: 1, keyframes: [{ t: 0, x: 0.68, y: 0.45, faceHeight: 0.28 }] },
+      swapPositions: false,
+      autoDetected: true,
+      dynamicAnimation: {
+        ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+        enabled: true,
+        mode: 'pulse',
+        zoomIntensity: 0.18,
+      },
+    };
+    const outSplit = path.join(tmpDir, 'split_pulse.mp4');
+    await renderClipVideo({
+      originalPath: srcPath,
+      outClipPath: outSplit,
+      startTime: 0,
+      endTime: 4,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'split_screen',
+      cropOffsetX: 0.5,
+      splitScreen: splitCfg,
+      subtitleEnabled: false,
+    });
+    const probeS = await probeVideo(outSplit);
+    assert.equal(probeS.width, 1080);
+    assert.equal(probeS.height, 1920);
+    assert.ok(Math.abs(probeS.durationSec - 4) < 0.35);
+
+    // Case 4: 4-Speaker 2x2 grid with Smart Animation + Transcript
+    const smartFour: SmartLayoutConfig = {
+      enabled: true,
+      autoDetected: true,
+      preset: 'four_speakers',
+      targetAspectRatio: '9:16',
+      camera: { x: 0.05, y: 0.05, width: 0.4, height: 0.4 },
+      intervals: [
+        {
+          start: 0,
+          end: 4,
+          mode: 'four_speakers',
+          regions: {
+            person1: { x: 0.05, y: 0.05, width: 0.4, height: 0.4, faceCx: 0.25, faceCy: 0.25, faceHeight: 0.2 },
+            person2: { x: 0.55, y: 0.05, width: 0.4, height: 0.4, faceCx: 0.75, faceCy: 0.25, faceHeight: 0.2 },
+            person3: { x: 0.05, y: 0.55, width: 0.4, height: 0.4, faceCx: 0.25, faceCy: 0.75, faceHeight: 0.2 },
+            person4: { x: 0.55, y: 0.55, width: 0.4, height: 0.4, faceCx: 0.75, faceCy: 0.75, faceHeight: 0.2 },
+          },
+        },
+      ],
+      dynamicAnimation: {
+        ...DEFAULT_DYNAMIC_LAYOUT_ANIMATION,
+        enabled: true,
+        mode: 'smart',
+        transitionDurationSec: 0.8,
+        minSwitchIntervalSec: 1.5,
+        borderRadius: 12,
+        cardGapPx: 10,
+      },
+    };
+    const outFour = path.join(tmpDir, 'four_smart.mp4');
+    await renderClipVideo({
+      originalPath: srcPath,
+      outClipPath: outFour,
+      startTime: 0,
+      endTime: 4,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'smart_layout',
+      cropOffsetX: 0.5,
+      smartLayout: smartFour,
+      subtitleEnabled: false,
+      transcriptSegments: [
+        { id: 'f1', start: 0.1, end: 1.8, text: 'Falante um', speaker: 'S1', words: [] },
+        { id: 'f2', start: 2.0, end: 3.8, text: 'Falante dois', speaker: 'S2', words: [] },
+      ],
+    });
+    const probeF = await probeVideo(outFour);
+    assert.equal(probeF.width, 1080);
+    assert.equal(probeF.height, 1920);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('pipOverlay swap_focus: alternates PiP (webcam) and Main video big <-> small on 5s/10s loop in preview math and FFmpeg export (floating_cards & pip_corner)', async () => {
+  const pipCfg: PipOverlayConfig = {
+    enabled: true,
+    videoRelativePath: 'pip_assets/proj/webcam.mp4',
+    srcWidth: 1280,
+    srcHeight: 720,
+    x: 0.6,
+    y: 0.06,
+    width: 0.34,
+    aspectRatio: '9:16',
+    borderRadius: 18,
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+    opacity: 1,
+    loopVideo: true,
+    muted: true,
+    volume: 0.8,
+    animationEnabled: true,
+    animationMode: 'swap_focus',
+    cycleDurationSec: 10,
+    topY: 0.06,
+    bottomY: 0.68,
+    swapIntervalSec: 5,
+    swapTransitionSec: 1.0,
+    swapStyle: 'floating_cards',
+    swapInitialFocus: 'pip_first',
+    swapBigShare: 0.68,
+    swapEasing: 'ease-in-out',
+  };
+
+  // Unit timing checks on 5s loop
+  const fStart = evaluatePipSwapFrame({
+    pip: pipCfg,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 1.0,
+    durationSec: 20,
+  });
+  const fMidSwap = evaluatePipSwapFrame({
+    pip: pipCfg,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 5.5,
+    durationSec: 20,
+  });
+  const fSwapped = evaluatePipSwapFrame({
+    pip: pipCfg,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 7.5,
+    durationSec: 20,
+  });
+  const fLoopedBack = evaluatePipSwapFrame({
+    pip: pipCfg,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1920,
+    mainSrcH: 1080,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 13.0,
+    durationSec: 20,
+  });
+
+  assert.equal(fStart.pip.isBig, true);
+  assert.equal(fStart.main.isBig, false);
+  assert.ok(fStart.pip.outH > fStart.main.outH * 1.8);
+  assert.ok(fMidSwap.pip.outH < fStart.pip.outH && fMidSwap.main.outH > fStart.main.outH);
+  assert.equal(fSwapped.pip.isBig, false);
+  assert.equal(fSwapped.main.isBig, true);
+  assert.ok(fSwapped.main.outH > fSwapped.pip.outH * 1.8);
+  assert.equal(fLoopedBack.pip.isBig, true);
+
+  // Real FFmpeg E2E with 2 distinct videos (Main = sky-blue, PiP/Webcam = amber)
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-swap-e2e-'));
+  try {
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x38bdf8:s=1280x720:d=5:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xf59e0b:s=1280x720:d=5:r=25',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      pipPath,
+    ]);
+
+    const shortSwapCfg: PipOverlayConfig = {
+      ...pipCfg,
+      videoRelativePath: pipPath,
+      swapIntervalSec: 1.8,
+      swapTransitionSec: 0.6,
+    };
+
+    // Case A: floating_cards (2s hold -> 0.6s swap -> 2s hold)
+    const outCards = path.join(tmpDir, 'pip_swap_cards.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outCards,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: shortSwapCfg,
+      pipVideoPath: pipPath,
+      pipSrcWidth: 1280,
+      pipSrcHeight: 720,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+    });
+    const probeC = await probeVideo(outCards);
+    assert.equal(probeC.width, 1080);
+    assert.equal(probeC.height, 1920);
+
+    // At t=0.5s: PiP (amber) is top big card (covers y=960 -> midpoint is inside PiP!)
+    // At t=3.2s: Main (sky-blue) expanded from bottom (covers y=960 -> midpoint is inside Main!)
+    const rgbC_A = await sampleFrameRgbAtTime(outCards, 0.5, 1080, 1920);
+    const rgbC_B = await sampleFrameRgbAtTime(outCards, 3.2, 1080, 1920);
+    const midC_A = getRgbAt(rgbC_A, 1080, 540, 960);
+    const midC_B = getRgbAt(rgbC_B, 1080, 540, 960);
+    assert.ok(midC_A[0] > midC_A[2] + 60, `Expected amber PiP at y=960 in State A, got RGB=${midC_A}`);
+    assert.ok(midC_B[2] > midC_B[0] + 60, `Expected sky-blue Main at y=960 in State B, got RGB=${midC_B}`);
+
+    // Case B: pip_corner (fullscreen <-> corner PiP swap)
+    const outCorner = path.join(tmpDir, 'pip_swap_corner.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outCorner,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: {
+        ...shortSwapCfg,
+        swapStyle: 'pip_corner',
+      },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 1280,
+      pipSrcHeight: 720,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+    });
+    const probeP = await probeVideo(outCorner);
+    assert.equal(probeP.width, 1080);
+    assert.equal(probeP.height, 1920);
+
+    // At t=0.5s: PiP (amber) is fullscreen, Main (blue) is corner (top-right). Bottom-left (100, 1750) is amber!
+    // At t=3.2s: Main (blue) is fullscreen, PiP (amber) is corner (top-right). Bottom-left (100, 1750) is blue!
+    const rgbP_A = await sampleFrameRgbAtTime(outCorner, 0.5, 1080, 1920);
+    const rgbP_B = await sampleFrameRgbAtTime(outCorner, 3.2, 1080, 1920);
+    const cornerFullA = getRgbAt(rgbP_A, 1080, 100, 1750);
+    const cornerSmallA = getRgbAt(rgbP_A, 1080, 820, 260);
+    const cornerFullB = getRgbAt(rgbP_B, 1080, 100, 1750);
+    const cornerSmallB = getRgbAt(rgbP_B, 1080, 820, 260);
+    assert.ok(cornerFullA[0] > cornerFullA[2] + 60, `Expected amber fullscreen in State A, got RGB=${cornerFullA}`);
+    assert.ok(cornerSmallA[2] > cornerSmallA[0] + 60, `Expected blue corner window in State A, got RGB=${cornerSmallA}`);
+    assert.ok(cornerFullB[2] > cornerFullB[0] + 60, `Expected blue fullscreen in State B, got RGB=${cornerFullB}`);
+    assert.ok(cornerSmallB[0] > cornerSmallB[2] + 60, `Expected amber corner window in State B, got RGB=${cornerSmallB}`);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('pipOverlay custom swap_focus: independent Estado A & B sizing (1:1 webcam + 16:9 video) and overlapping z-order parity in FFmpeg export', async () => {
+  const customCfg: PipOverlayConfig = {
+    enabled: true,
+    videoRelativePath: 'pip_assets/proj/webcam.mp4',
+    srcWidth: 1280,
+    srcHeight: 720,
+    x: 0.05,
+    y: 0.1,
+    width: 0.34,
+    aspectRatio: '1:1',
+    borderRadius: 16,
+    borderWidth: 0,
+    borderColor: '#FFFFFF',
+    opacity: 1,
+    loopVideo: true,
+    muted: true,
+    volume: 0.8,
+    animationEnabled: true,
+    animationMode: 'swap_focus',
+    cycleDurationSec: 10,
+    topY: 0.06,
+    bottomY: 0.68,
+    swapIntervalSec: 1.8,
+    swapTransitionSec: 0.6,
+    swapStyle: 'custom',
+    swapInitialFocus: 'pip_first',
+    swapBigShare: 0.68,
+    swapEasing: 'ease-in-out',
+    // On 1920x1080 (16:9):
+    // Estado A: PiP (amber) 1:1 on left, Main (blue) 16:9 on right, PiP in front (zIndex 2 vs 1)
+    swapStateA: {
+      pip: { x: 0.04, y: 0.15, width: 0.394, height: 0.7, aspectRatio: '1:1', borderRadius: 16, zIndex: 2 },
+      main: { x: 0.46, y: 0.25, width: 0.5, height: 0.5, aspectRatio: '16:9', borderRadius: 12, zIndex: 1 },
+    },
+    // Estado B: Main (blue) big overlapping center-left IN FRONT (zIndex 2), PiP (amber) 1:1 corner overlap on right (zIndex 1)
+    swapStateB: {
+      pip: { x: 0.65, y: 0.2, width: 0.3, height: 0.533, aspectRatio: '1:1', borderRadius: 16, zIndex: 1 },
+      main: { x: 0.06, y: 0.1, width: 0.72, height: 0.72, aspectRatio: '16:9', borderRadius: 12, zIndex: 2 },
+    },
+  };
+
+  // Unit check: State A vs State B aspect ratios & zIndex swap
+  const evalA = evaluatePipSwapFrame({
+    pip: customCfg,
+    outW: 1920,
+    outH: 1080,
+    mainSrcW: 1280,
+    mainSrcH: 720,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 0.4,
+    durationSec: 4.5,
+  });
+  const evalB = evaluatePipSwapFrame({
+    pip: customCfg,
+    outW: 1920,
+    outH: 1080,
+    mainSrcW: 1280,
+    mainSrcH: 720,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 3.1,
+    durationSec: 4.5,
+  });
+
+  // Webcam 1:1 box in pixels (~756x756), Main 16:9 box (~960x540)
+  assert.ok(Math.abs(evalA.pip.outW / evalA.pip.outH - 1) < 0.02);
+  assert.ok(Math.abs(evalA.main.outW / evalA.main.outH - 16 / 9) < 0.02);
+  assert.equal(evalA.pip.zIndex, 2);
+  assert.equal(evalA.main.zIndex, 1);
+  assert.equal(evalB.main.zIndex, 2);
+  assert.equal(evalB.pip.zIndex, 1);
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-custom-e2e-'));
+  try {
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x38bdf8:s=1280x720:d=4.5:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xf59e0b:s=1280x720:d=4.5:r=25',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      pipPath,
+    ]);
+
+    const outCustom = path.join(tmpDir, 'pip_custom.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outCustom,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: true,
+      aspectRatio: '16:9',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: { ...customCfg, videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 1280,
+      pipSrcHeight: 720,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+    });
+    const probeCustom = await probeVideo(outCustom);
+    assert.equal(probeCustom.width, 1920);
+    assert.equal(probeCustom.height, 1080);
+
+    // State A (t=0.5s):
+    // - Top dark margin (960, 40) stays #09090B canvas backdrop (not stretched full height!)
+    // - Left PiP (420, 540) is amber
+    // - Right Main (1400, 540) is blue
+    const rgbA = await sampleFrameRgbAtTime(outCustom, 0.5, 1920, 1080);
+    const marginTopA = getRgbAt(rgbA, 1920, 960, 40);
+    const leftPipA = getRgbAt(rgbA, 1920, 420, 540);
+    const rightMainA = getRgbAt(rgbA, 1920, 1400, 540);
+    assert.ok(marginTopA[0] < 30 && marginTopA[1] < 30 && marginTopA[2] < 30, `Expected dark backdrop in top margin, got RGB=${marginTopA}`);
+    assert.ok(leftPipA[0] > leftPipA[2] + 60, `Expected amber PiP left in State A, got RGB=${leftPipA}`);
+    assert.ok(rightMainA[2] > rightMainA[0] + 60, `Expected blue Main right in State A, got RGB=${rightMainA}`);
+
+    // State B (t=3.2s):
+    // - Overlap region x=0.70 (1344, 540): BOTH Main (0.06..0.78) and PiP (0.65..0.95) cover this pixel,
+    //   and Main has zIndex 2 > PiP zIndex 1 -> MUST be blue Main on top!
+    // - Far-right PiP non-overlapped region x=0.88 (1690, 540): MUST be amber PiP!
+    const rgbB = await sampleFrameRgbAtTime(outCustom, 3.2, 1920, 1080);
+    const overlapB = getRgbAt(rgbB, 1920, 1344, 540);
+    const rightPipB = getRgbAt(rgbB, 1920, 1690, 540);
+    assert.ok(overlapB[2] > overlapB[0] + 60, `Expected blue Main on top in overlap at State B, got RGB=${overlapB}`);
+    assert.ok(rightPipB[0] > rightPipB[2] + 60, `Expected amber PiP exposed on right in State B, got RGB=${rightPipB}`);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+
