@@ -1,6 +1,7 @@
 import type React from 'react';
 import type {
   AspectRatio,
+  BorderImageTransform,
   FramingMode,
   MediaCropRect,
   MediaLibraryItem,
@@ -14,7 +15,12 @@ import type {
   TimelineMediaSequenceConfig,
   TimelineSequenceItem,
 } from '../../types/studio';
-import { getCanvasAspectNumeric, getPipAspectNumeric } from './pipOverlayUtils';
+import {
+  getCanvasAspectNumeric,
+  getPipAspectNumeric,
+  normalizePipHexColor,
+  sanitizeClientBorderImageTransform,
+} from './pipOverlayUtils';
 
 export const MEDIA_DND_MIME = 'application/x-clipper-media';
 
@@ -344,6 +350,8 @@ export interface ComputedMainStageLayout {
   scale: number;
   fitMode: TimelineMediaOverlayFit;
   borderRadius: number;
+  borderWidth: number;
+  borderColor: string;
   widthNorm: number;
   heightNorm: number;
   maxX: number;
@@ -356,6 +364,9 @@ export interface ComputedMainStageLayout {
   heightPct: number;
   flipX: boolean;
   flipY: boolean;
+  borderImageRelativePath?: string;
+  borderImageFilename?: string;
+  borderImageTransform?: BorderImageTransform;
   isIdentity: boolean;
 }
 
@@ -388,8 +399,20 @@ export function computeMainStageBoxLayout(params: {
   const borderRadius = Math.round(
     clamp(Number(transform?.borderRadius ?? 0), 0, 48, 0)
   );
+  const borderWidth = Math.round(
+    clamp(Number(transform?.borderWidth ?? 0), 0, 24, 0)
+  );
+  const borderColor = normalizePipHexColor(transform?.borderColor, '#FFFFFF');
   const flipX = Boolean(transform?.flipX);
   const flipY = Boolean(transform?.flipY);
+  const borderImageRelativePath = transform?.borderImageRelativePath || undefined;
+  const borderImageFilename = borderImageRelativePath
+    ? transform?.borderImageFilename || undefined
+    : undefined;
+  const borderImageTransform =
+    borderImageRelativePath && transform?.borderImageTransform
+      ? sanitizeClientBorderImageTransform(transform.borderImageTransform)
+      : undefined;
 
   let widthNorm = scale;
   let heightNorm = scale;
@@ -435,6 +458,8 @@ export function computeMainStageBoxLayout(params: {
     scale,
     fitMode,
     borderRadius,
+    borderWidth,
+    borderColor,
     widthNorm,
     heightNorm,
     maxX,
@@ -447,12 +472,17 @@ export function computeMainStageBoxLayout(params: {
     heightPct: heightNorm * 100,
     flipX,
     flipY,
+    borderImageRelativePath,
+    borderImageFilename,
+    borderImageTransform,
     isIdentity:
       scale >= 0.995 &&
       fitMode === 'cover' &&
       borderRadius === 0 &&
+      borderWidth === 0 &&
       !flipX &&
-      !flipY,
+      !flipY &&
+      !borderImageRelativePath,
   };
 }
 
@@ -466,9 +496,35 @@ export function sanitizeClientMainTransform(
   const borderRadius = Math.round(
     clamp(Number(raw.borderRadius ?? 0), 0, 48, 0)
   );
+  const borderWidth = Math.round(
+    clamp(Number(raw.borderWidth ?? 0), 0, 24, 0)
+  );
+  const borderColor = normalizePipHexColor(raw.borderColor, '#FFFFFF');
   const flipX = Boolean(raw.flipX);
   const flipY = Boolean(raw.flipY);
-  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !flipX && !flipY) {
+  const borderImageRelativePath =
+    typeof raw.borderImageRelativePath === 'string' && raw.borderImageRelativePath.trim()
+      ? raw.borderImageRelativePath.trim()
+      : undefined;
+  const borderImageFilename =
+    borderImageRelativePath &&
+    typeof raw.borderImageFilename === 'string' &&
+    raw.borderImageFilename.trim()
+      ? raw.borderImageFilename.trim()
+      : undefined;
+  const borderImageTransform =
+    borderImageRelativePath && raw.borderImageTransform
+      ? sanitizeClientBorderImageTransform(raw.borderImageTransform)
+      : undefined;
+  if (
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    borderWidth === 0 &&
+    !flipX &&
+    !flipY &&
+    !borderImageRelativePath
+  ) {
     return null;
   }
   return {
@@ -477,8 +533,16 @@ export function sanitizeClientMainTransform(
     y: Number(clamp(Number(raw.y ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
     fitMode,
     borderRadius,
+    ...(borderWidth > 0 ? { borderWidth, borderColor } : {}),
     ...(flipX ? { flipX: true } : {}),
     ...(flipY ? { flipY: true } : {}),
+    ...(borderImageRelativePath
+      ? {
+          borderImageRelativePath,
+          ...(borderImageFilename ? { borderImageFilename } : {}),
+          ...(borderImageTransform ? { borderImageTransform } : {}),
+        }
+      : {}),
   };
 }
 

@@ -565,6 +565,9 @@ export function evaluatePipSwapFrame(params: {
   pipSrcW: number;
   pipSrcH: number;
   mainCropOffsetX?: number;
+  mainBorderWidth?: number;
+  mainBorderColor?: string;
+  mainHasBorderImage?: boolean;
   tSec: number;
   durationSec: number;
   roundToEven?: boolean;
@@ -578,6 +581,9 @@ export function evaluatePipSwapFrame(params: {
     pipSrcW,
     pipSrcH,
     mainCropOffsetX = 0.5,
+    mainBorderWidth = 0,
+    mainBorderColor = '#FFFFFF',
+    mainHasBorderImage = false,
     tSec,
     durationSec,
     roundToEven = false,
@@ -803,6 +809,13 @@ export function evaluatePipSwapFrame(params: {
     const mainArea = mW * mH;
     const pipArea = pW * pH;
 
+    const customMainBorderW = mainHasBorderImage
+      ? 0
+      : Math.max(0, Math.round(clamp(Number(mainBorderWidth ?? 0), 0, 24) * scaleFactor));
+    const customPipBorderW = pip.borderImageRelativePath
+      ? 0
+      : Math.max(0, Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor));
+
     return {
       style,
       canvasWidth: outW,
@@ -822,8 +835,8 @@ export function evaluatePipSwapFrame(params: {
         offsetX: mainCropOffsetX,
         zIndex: mZ,
         borderRadius: mR,
-        borderWidth: 0,
-        borderColor: pip.borderColor || '#FFFFFF',
+        borderWidth: customMainBorderW,
+        borderColor: mainBorderColor || '#FFFFFF',
         opacity: 1,
         isBig: mainArea >= pipArea,
         roundToEven,
@@ -841,7 +854,7 @@ export function evaluatePipSwapFrame(params: {
         offsetX: 0.5,
         zIndex: pZ,
         borderRadius: pR,
-        borderWidth: 0,
+        borderWidth: customPipBorderW,
         borderColor: pip.borderColor || '#FFFFFF',
         opacity: pip.opacity ?? 1,
         isBig: pipArea >= mainArea,
@@ -889,6 +902,13 @@ export function evaluatePipSwapFrame(params: {
   const mainShare = firstIsPip ? share1 : share0;
   const pipShare = firstIsPip ? share0 : share1;
 
+  const cardMainBorderW = mainHasBorderImage
+    ? 0
+    : Math.max(0, Math.round(clamp(Number(mainBorderWidth ?? 0), 0, 24) * scaleFactor));
+  const cardPipBorderW = pip.borderImageRelativePath
+    ? 0
+    : Math.max(0, Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor));
+
   return {
     style,
     canvasWidth: outW,
@@ -908,8 +928,8 @@ export function evaluatePipSwapFrame(params: {
       offsetX: mainCropOffsetX,
       zIndex: 1,
       borderRadius: cardRadius,
-      borderWidth: 0,
-      borderColor: pip.borderColor || '#FFFFFF',
+      borderWidth: cardMainBorderW,
+      borderColor: mainBorderColor || '#FFFFFF',
       opacity: 1,
       isBig: mainShare >= pipShare,
       roundToEven,
@@ -927,7 +947,7 @@ export function evaluatePipSwapFrame(params: {
       offsetX: 0.5,
       zIndex: 2,
       borderRadius: cardRadius,
-      borderWidth: 0,
+      borderWidth: cardPipBorderW,
       borderColor: pip.borderColor || '#FFFFFF',
       opacity: pip.opacity ?? 1,
       isBig: pipShare >= mainShare,

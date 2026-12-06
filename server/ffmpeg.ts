@@ -1218,13 +1218,27 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
       params.pipVideoPath &&
       fs.existsSync(params.pipVideoPath)
   );
+  const pipSwapNonCornerInAdaptive = Boolean(
+    pipSwapActiveForExport && (params.pipOverlay?.swapStyle ?? 'floating_cards') !== 'pip_corner'
+  );
+  const mainTransformForAdaptiveCanvas =
+    pipSwapNonCornerInAdaptive && params.mainTransform
+      ? {
+          ...params.mainTransform,
+          borderRadius: 0,
+          borderWidth: 0,
+          borderImageRelativePath: undefined,
+          borderImageFilename: undefined,
+          borderImageTransform: undefined,
+        }
+      : params.mainTransform;
   const mainCanvasPlan = await buildMainCanvasTransformAndBackgroundPlan({
     inVideoLabel: '[vadapt]',
     outVideoLabel: '[vadapt_main]',
     outW: 1080,
     outH: 1920,
     durationSec: effectiveDuration,
-    mainTransform: params.mainTransform,
+    mainTransform: mainTransformForAdaptiveCanvas,
     mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
     cacheDir: mainCacheDir,
     firstInputIndex: 1 + audioPlan.extraInputCount,
@@ -1245,6 +1259,7 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     outHeight: 1920,
     clipDurationSec: effectiveDuration,
     firstInputIndex: 1 + audioPlan.extraInputCount + mainCanvasPlan.inputCount,
+    mainTransform: params.mainTransform,
     mainBackground: params.mainBackground,
   });
   filters.push(...pipPlan.filterChain);
@@ -1394,6 +1409,20 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       params.pipVideoPath &&
       fs.existsSync(params.pipVideoPath)
   );
+  const pipSwapNonCornerForExport = Boolean(
+    pipSwapActiveForExport && (params.pipOverlay?.swapStyle ?? 'floating_cards') !== 'pip_corner'
+  );
+  const mainTransformForCanvasPlan =
+    pipSwapNonCornerForExport && params.mainTransform
+      ? {
+          ...params.mainTransform,
+          borderRadius: 0,
+          borderWidth: 0,
+          borderImageRelativePath: undefined,
+          borderImageFilename: undefined,
+          borderImageTransform: undefined,
+        }
+      : params.mainTransform;
 
   if (framingMode === 'smart_layout' && params.smartLayout?.enabled !== false) {
     const baseConfig = params.smartLayout;
@@ -1450,7 +1479,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       outW: renderedOutW,
       outH: renderedOutH,
       durationSec: effectiveDuration,
-      mainTransform: params.mainTransform,
+      mainTransform: mainTransformForCanvasPlan,
       mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
       cacheDir: pipCacheDir,
       firstInputIndex: 1 + audioPlan.extraInputCount + dynInputCount,
@@ -1471,6 +1500,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       outHeight: renderedOutH,
       clipDurationSec: effectiveDuration,
       firstInputIndex: 1 + audioPlan.extraInputCount + dynInputCount + mainCanvasPlan.inputCount,
+      mainTransform: params.mainTransform,
       mainBackground: params.mainBackground,
     });
     filters.push(...pipPlan.filterChain);
@@ -1562,7 +1592,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         outW: 1080,
         outH: 1920,
         durationSec: effectiveDuration,
-        mainTransform: params.mainTransform,
+        mainTransform: mainTransformForCanvasPlan,
         mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
         cacheDir: pipCacheDir,
         firstInputIndex: 1 + audioPlan.extraInputCount + dynGraph.extraInputCount,
@@ -1582,6 +1612,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         clipDurationSec: effectiveDuration,
         firstInputIndex:
           1 + audioPlan.extraInputCount + dynGraph.extraInputCount + mainCanvasPlan.inputCount,
+        mainTransform: params.mainTransform,
         mainBackground: params.mainBackground,
       });
       const hasEmojiOverlays = Boolean(params.emojiOverlays?.length);
@@ -1696,7 +1727,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         outW: 1080,
         outH: 1920,
         durationSec: effectiveDuration,
-        mainTransform: params.mainTransform,
+        mainTransform: mainTransformForCanvasPlan,
         mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
         cacheDir: pipCacheDir,
         firstInputIndex: 1 + audioPlan.extraInputCount,
@@ -1715,6 +1746,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         outHeight: 1920,
         clipDurationSec: effectiveDuration,
         firstInputIndex: 1 + audioPlan.extraInputCount + mainCanvasPlan.inputCount,
+        mainTransform: params.mainTransform,
         mainBackground: params.mainBackground,
       });
       const emojiPlan = await buildFfmpegEmojiOverlayPlan({
@@ -1803,7 +1835,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       params.mainTransform &&
         (params.mainTransform.scale < 0.995 ||
           params.mainTransform.fitMode === 'contain' ||
-          (params.mainTransform.borderRadius ?? 0) > 0)
+          (params.mainTransform.borderRadius ?? 0) > 0 ||
+          (params.mainTransform.borderWidth ?? 0) > 0 ||
+          Boolean(params.mainTransform.borderImageRelativePath))
     );
     const wantsContainMain = params.mainTransform?.fitMode === 'contain';
 
@@ -1920,8 +1954,8 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         !params.manualCrop &&
         params.selectedAiLayout !== 'fit' &&
         !wantsContainMain &&
-        !hasMainTransform &&
-        !hasMainFlip
+        !hasMainFlip &&
+        (!hasMainTransform || pipSwapNonCornerForExport)
     );
     if (bypassBaseForPipSwap) {
       baseFilters = [];
@@ -1949,7 +1983,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           outW,
           outH,
           durationSec: effectiveDuration,
-          mainTransform: params.mainTransform,
+          mainTransform: mainTransformForCanvasPlan,
           mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
           cacheDir: pipCacheDir,
           firstInputIndex: 1 + audioPlan.extraInputCount,
@@ -1976,6 +2010,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
             mainCropOffsetX: cropOffsetX,
           }
         : {}),
+      mainTransform: params.mainTransform,
       mainBackground: params.mainBackground,
       fps: params.srcFps,
     });

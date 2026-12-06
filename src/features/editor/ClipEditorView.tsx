@@ -32,6 +32,7 @@ import {
   Menu,
   Mic,
   Minimize2,
+  Move,
   Music,
   Palette,
   PanelRightClose,
@@ -83,6 +84,8 @@ import { CropStageOverlay } from './CropStageOverlay';
 import { ExportSidebar, type ExportSidebarPayload } from './ExportSidebar';
 import { MediaLibraryPanel, type SelectedTimelineMediaLayer } from './MediaLibraryPanel';
 import { PipOverlayPanel, type PipVideoChoice } from './PipOverlayPanel';
+import { BorderTransformControls } from './BorderTransformControls';
+import { StageBorderOverlay } from './StageBorderOverlay';
 import { StageAlignmentGuidesOverlay } from './StageAlignmentGuidesOverlay';
 import {
   collectStageAlignBoxesFromContainer,
@@ -94,6 +97,8 @@ import {
   createDefaultClientPipOverlay,
   getCanvasAspectNumeric,
   getPipAspectNumeric,
+  normalizePipHexColor,
+  parsePipHexColor,
   resolvePipStreamUrl,
 } from './pipOverlayUtils';
 import {
@@ -313,9 +318,11 @@ const MIN_TIMELINE_HEIGHT_PX = 160;
 
 type SelectedStageComponent =
   | { kind: 'main' }
+  | { kind: 'main_border' }
   | { kind: 'autohook' }
   | { kind: 'motion_element'; id: string }
   | { kind: 'pip' }
+  | { kind: 'pip_border' }
   | { kind: 'subtitle' };
 
 type EditorClipboardItem =
@@ -700,6 +707,11 @@ export function ClipEditorView({
   const [mainBackground, setMainBackground] = useState<TimelineMainBackgroundConfig | null>(null);
   const [uploadingMainBgImage, setUploadingMainBgImage] = useState(false);
   const mainBgFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingMainBorderImage, setUploadingMainBorderImage] = useState(false);
+  const mainBorderFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [mainBorderMode, setMainBorderMode] = useState<'color' | 'png'>('color');
+  const [mainBorderColorInput, setMainBorderColorInput] = useState('#FFFFFF');
+  const [uploadingPipBorderImage, setUploadingPipBorderImage] = useState(false);
   const [manualCrop, setManualCrop] = useState<MediaCropRect | null>(null);
   const [cropEditorTarget, setCropEditorTarget] = useState<
     | { kind: 'main' }
@@ -1174,6 +1186,30 @@ export function ClipEditorView({
     }
     return getMediaLibraryAssetUrl(mainBackground.imageRelativePath, media?.id);
   }, [mainBackground, media?.id]);
+
+  const mainBorderImageUrl = useMemo(() => {
+    if (!mainTransform?.borderImageRelativePath) {
+      return undefined;
+    }
+    return getMediaLibraryAssetUrl(mainTransform.borderImageRelativePath, media?.id);
+  }, [mainTransform?.borderImageRelativePath, media?.id]);
+
+  useEffect(() => {
+    setMainBorderColorInput(normalizePipHexColor(mainTransform?.borderColor, '#FFFFFF'));
+  }, [mainTransform?.borderColor]);
+
+  useEffect(() => {
+    if (mainTransform?.borderImageRelativePath) {
+      setMainBorderMode('png');
+    }
+  }, [mainTransform?.borderImageRelativePath]);
+
+  const pipBorderImageUrl = useMemo(() => {
+    if (!pipOverlay.borderImageRelativePath) {
+      return undefined;
+    }
+    return getMediaLibraryAssetUrl(pipOverlay.borderImageRelativePath, media?.id);
+  }, [pipOverlay.borderImageRelativePath, media?.id]);
 
   useEffect(() => {
     if (!media?.id) {
@@ -4821,6 +4857,9 @@ export function ClipEditorView({
       pipSrcW: effSwapPipW,
       pipSrcH: effSwapPipH,
       mainCropOffsetX: cropOffsetX,
+      mainBorderWidth: mainStageBoxLayout.borderWidth,
+      mainBorderColor: mainStageBoxLayout.borderColor,
+      mainHasBorderImage: Boolean(mainBorderImageUrl),
       tSec: evalTSec,
       durationSec: clipDuration,
       roundToEven: false,
@@ -4837,6 +4876,9 @@ export function ClipEditorView({
     media?.width,
     media?.height,
     cropOffsetX,
+    mainStageBoxLayout.borderWidth,
+    mainStageBoxLayout.borderColor,
+    mainBorderImageUrl,
     isPlaying,
     pipCustomEditState,
     pipAnimTimeSec,
@@ -5809,14 +5851,39 @@ export function ClipEditorView({
     ) => {
       const resolvedPatch =
         typeof patch === 'function' ? patch(mainStageBoxLayout) : patch;
+      const nextBorderImageRelativePath =
+        resolvedPatch.borderImageRelativePath !== undefined
+          ? resolvedPatch.borderImageRelativePath || undefined
+          : mainTransform?.borderImageRelativePath;
+      const nextBorderImageFilename =
+        resolvedPatch.borderImageFilename !== undefined
+          ? resolvedPatch.borderImageFilename || undefined
+          : resolvedPatch.borderImageRelativePath === ''
+            ? undefined
+            : nextBorderImageRelativePath
+              ? mainTransform?.borderImageFilename
+              : undefined;
+      const nextBorderImageTransform =
+        resolvedPatch.borderImageRelativePath === ''
+          ? undefined
+          : resolvedPatch.borderImageTransform !== undefined
+            ? resolvedPatch.borderImageTransform
+            : nextBorderImageRelativePath
+              ? mainTransform?.borderImageTransform
+              : undefined;
       const nextRaw: TimelineMainTransformConfig = {
         scale: resolvedPatch.scale ?? mainStageBoxLayout.scale,
         x: resolvedPatch.x ?? mainStageBoxLayout.clampedX,
         y: resolvedPatch.y ?? mainStageBoxLayout.clampedY,
         fitMode: resolvedPatch.fitMode ?? mainStageBoxLayout.fitMode,
         borderRadius: resolvedPatch.borderRadius ?? mainStageBoxLayout.borderRadius,
+        borderWidth: resolvedPatch.borderWidth ?? mainStageBoxLayout.borderWidth,
+        borderColor: resolvedPatch.borderColor ?? mainStageBoxLayout.borderColor,
         flipX: resolvedPatch.flipX ?? mainStageBoxLayout.flipX,
         flipY: resolvedPatch.flipY ?? mainStageBoxLayout.flipY,
+        borderImageRelativePath: nextBorderImageRelativePath,
+        borderImageFilename: nextBorderImageFilename,
+        borderImageTransform: nextBorderImageTransform,
       };
       const nextLayout = computeMainStageBoxLayout({
         transform: nextRaw,
@@ -5833,8 +5900,13 @@ export function ClipEditorView({
         y: nextLayout.clampedY,
         fitMode: nextLayout.fitMode,
         borderRadius: nextLayout.borderRadius,
+        borderWidth: nextLayout.borderWidth,
+        borderColor: nextLayout.borderColor,
         flipX: nextLayout.flipX,
         flipY: nextLayout.flipY,
+        borderImageRelativePath: nextLayout.borderImageRelativePath,
+        borderImageFilename: nextLayout.borderImageFilename,
+        borderImageTransform: nextLayout.borderImageTransform,
       });
       setMainTransform(sanitized);
       if (
@@ -5851,6 +5923,9 @@ export function ClipEditorView({
     },
     [
       mainStageBoxLayout,
+      mainTransform?.borderImageRelativePath,
+      mainTransform?.borderImageFilename,
+      mainTransform?.borderImageTransform,
       aspectRatio,
       effectiveMainMedia.width,
       effectiveMainMedia.height,
@@ -5859,6 +5934,60 @@ export function ClipEditorView({
       mainSource,
     ]
   );
+
+  const handleUploadMainBorderImage = async (file: File) => {
+    if (!clip) return;
+    setUploadingMainBorderImage(true);
+    setError(null);
+    try {
+      const { item } = await mediaLibraryApi.upload(clip.projectId, file);
+      setMediaLibraryItems((prev) => [
+        item,
+        ...prev.filter((p) => p.id !== item.id),
+      ]);
+      pushEditorSnapshot();
+      handleUpdateMainTransform({
+        borderImageRelativePath: item.relativePath,
+        borderImageFilename: item.originalFilename,
+      });
+      flashShortcutToast('Moldura PNG aplicada ao vídeo principal');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar moldura PNG.'
+      );
+    } finally {
+      setUploadingMainBorderImage(false);
+    }
+  };
+
+  const handleUploadPipBorderImage = async (file: File) => {
+    if (!clip) return;
+    setUploadingPipBorderImage(true);
+    setError(null);
+    try {
+      const { item } = await mediaLibraryApi.upload(clip.projectId, file);
+      setMediaLibraryItems((prev) => [
+        item,
+        ...prev.filter((p) => p.id !== item.id),
+      ]);
+      pushEditorSnapshot();
+      setPipOverlay((prev) => ({
+        ...prev,
+        borderImageRelativePath: item.relativePath,
+        borderImageFilename: item.originalFilename,
+        ...(prev.videoRelativePath ? { enabled: true } : {}),
+      }));
+      setPreviewMode('live');
+      setCompareView('after');
+      flashShortcutToast('Moldura PNG aplicada à borda do PiP');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao enviar moldura PNG.'
+      );
+    } finally {
+      setUploadingPipBorderImage(false);
+    }
+  };
 
   const handleUploadMainBgImage = async (file: File) => {
     if (!clip) return;
@@ -7182,6 +7311,29 @@ export function ClipEditorView({
     if (selectedStageComponent) {
       if (selectedStageComponent.kind === 'main') {
         return false;
+      }
+      if (selectedStageComponent.kind === 'main_border') {
+        pushEditorSnapshot();
+        handleUpdateMainTransform({
+          borderImageRelativePath: '',
+          borderImageFilename: '',
+          borderImageTransform: undefined,
+        });
+        setSelectedStageComponent({ kind: 'main' });
+        flashShortcutToast('Moldura PNG principal removida');
+        return true;
+      }
+      if (selectedStageComponent.kind === 'pip_border') {
+        pushEditorSnapshot();
+        setPipOverlay((prev) => ({
+          ...prev,
+          borderImageRelativePath: '',
+          borderImageFilename: '',
+          borderImageTransform: undefined,
+        }));
+        setSelectedStageComponent({ kind: 'pip' });
+        flashShortcutToast('Moldura PNG do PiP removida');
+        return true;
       }
       if (selectedStageComponent.kind === 'motion_element') {
         handleDeleteMotionElement(selectedStageComponent.id);
@@ -8619,17 +8771,30 @@ export function ClipEditorView({
                       top: `${pipSwapEval ? pipSwapEval.main.topPct : mainStageBoxLayout.topPct}%`,
                       width: `${pipSwapEval ? pipSwapEval.main.widthPct : mainStageBoxLayout.widthPct}%`,
                       height: `${pipSwapEval ? pipSwapEval.main.heightPct : mainStageBoxLayout.heightPct}%`,
-                      zIndex: pipSwapEval ? pipSwapEval.main.zIndex : 1,
+                      zIndex: pipSwapEval
+                        ? pipSwapEval.style === 'pip_corner'
+                          ? pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex
+                            ? 16
+                            : 2
+                          : pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex
+                            ? 8
+                            : 4
+                        : 1,
                       opacity: pipSwapEval ? pipSwapEval.main.opacity : 1,
                       borderRadius: pipSwapEval
                         ? pipSwapEval.main.borderRadius > 0
                           ? `${(pipSwapEval.main.borderRadius / Math.max(1, pipSwapEval.main.outW)) * 100}% / ${(pipSwapEval.main.borderRadius / Math.max(1, pipSwapEval.main.outH)) * 100}%`
                           : '0px'
                         : `${Math.round(mainStageBoxLayout.borderRadius * 0.5)}px`,
-                      border:
-                        pipSwapEval && pipSwapEval.main.borderWidth > 0
-                          ? `${Math.max(1, Math.round(pipSwapEval.main.borderWidth * 0.45))}px solid ${pipSwapEval.main.borderColor}`
-                          : undefined,
+                      border: mainBorderImageUrl
+                        ? undefined
+                        : pipSwapEval
+                          ? pipSwapEval.main.borderWidth > 0
+                            ? `${Math.max(1, Math.round(pipSwapEval.main.borderWidth * 0.45))}px solid ${pipSwapEval.main.borderColor}`
+                            : undefined
+                          : mainStageBoxLayout.borderWidth > 0
+                            ? `${Math.max(1, Math.round(mainStageBoxLayout.borderWidth * 0.45))}px solid ${mainStageBoxLayout.borderColor}`
+                            : undefined,
                     }}
                     className={`group absolute overflow-hidden ${
                       isCustomSwapInteractive ||
@@ -9530,6 +9695,17 @@ export function ClipEditorView({
                           <Palette className="h-3 w-3" />
                           Fundo
                         </button>
+                        {mainBorderImageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedStageComponent({ kind: 'main_border' })}
+                            title="Arrastar e redimensionar moldura PNG"
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/15 cursor-pointer whitespace-nowrap"
+                          >
+                            <Move className="h-3 w-3" />
+                            Borda PNG
+                          </button>
+                        )}
                         {!mainStageBoxLayout.isIdentity && (
                           <button
                             type="button"
@@ -9549,6 +9725,71 @@ export function ClipEditorView({
                           </button>
                         )}
                       </div>
+                    )}
+
+                  {/* Interactive Main PNG Border Layer (unclipped by video radius so frames wrap cleanly) */}
+                  {mainBorderImageUrl &&
+                    activeComposedSegment.kind === 'main' &&
+                    (!pipSwapEval ||
+                      pipSwapEval.style !== 'pip_corner' ||
+                      pipSwapEval.main.widthPct < 99.5 ||
+                      pipSwapEval.main.heightPct < 99.5 ||
+                      pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex) && (
+                      <StageBorderOverlay
+                        imageUrl={mainBorderImageUrl}
+                        label="Moldura Principal"
+                        accent="amber"
+                        containerRef={pipPreviewContainerRef}
+                        hostBox={{
+                          leftPct: pipSwapEval
+                            ? pipSwapEval.main.leftPct
+                            : mainStageBoxLayout.leftPct,
+                          topPct: pipSwapEval
+                            ? pipSwapEval.main.topPct
+                            : mainStageBoxLayout.topPct,
+                          widthPct: pipSwapEval
+                            ? pipSwapEval.main.widthPct
+                            : mainStageBoxLayout.widthPct,
+                          heightPct: pipSwapEval
+                            ? pipSwapEval.main.heightPct
+                            : mainStageBoxLayout.heightPct,
+                        }}
+                        zIndex={
+                          pipSwapEval
+                            ? (pipSwapEval.style === 'pip_corner'
+                                ? pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex
+                                  ? 16
+                                  : 2
+                                : pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex
+                                  ? 8
+                                  : 4) + 1
+                            : 2
+                        }
+                        baseOpacity={pipSwapEval ? pipSwapEval.main.opacity : 1}
+                        transform={mainTransform?.borderImageTransform}
+                        selected={selectedStageComponent?.kind === 'main_border'}
+                        onSelect={() => {
+                          setSelectedMediaLayer(null);
+                          setPreferMainLayout(true);
+                          setSelectedStageComponent({ kind: 'main_border' });
+                        }}
+                        onDoneSelecting={() =>
+                          setSelectedStageComponent({ kind: 'main' })
+                        }
+                        onBeginMutation={pushEditorSnapshot}
+                        onChange={(nextTx) =>
+                          handleUpdateMainTransform({ borderImageTransform: nextTx })
+                        }
+                        onRemove={() => {
+                          handleUpdateMainTransform({
+                            borderImageRelativePath: '',
+                            borderImageFilename: '',
+                            borderImageTransform: undefined,
+                          });
+                          setSelectedStageComponent({ kind: 'main' });
+                          flashShortcutToast('Moldura PNG removida');
+                        }}
+                      />
                     )}
 
                   {/* Floating Mirror Bar for Main Video during PiP Swap mode */}
@@ -10660,19 +10901,30 @@ export function ClipEditorView({
                         top: `${pipSwapEval ? pipSwapEval.pip.topPct : pipBoxLayout.topPct}%`,
                         width: `${pipSwapEval ? pipSwapEval.pip.widthPct : pipBoxLayout.widthPct}%`,
                         height: `${pipSwapEval ? pipSwapEval.pip.heightPct : pipBoxLayout.heightPct}%`,
-                        zIndex: pipSwapEval ? pipSwapEval.pip.zIndex : 18,
+                        zIndex: pipSwapEval
+                          ? pipSwapEval.style === 'pip_corner'
+                            ? pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                              ? 16
+                              : 2
+                            : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                              ? 8
+                              : 4
+                          : 18,
                         borderRadius: pipSwapEval
                           ? pipSwapEval.pip.borderRadius > 0
                             ? `${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outW)) * 100}% / ${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outH)) * 100}%`
                             : '0px'
                           : `${Math.max(0, Math.round(pipOverlay.borderRadius * 0.38))}px`,
-                        border: pipSwapEval
-                          ? pipSwapEval.pip.borderWidth > 0
-                            ? `${Math.max(1, Math.round(pipSwapEval.pip.borderWidth * 0.45))}px solid ${pipSwapEval.pip.borderColor}`
-                            : 'none'
-                          : pipOverlay.borderWidth > 0
-                            ? `${Math.max(1, Math.round(pipOverlay.borderWidth * 0.45))}px solid ${pipOverlay.borderColor}`
-                            : 'none',
+                        border:
+                          pipBorderImageUrl && (!pipSwapEval || pipSwapEval.pip.widthPct < 99.5)
+                            ? 'none'
+                            : pipSwapEval
+                              ? pipSwapEval.pip.borderWidth > 0
+                                ? `${Math.max(1, Math.round(pipSwapEval.pip.borderWidth * 0.45))}px solid ${pipSwapEval.pip.borderColor}`
+                                : 'none'
+                              : pipOverlay.borderWidth > 0
+                                ? `${Math.max(1, Math.round(pipOverlay.borderWidth * 0.45))}px solid ${pipOverlay.borderColor}`
+                                : 'none',
                         opacity: pipSwapEval ? pipSwapEval.pip.opacity : pipOverlay.opacity,
                       }}
                       className={`group absolute overflow-hidden bg-black ${
@@ -10988,6 +11240,26 @@ export function ClipEditorView({
                           <FlipVertical2 className="h-3 w-3" />
                           <span>Vertical</span>
                         </button>
+                        {pipBorderImageUrl &&
+                          (!pipSwapEval ||
+                            pipSwapEval.style !== 'pip_corner' ||
+                            pipSwapEval.pip.widthPct < 99.5 ||
+                            pipSwapEval.pip.heightPct < 99.5) && (
+                            <>
+                              <div className="h-3.5 w-px bg-white/15" />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedStageComponent({ kind: 'pip_border' })
+                                }
+                                title="Arrastar e redimensionar moldura PNG do PiP"
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/15 cursor-pointer whitespace-nowrap"
+                              >
+                                <Move className="h-3 w-3" />
+                                <span>Borda PNG</span>
+                              </button>
+                            </>
+                          )}
                         {!isCustomSwapInteractive && (
                           <>
                             <div className="h-3.5 w-px bg-white/15" />
@@ -11008,6 +11280,76 @@ export function ClipEditorView({
                         )}
                       </div>
                     )}
+
+                    {/* Interactive PiP PNG Border Layer */}
+                    {pipBorderImageUrl &&
+                      (!pipSwapEval ||
+                        pipSwapEval.style !== 'pip_corner' ||
+                        pipSwapEval.pip.widthPct < 99.5 ||
+                        pipSwapEval.pip.heightPct < 99.5) && (
+                        <StageBorderOverlay
+                          imageUrl={pipBorderImageUrl}
+                          label="Moldura PiP"
+                          accent="cyan"
+                          containerRef={pipPreviewContainerRef}
+                          hostBox={{
+                            leftPct: pipSwapEval
+                              ? pipSwapEval.pip.leftPct
+                              : pipBoxLayout.leftPct,
+                            topPct: pipSwapEval
+                              ? pipSwapEval.pip.topPct
+                              : pipBoxLayout.topPct,
+                            widthPct: pipSwapEval
+                              ? pipSwapEval.pip.widthPct
+                              : pipBoxLayout.widthPct,
+                            heightPct: pipSwapEval
+                              ? pipSwapEval.pip.heightPct
+                              : pipBoxLayout.heightPct,
+                          }}
+                          zIndex={
+                            (pipSwapEval
+                              ? pipSwapEval.style === 'pip_corner'
+                                ? pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                                  ? 16
+                                  : 2
+                                : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                                  ? 8
+                                  : 4
+                              : 18) + 1
+                          }
+                          baseOpacity={
+                            pipSwapEval ? pipSwapEval.pip.opacity : pipOverlay.opacity
+                          }
+                          transform={pipOverlay.borderImageTransform}
+                          selected={selectedStageComponent?.kind === 'pip_border'}
+                          onSelect={() => {
+                            setSelectedMediaLayer(null);
+                            setSelectedStageComponent({ kind: 'pip_border' });
+                          }}
+                          onDoneSelecting={() =>
+                            setSelectedStageComponent({ kind: 'pip' })
+                          }
+                          onBeginMutation={pushEditorSnapshot}
+                          onChange={(nextTx) => {
+                            setPipOverlay((prev) => ({
+                              ...prev,
+                              borderImageTransform: nextTx,
+                            }));
+                            setPreviewMode('live');
+                            setCompareView('after');
+                          }}
+                          onRemove={() => {
+                            setPipOverlay((prev) => ({
+                              ...prev,
+                              borderImageRelativePath: '',
+                              borderImageFilename: '',
+                              borderImageTransform: undefined,
+                            }));
+                            setSelectedStageComponent({ kind: 'pip' });
+                            flashShortcutToast('Moldura PNG do PiP removida');
+                          }}
+                        />
+                      )}
                   </>
                   );
                 })()}
@@ -11662,13 +12004,28 @@ export function ClipEditorView({
                   setCompareView('after');
                 }}
                 onUploadBgImage={(file) => void handleUploadMainBgImage(file)}
+                uploadingBorderImage={uploadingPipBorderImage}
+                onUploadBorderImage={(file) => void handleUploadPipBorderImage(file)}
+                editingBorderOnStage={selectedStageComponent?.kind === 'pip_border'}
+                onToggleEditBorderOnStage={() => {
+                  setSelectedMediaLayer(null);
+                  setPreviewMode('live');
+                  setCompareView('after');
+                  setSelectedStageComponent((prev) =>
+                    prev?.kind === 'pip_border'
+                      ? { kind: 'pip' }
+                      : { kind: 'pip_border' }
+                  );
+                }}
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
                 clipDurationSec={clipDuration}
                 selectedTarget={
-                  selectedStageComponent?.kind === 'main'
+                  selectedStageComponent?.kind === 'main' ||
+                  selectedStageComponent?.kind === 'main_border'
                     ? 'main'
-                    : selectedStageComponent?.kind === 'pip'
+                    : selectedStageComponent?.kind === 'pip' ||
+                        selectedStageComponent?.kind === 'pip_border'
                       ? 'pip'
                       : null
                 }
@@ -12637,6 +12994,315 @@ export function ClipEditorView({
                       className="w-full accent-white cursor-pointer"
                     />
                   </div>
+
+                  {(() => {
+                    const showMainPngPanel =
+                      mainBorderMode === 'png' || Boolean(mainTransform?.borderImageRelativePath);
+                    const mainBorderColor = normalizePipHexColor(
+                      mainStageBoxLayout.borderColor,
+                      '#FFFFFF'
+                    );
+                    return (
+                      <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-[#09090B] p-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                          <span>Borda do vídeo</span>
+                          <div className="grid grid-cols-2 gap-1 rounded-md bg-[#141418] p-0.5 text-[10px]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMainBorderMode('color');
+                                if (mainTransform?.borderImageRelativePath) {
+                                  pushEditorSnapshot();
+                                  handleUpdateMainTransform({
+                                    borderImageRelativePath: '',
+                                    borderImageFilename: '',
+                                    borderImageTransform: undefined,
+                                  });
+                                }
+                              }}
+                              className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                                !showMainPngPanel
+                                  ? 'bg-white text-zinc-950'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              Cor (Hex)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMainBorderMode('png')}
+                              className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                                showMainPngPanel
+                                  ? 'bg-white text-zinc-950'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              Moldura PNG
+                            </button>
+                          </div>
+                        </div>
+
+                        {showMainPngPanel ? (
+                          <div className="space-y-2">
+                            <input
+                              ref={mainBorderFileInputRef}
+                              type="file"
+                              accept="image/png,image/webp,image/gif,image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleUploadMainBorderImage(file);
+                                e.target.value = '';
+                              }}
+                            />
+
+                            {mainTransform?.borderImageRelativePath && (
+                              <div className="flex items-center gap-2 rounded-md border border-white/15 bg-[#141418] p-1.5">
+                                <div className="h-8 w-8 shrink-0 overflow-hidden rounded border border-zinc-800 bg-zinc-900">
+                                  {mainBorderImageUrl ? (
+                                    <img
+                                      src={mainBorderImageUrl}
+                                      alt={mainTransform.borderImageFilename || 'Moldura PNG'}
+                                      referrerPolicy="no-referrer"
+                                      className="h-full w-full object-contain"
+                                    />
+                                  ) : (
+                                    <ImageIcon className="m-auto h-4 w-4 text-zinc-500" />
+                                  )}
+                                </div>
+                                <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-200">
+                                  {mainTransform.borderImageFilename || 'Moldura PNG'}
+                                </span>
+                                <button
+                                  type="button"
+                                  title="Remover moldura PNG"
+                                  onClick={() => {
+                                    pushEditorSnapshot();
+                                    handleUpdateMainTransform({
+                                      borderImageRelativePath: '',
+                                      borderImageFilename: '',
+                                      borderImageTransform: undefined,
+                                    });
+                                    setMainBorderMode('color');
+                                  }}
+                                  className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-300 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={uploadingMainBorderImage}
+                              onClick={() => mainBorderFileInputRef.current?.click()}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-[#141418] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-zinc-500 hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+                            >
+                              {uploadingMainBorderImage ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  <span>Enviando PNG...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Upload className="h-3.5 w-3.5" />
+                                  <span>
+                                    {mainTransform?.borderImageRelativePath
+                                      ? 'Trocar PNG de borda'
+                                      : 'Enviar PNG de borda'}
+                                  </span>
+                                </>
+                              )}
+                            </button>
+
+                            {mediaLibraryItems.filter((it) => it.kind === 'image').length > 0 && (
+                              <div className="grid grid-cols-4 gap-1.5 max-h-28 overflow-y-auto pr-0.5">
+                                {mediaLibraryItems
+                                  .filter((it) => it.kind === 'image')
+                                  .map((imgItem) => {
+                                    const thumbUrl = getMediaLibraryAssetUrl(
+                                      imgItem.thumbnailRelativePath || imgItem.relativePath,
+                                      media?.id
+                                    );
+                                    const isActiveImg =
+                                      mainTransform?.borderImageRelativePath ===
+                                      imgItem.relativePath;
+                                    return (
+                                      <button
+                                        key={imgItem.id}
+                                        type="button"
+                                        title={imgItem.originalFilename}
+                                        onClick={() => {
+                                          pushEditorSnapshot();
+                                          handleUpdateMainTransform({
+                                            borderImageRelativePath: imgItem.relativePath,
+                                            borderImageFilename: imgItem.originalFilename,
+                                          });
+                                        }}
+                                        className={`relative aspect-square overflow-hidden rounded-md border bg-[#141418] cursor-pointer ${
+                                          isActiveImg
+                                            ? 'border-white ring-1 ring-white'
+                                            : 'border-zinc-800 hover:border-zinc-600'
+                                        }`}
+                                      >
+                                        {thumbUrl ? (
+                                          <img
+                                            src={thumbUrl}
+                                            alt={imgItem.originalFilename}
+                                            referrerPolicy="no-referrer"
+                                            className="h-full w-full object-contain"
+                                          />
+                                        ) : (
+                                          <ImageIcon className="m-auto h-4 w-4 text-zinc-500" />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                            )}
+
+                            {mainTransform?.borderImageRelativePath && (
+                              <BorderTransformControls
+                                value={mainTransform.borderImageTransform}
+                                accent="white"
+                                editingOnStage={selectedStageComponent?.kind === 'main_border'}
+                                onToggleStageEdit={() => {
+                                  setSelectedMediaLayer(null);
+                                  setPreferMainLayout(true);
+                                  setSelectedStageComponent((prev) =>
+                                    prev?.kind === 'main_border'
+                                      ? { kind: 'main' }
+                                      : { kind: 'main_border' }
+                                  );
+                                }}
+                                onChange={(nextTx) =>
+                                  handleUpdateMainTransform({ borderImageTransform: nextTx })
+                                }
+                              />
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                              <span>Espessura</span>
+                              <span className="font-mono text-zinc-200 tabular-nums">
+                                {mainStageBoxLayout.borderWidth}px
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={24}
+                              step={1}
+                              value={mainStageBoxLayout.borderWidth}
+                              onChange={(e) =>
+                                handleUpdateMainTransform({
+                                  borderWidth: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-white cursor-pointer"
+                            />
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="color"
+                                aria-label="Escolher cor hexadecimal da borda do vídeo principal"
+                                value={mainBorderColor}
+                                onChange={(e) => {
+                                  const nextHex = e.target.value.toUpperCase();
+                                  setMainBorderColorInput(nextHex);
+                                  handleUpdateMainTransform({
+                                    borderColor: nextHex,
+                                    borderWidth:
+                                      mainStageBoxLayout.borderWidth === 0
+                                        ? 4
+                                        : mainStageBoxLayout.borderWidth,
+                                  });
+                                }}
+                                className="h-7 w-9 shrink-0 cursor-pointer rounded border border-zinc-700 bg-[#141418] p-0.5"
+                              />
+                              <input
+                                type="text"
+                                aria-label="Código hexadecimal da borda do vídeo principal"
+                                placeholder="#FFFFFF"
+                                maxLength={7}
+                                value={mainBorderColorInput}
+                                onChange={(e) => {
+                                  const raw = e.target.value.toUpperCase();
+                                  setMainBorderColorInput(raw);
+                                  const fullHex = parsePipHexColor(raw, false);
+                                  if (fullHex) {
+                                    handleUpdateMainTransform({
+                                      borderColor: fullHex,
+                                      borderWidth:
+                                        mainStageBoxLayout.borderWidth === 0
+                                          ? 4
+                                          : mainStageBoxLayout.borderWidth,
+                                    });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const resolved = parsePipHexColor(mainBorderColorInput, true);
+                                  if (resolved) {
+                                    setMainBorderColorInput(resolved);
+                                    if (resolved !== mainBorderColor) {
+                                      handleUpdateMainTransform({
+                                        borderColor: resolved,
+                                        borderWidth:
+                                          mainStageBoxLayout.borderWidth === 0
+                                            ? 4
+                                            : mainStageBoxLayout.borderWidth,
+                                      });
+                                    }
+                                  } else {
+                                    setMainBorderColorInput(mainBorderColor);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                className="w-24 rounded-md border border-zinc-800 bg-[#141418] px-2 py-1 font-mono text-[11px] text-zinc-100 uppercase focus:border-white focus:outline-none"
+                              />
+                              <div className="flex flex-1 items-center justify-end gap-1">
+                                {[
+                                  '#FFFFFF',
+                                  '#09090B',
+                                  '#6366F1',
+                                  '#10B981',
+                                  '#F59E0B',
+                                ].map((swatch) => (
+                                  <button
+                                    key={swatch}
+                                    type="button"
+                                    title={swatch}
+                                    aria-label={`Cor da borda ${swatch}`}
+                                    onClick={() => {
+                                      pushEditorSnapshot();
+                                      setMainBorderColorInput(swatch);
+                                      handleUpdateMainTransform({
+                                        borderColor: swatch,
+                                        borderWidth:
+                                          mainStageBoxLayout.borderWidth === 0
+                                            ? 4
+                                            : mainStageBoxLayout.borderWidth,
+                                      });
+                                    }}
+                                    style={{ backgroundColor: swatch }}
+                                    className={`h-4 w-4 rounded-full border transition-transform cursor-pointer ${
+                                      mainBorderColor === swatch
+                                        ? 'scale-110 border-white ring-1 ring-white'
+                                        : 'border-zinc-600'
+                                    }`}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                     <button

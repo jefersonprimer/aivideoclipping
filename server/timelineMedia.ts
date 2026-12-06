@@ -7,6 +7,7 @@ import { computeEvenCropPixels, sanitizeMediaCropRect } from './cropUtils.ts';
 import {
   ensurePipOverlayPngAssets,
   resolvePipRenderPixels,
+  sanitizeBorderImageTransform,
 } from './pipOverlay.ts';
 import { execFfmpegWithProgress } from './ffmpeg.ts';
 import { storage } from './storage.ts';
@@ -219,7 +220,8 @@ export function sanitizeMainSource(
 }
 
 export function sanitizeMainTransform(
-  raw: unknown
+  raw: unknown,
+  projectId?: string
 ): TimelineMainTransformConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Partial<TimelineMainTransformConfig>;
@@ -229,6 +231,10 @@ export function sanitizeMainTransform(
   const borderRadius = Math.round(
     clamp(Number(obj.borderRadius ?? 0), 0, 48, 0)
   );
+  const borderWidth = Math.round(
+    clamp(Number(obj.borderWidth ?? 0), 0, 24, 0)
+  );
+  const borderColor = sanitizeHexColor(obj.borderColor, '#FFFFFF');
   const rawX = Number(obj.x ?? (1 - scale) / 2);
   const rawY = Number(obj.y ?? (1 - scale) / 2);
   const x = Number(clamp(rawX, 0, 0.85, 0).toFixed(3));
@@ -237,7 +243,35 @@ export function sanitizeMainTransform(
   const flipX = Boolean(obj.flipX);
   const flipY = Boolean(obj.flipY);
 
-  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !flipX && !flipY) {
+  let borderImageRelativePath: string | undefined;
+  if (typeof obj.borderImageRelativePath === 'string' && obj.borderImageRelativePath.trim()) {
+    borderImageRelativePath = projectId
+      ? sanitizeAllowedClipAssetPath(obj.borderImageRelativePath, projectId)
+      : obj.borderImageRelativePath.trim();
+  }
+  const borderImageFilename =
+    borderImageRelativePath &&
+    typeof obj.borderImageFilename === 'string' &&
+    obj.borderImageFilename.trim()
+      ? obj.borderImageFilename.trim().slice(0, 140)
+      : borderImageRelativePath
+        ? path.basename(borderImageRelativePath)
+        : undefined;
+
+  const borderImageTransform =
+    borderImageRelativePath && obj.borderImageTransform
+      ? sanitizeBorderImageTransform(obj.borderImageTransform)
+      : undefined;
+
+  if (
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    borderWidth === 0 &&
+    !flipX &&
+    !flipY &&
+    !borderImageRelativePath
+  ) {
     return undefined;
   }
 
@@ -247,8 +281,16 @@ export function sanitizeMainTransform(
     y,
     fitMode,
     borderRadius,
+    ...(borderWidth > 0 ? { borderWidth, borderColor } : {}),
     ...(flipX ? { flipX: true } : {}),
     ...(flipY ? { flipY: true } : {}),
+    ...(borderImageRelativePath
+      ? {
+          borderImageRelativePath,
+          ...(borderImageFilename ? { borderImageFilename } : {}),
+          ...(borderImageTransform ? { borderImageTransform } : {}),
+        }
+      : {}),
   };
 }
 
@@ -257,6 +299,12 @@ function sanitizeHexColor(raw: unknown, fallback = '#09090B'): string {
   const trimmed = raw.trim();
   if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
     return trimmed.toUpperCase();
+  }
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
   }
   return fallback;
 }
@@ -333,6 +381,10 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
   const borderRadius = Math.round(
     clamp(Number(mainTransform?.borderRadius ?? 0), 0, 48, 0)
   );
+  const borderWidth = Math.round(
+    clamp(Number(mainTransform?.borderWidth ?? 0), 0, 24, 0)
+  );
+  const borderColor = sanitizeHexColor(mainTransform?.borderColor, '#FFFFFF');
   const flipX = Boolean(mainTransform?.flipX);
   const flipY = Boolean(mainTransform?.flipY);
   const flipFilters = [flipX ? 'hflip' : '', flipY ? 'vflip' : ''].filter(Boolean).join(',');
@@ -344,13 +396,24 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
           storage.fileExists(mainBackground.imageRelativePath)))
   );
 
+  const hasBorderImage = Boolean(
+    mainTransform?.borderImageRelativePath &&
+      storage.fileExists(mainTransform.borderImageRelativePath)
+  );
+  const scaledBorderPx =
+    borderWidth > 0 && !hasBorderImage
+      ? Math.max(1, Math.min(48, Math.round(borderWidth * (Math.min(outW, outH) / 1080))))
+      : 0;
+
   const isIdentity =
     scale >= 0.995 &&
     fitMode === 'cover' &&
     borderRadius === 0 &&
+    scaledBorderPx === 0 &&
     !flipX &&
     !flipY &&
-    !hasCustomBg;
+    !hasCustomBg &&
+    !hasBorderImage;
 
   if (isIdentity) {
     return {
@@ -362,8 +425,16 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     };
   }
 
-  // Fast path: full-frame mirroring without scaling, rounded corners, or custom background
-  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !hasCustomBg && flipFilters) {
+  // Fast path: full-frame mirroring without scaling, rounded corners, border, or custom background
+  if (
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    scaledBorderPx === 0 &&
+    !hasCustomBg &&
+    !hasBorderImage &&
+    flipFilters
+  ) {
     return {
       applied: true,
       inputArgs: [],
@@ -371,6 +442,72 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
       filterChain: [`${inVideoLabel}${flipFilters},setsar=1${outVideoLabel}`],
       outLabel: outVideoLabel,
     };
+  }
+
+  // Fast path: full-frame video with custom PNG border overlay (no background canvas needed)
+  if (
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    !hasCustomBg &&
+    hasBorderImage &&
+    mainTransform?.borderImageRelativePath
+  ) {
+    const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
+    const fgPrefix = flipFilters ? `${flipFilters},` : '';
+    const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
+    const bdrW = Math.max(16, Math.min(outW * 2, Math.round((outW * bTx.width) / 2) * 2));
+    const bdrH = Math.max(16, Math.min(outH * 2, Math.round((outH * bTx.height) / 2) * 2));
+    const bdrX = Math.round(bTx.x * outW);
+    const bdrY = Math.round(bTx.y * outH);
+    const opacityFilter =
+      (bTx.opacity ?? 1) < 0.995
+        ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
+        : '';
+    return {
+      applied: true,
+      inputArgs: ['-i', borderAbs],
+      inputCount: 1,
+      filterChain: [
+        `${inVideoLabel}${fgPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba[vmain_fg_s]`,
+        `[${firstInputIndex}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[vmain_bdr]`,
+        `[vmain_fg_s][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`,
+      ],
+      outLabel: outVideoLabel,
+    };
+  }
+
+  // Fast path: full-frame video with solid colored border (no background canvas needed)
+  if (
+    scale >= 0.995 &&
+    fitMode === 'cover' &&
+    borderRadius === 0 &&
+    !hasCustomBg &&
+    !hasBorderImage &&
+    scaledBorderPx > 0
+  ) {
+    const { borderPngPath } = await ensurePipOverlayPngAssets({
+      cacheDir,
+      width: outW,
+      height: outH,
+      radiusPx: 0,
+      borderPx: scaledBorderPx,
+      borderColor,
+      opacity: 1,
+    });
+    if (borderPngPath) {
+      const fgPrefix = flipFilters ? `${flipFilters},` : '';
+      return {
+        applied: true,
+        inputArgs: ['-i', borderPngPath],
+        inputCount: 1,
+        filterChain: [
+          `${inVideoLabel}${fgPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba[vmain_fg_s]`,
+          `[vmain_fg_s][${firstInputIndex}:v]overlay=0:0:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`,
+        ],
+        outLabel: outVideoLabel,
+      };
+    }
   }
 
   const canvasRatio = outW / Math.max(1, outH);
@@ -453,14 +590,14 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     maxRadius,
     Math.round(borderRadius * (Math.min(outW, outH) / 640))
   );
-  if (scaledRadiusPx > 0) {
-    const { maskPngPath } = await ensurePipOverlayPngAssets({
+  if (scaledRadiusPx > 0 || scaledBorderPx > 0) {
+    const { maskPngPath, borderPngPath } = await ensurePipOverlayPngAssets({
       cacheDir,
       width: boxW,
       height: boxH,
       radiusPx: scaledRadiusPx,
-      borderPx: 0,
-      borderColor: '#FFFFFF',
+      borderPx: !hasBorderImage ? scaledBorderPx : 0,
+      borderColor,
       opacity: 1,
     });
     if (maskPngPath) {
@@ -470,11 +607,43 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
       filterChain.push(`${readyFgLabel}[vmain_mask]alphamerge[vmain_masked]`);
       readyFgLabel = '[vmain_masked]';
     }
+    if (borderPngPath && !hasBorderImage) {
+      const solidBdrIdx = curIdx++;
+      inputArgs.push('-i', borderPngPath);
+      filterChain.push(
+        `${readyFgLabel}[${solidBdrIdx}:v]overlay=0:0:repeatlast=1[vmain_solid_bdr]`
+      );
+      readyFgLabel = '[vmain_solid_bdr]';
+    }
   }
 
-  filterChain.push(
-    `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
-  );
+  if (hasBorderImage && mainTransform?.borderImageRelativePath) {
+    const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
+    const borderIdx = curIdx++;
+    inputArgs.push('-i', borderAbs);
+    const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
+    const bdrW = Math.max(16, Math.min(outW * 2, Math.round((boxW * bTx.width) / 2) * 2));
+    const bdrH = Math.max(16, Math.min(outH * 2, Math.round((boxH * bTx.height) / 2) * 2));
+    const bdrX = Math.round(xPx + bTx.x * boxW);
+    const bdrY = Math.round(yPx + bTx.y * boxH);
+    const opacityFilter =
+      (bTx.opacity ?? 1) < 0.995
+        ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
+        : '';
+    filterChain.push(
+      `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1[vmain_with_fg]`
+    );
+    filterChain.push(
+      `[${borderIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[vmain_bdr]`
+    );
+    filterChain.push(
+      `[vmain_with_fg][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`
+    );
+  } else {
+    filterChain.push(
+      `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+    );
+  }
 
   return {
     applied: true,

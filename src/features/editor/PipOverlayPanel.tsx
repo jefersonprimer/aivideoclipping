@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowDownUp,
@@ -50,7 +50,12 @@ import {
   resizeSwapBoxProportionally,
   sanitizePipSwapBoxConfig,
 } from '../../lib/pipSwapLayout';
-import { computePipBoxLayout } from './pipOverlayUtils';
+import {
+  computePipBoxLayout,
+  normalizePipHexColor,
+  parsePipHexColor,
+} from './pipOverlayUtils';
+import { BorderTransformControls } from './BorderTransformControls';
 
 export interface PipVideoChoice {
   relativePath: string;
@@ -74,6 +79,10 @@ interface PipOverlayPanelProps {
   uploadingBgImage?: boolean;
   onChangeMainBackground?: (next: TimelineMainBackgroundConfig | null) => void;
   onUploadBgImage?: (file: File) => void;
+  uploadingBorderImage?: boolean;
+  onUploadBorderImage?: (file: File) => void;
+  editingBorderOnStage?: boolean;
+  onToggleEditBorderOnStage?: () => void;
   uploading: boolean;
   uploadProgress?: number;
   clipDurationSec?: number;
@@ -185,6 +194,10 @@ export function PipOverlayPanel({
   uploadingBgImage = false,
   onChangeMainBackground,
   onUploadBgImage,
+  uploadingBorderImage = false,
+  onUploadBorderImage,
+  editingBorderOnStage = false,
+  onToggleEditBorderOnStage,
   uploading,
   uploadProgress = 0,
   clipDurationSec,
@@ -201,6 +214,26 @@ export function PipOverlayPanel({
 }: PipOverlayPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bgFileInputRef = useRef<HTMLInputElement | null>(null);
+  const borderFileInputRef = useRef<HTMLInputElement | null>(null);
+  const normalizedBorderColor = normalizePipHexColor(value.borderColor, '#FFFFFF');
+  const [borderColorInput, setBorderColorInput] = useState(normalizedBorderColor);
+  const [borderMode, setBorderMode] = useState<'color' | 'png'>(
+    value.borderImageRelativePath ? 'png' : 'color'
+  );
+
+  useEffect(() => {
+    setBorderColorInput(normalizePipHexColor(value.borderColor, '#FFFFFF'));
+  }, [value.borderColor]);
+
+  useEffect(() => {
+    if (value.borderImageRelativePath) {
+      setBorderMode('png');
+    }
+  }, [value.borderImageRelativePath]);
+
+  const pipBorderImageUrl = value.borderImageRelativePath
+    ? getMediaLibraryAssetUrl(value.borderImageRelativePath, projectMedia?.id)
+    : undefined;
 
   const canvasDims =
     aspectRatio === '9:16'
@@ -2131,44 +2164,294 @@ export function PipOverlayPanel({
                 className="w-full accent-indigo-500"
               />
             </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span>Borda</span>
-                <span className="font-mono text-zinc-200 tabular-nums">
-                  {value.borderWidth}px
-                </span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <input
-                  type="range"
-                  min={0}
-                  max={10}
-                  step={1}
-                  value={value.borderWidth}
-                  onChange={(e) => patch({ borderWidth: Number(e.target.value) })}
-                  className="flex-1 accent-indigo-500"
-                />
-                <div className="flex items-center gap-1">
-                  {BORDER_COLOR_SWATCHES.map((swatch) => (
-                    <button
-                      key={swatch}
-                      type="button"
-                      aria-label={`Cor da borda ${swatch}`}
-                      onClick={() => patch({ borderColor: swatch })}
-                      style={{ backgroundColor: swatch }}
-                      className={`h-4 w-4 rounded-full border transition-transform cursor-pointer ${
-                        value.borderColor.toUpperCase() === swatch
-                          ? 'scale-110 border-indigo-400 ring-1 ring-indigo-400'
-                          : 'border-zinc-600'
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
-            </div>
           </>
         )}
+
+        <div className="space-y-2">
+          {(() => {
+            const showPngPanel =
+              borderMode === 'png' || Boolean(value.borderImageRelativePath);
+            return (
+              <>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span>Borda</span>
+                  <div className="grid grid-cols-2 gap-1 rounded-md bg-[#121216] p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBorderMode('color');
+                        if (value.borderImageRelativePath) {
+                          patch({
+                            borderImageRelativePath: '',
+                            borderImageFilename: '',
+                            borderImageTransform: undefined,
+                          });
+                        }
+                      }}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                        !showPngPanel
+                          ? 'bg-indigo-500 text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Cor (Hex)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBorderMode('png')}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                        showPngPanel
+                          ? 'bg-indigo-500 text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Moldura PNG
+                    </button>
+                  </div>
+                </div>
+
+                {!value.videoRelativePath ? (
+                  <p className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-200">
+                    Selecione ou envie o Vídeo 2 (PiP) acima para que a borda ou moldura apareça sobre ele.
+                  </p>
+                ) : !value.enabled && showPngPanel ? (
+                  <p className="rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-1.5 text-[10px] leading-snug text-indigo-200">
+                    O PiP está desativado no topo — ao escolher uma moldura ele será ativado automaticamente.
+                  </p>
+                ) : null}
+
+                {showPngPanel ? (
+                <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-[#121216] p-2.5">
+                  <input
+                    ref={borderFileInputRef}
+                    type="file"
+                    accept="image/png,image/webp,image/gif,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file && onUploadBorderImage) {
+                        onUploadBorderImage(file);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                  {value.borderImageRelativePath ? (
+                    <div className="flex items-center gap-2 rounded-md border border-indigo-500/35 bg-[#09090B] p-1.5">
+                      <div className="h-9 w-9 shrink-0 overflow-hidden rounded border border-zinc-800 bg-zinc-900">
+                        {pipBorderImageUrl ? (
+                          <img
+                            src={pipBorderImageUrl}
+                            alt={value.borderImageFilename || 'Moldura PNG'}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <ImageIcon className="m-auto h-4 w-4 text-zinc-500" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[11px] font-medium text-zinc-100">
+                          {value.borderImageFilename || 'Moldura PNG'}
+                        </p>
+                        <p className="text-[10px] text-zinc-500">Aplicada sobre a borda do PiP</p>
+                      </div>
+                      <button
+                        type="button"
+                        title="Remover moldura PNG"
+                        onClick={() => {
+                          patch({
+                            borderImageRelativePath: '',
+                            borderImageFilename: '',
+                            borderImageTransform: undefined,
+                          });
+                          setBorderMode('color');
+                        }}
+                        className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    disabled={uploadingBorderImage || !onUploadBorderImage}
+                    onClick={() => borderFileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-700 bg-[#09090B] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-indigo-400 hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {uploadingBorderImage ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Enviando PNG...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>
+                          {value.borderImageRelativePath ? 'Trocar PNG da borda' : 'Enviar PNG de borda'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {imageLibraryItems.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="block text-[10px] text-zinc-500">
+                        Ou escolha da biblioteca de imagens:
+                      </span>
+                      <div className="grid grid-cols-4 gap-1.5 max-h-28 overflow-y-auto pr-0.5">
+                        {imageLibraryItems.map((imgItem) => {
+                          const thumbUrl = getMediaLibraryAssetUrl(
+                            imgItem.thumbnailRelativePath || imgItem.relativePath,
+                            projectMedia?.id
+                          );
+                          const isActiveBorder =
+                            value.borderImageRelativePath === imgItem.relativePath;
+                          return (
+                            <button
+                              key={imgItem.id}
+                              type="button"
+                              title={imgItem.originalFilename}
+                              onClick={() =>
+                                patch({
+                                  borderImageRelativePath: imgItem.relativePath,
+                                  borderImageFilename: imgItem.originalFilename,
+                                  ...(value.videoRelativePath ? { enabled: true } : {}),
+                                })
+                              }
+                              className={`relative aspect-square overflow-hidden rounded-md border bg-[#09090B] cursor-pointer ${
+                                isActiveBorder
+                                  ? 'border-indigo-400 ring-1 ring-indigo-400'
+                                  : 'border-zinc-800 hover:border-zinc-600'
+                              }`}
+                            >
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt={imgItem.originalFilename}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <ImageIcon className="m-auto h-4 w-4 text-zinc-500" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {value.borderImageRelativePath && (
+                    <BorderTransformControls
+                      value={value.borderImageTransform}
+                      accent="indigo"
+                      editingOnStage={editingBorderOnStage}
+                      onToggleStageEdit={onToggleEditBorderOnStage}
+                      onChange={(nextTx) => patch({ borderImageTransform: nextTx })}
+                    />
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Espessura</span>
+                    <span className="font-mono text-zinc-200 tabular-nums">
+                      {value.borderWidth}px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={24}
+                    step={1}
+                    value={value.borderWidth}
+                    onChange={(e) => patch({ borderWidth: Number(e.target.value) })}
+                    className="w-full accent-indigo-500"
+                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      aria-label="Escolher cor hexadecimal da borda do PiP"
+                      value={normalizedBorderColor}
+                      onChange={(e) => {
+                        const nextHex = e.target.value.toUpperCase();
+                        setBorderColorInput(nextHex);
+                        patch({
+                          borderColor: nextHex,
+                          borderWidth: value.borderWidth === 0 ? 4 : value.borderWidth,
+                        });
+                      }}
+                      className="h-7 w-9 shrink-0 cursor-pointer rounded border border-zinc-700 bg-[#121216] p-0.5"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Código hexadecimal da borda do PiP"
+                      placeholder="#FFFFFF"
+                      maxLength={7}
+                      value={borderColorInput}
+                      onChange={(e) => {
+                        const raw = e.target.value.toUpperCase();
+                        setBorderColorInput(raw);
+                        const fullHex = parsePipHexColor(raw, false);
+                        if (fullHex) {
+                          patch({
+                            borderColor: fullHex,
+                            borderWidth: value.borderWidth === 0 ? 4 : value.borderWidth,
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        const resolved = parsePipHexColor(borderColorInput, true);
+                        if (resolved) {
+                          setBorderColorInput(resolved);
+                          if (resolved !== normalizedBorderColor) {
+                            patch({
+                              borderColor: resolved,
+                              borderWidth: value.borderWidth === 0 ? 4 : value.borderWidth,
+                            });
+                          }
+                        } else {
+                          setBorderColorInput(normalizedBorderColor);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      className="w-24 rounded-md border border-zinc-800 bg-[#121216] px-2 py-1 font-mono text-[11px] text-zinc-100 uppercase focus:border-indigo-500 focus:outline-none"
+                    />
+                    <div className="flex flex-1 items-center justify-end gap-1">
+                      {BORDER_COLOR_SWATCHES.map((swatch) => (
+                        <button
+                          key={swatch}
+                          type="button"
+                          title={swatch}
+                          aria-label={`Cor da borda ${swatch}`}
+                          onClick={() => {
+                            setBorderColorInput(swatch);
+                            patch({
+                              borderColor: swatch,
+                              borderWidth: value.borderWidth === 0 ? 4 : value.borderWidth,
+                            });
+                          }}
+                          style={{ backgroundColor: swatch }}
+                          className={`h-4 w-4 rounded-full border transition-transform cursor-pointer ${
+                            normalizedBorderColor === swatch
+                              ? 'scale-110 border-indigo-400 ring-1 ring-indigo-400'
+                              : 'border-zinc-600'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+              </>
+            );
+          })()}
+            </div>
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-zinc-400">

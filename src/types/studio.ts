@@ -1919,6 +1919,9 @@ export interface PipOverlayConfig {
   borderRadius: number;
   borderWidth: number;
   borderColor: string;
+  borderImageRelativePath?: string;
+  borderImageFilename?: string;
+  borderImageTransform?: BorderImageTransform;
   opacity: number;
   loopVideo: boolean;
   muted: boolean;
@@ -2021,14 +2024,27 @@ export interface TimelineMainSourceConfig {
   hasAudio?: boolean;
 }
 
+export interface BorderImageTransform {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity?: number;
+}
+
 export interface TimelineMainTransformConfig {
   scale: number;
   x: number;
   y: number;
   fitMode?: TimelineMediaOverlayFit;
   borderRadius?: number;
+  borderWidth?: number;
+  borderColor?: string;
   flipX?: boolean;
   flipY?: boolean;
+  borderImageRelativePath?: string;
+  borderImageFilename?: string;
+  borderImageTransform?: BorderImageTransform;
 }
 
 export type TimelineMainBackgroundType = 'none' | 'color' | 'image';

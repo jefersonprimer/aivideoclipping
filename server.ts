@@ -2751,7 +2751,7 @@ async function bootstrap() {
     if (body.mainTransform === null) {
       clip.mainTransform = undefined;
     } else if (body.mainTransform !== undefined) {
-      clip.mainTransform = sanitizeMainTransform(body.mainTransform);
+      clip.mainTransform = sanitizeMainTransform(body.mainTransform, clip.projectId);
     }
 
     if (body.mainBackground === null) {
@@ -3162,6 +3162,21 @@ async function bootstrap() {
           delete incoming.videoRelativePath;
         } else {
           incoming.videoRelativePath = cleanRel;
+        }
+      }
+      if ((incoming.borderImageRelativePath as unknown) === null || incoming.borderImageRelativePath === '') {
+        incoming.borderImageRelativePath = '';
+        incoming.borderImageFilename = '';
+      } else if (typeof incoming.borderImageRelativePath === 'string' && incoming.borderImageRelativePath.length > 0) {
+        const cleanBorderRel = sanitizeAllowedClipAssetPath(
+          incoming.borderImageRelativePath,
+          clip.projectId
+        );
+        if (!cleanBorderRel) {
+          delete incoming.borderImageRelativePath;
+          delete incoming.borderImageFilename;
+        } else {
+          incoming.borderImageRelativePath = cleanBorderRel;
         }
       }
       clip.pipOverlay = sanitizePipOverlayPatch(incoming, clip.pipOverlay);

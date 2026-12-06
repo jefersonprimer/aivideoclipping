@@ -1,12 +1,51 @@
 import { getMediaLibraryAssetUrl } from '../../lib/api';
 import type {
   AspectRatio,
+  BorderImageTransform,
   PipOverlayAspectRatio,
   PipOverlayConfig,
 } from '../../types/studio';
 
 function clamp(value: number, min: number, max: number, fallback: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+export function parsePipHexColor(
+  raw: string | undefined | null,
+  allowShorthand: boolean = true
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^#+/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return `#${trimmed.toUpperCase()}`;
+  }
+  if (allowShorthand && /^[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const expanded = trimmed
+      .split('')
+      .map((ch) => ch + ch)
+      .join('')
+      .toUpperCase();
+    return `#${expanded}`;
+  }
+  return null;
+}
+
+export function normalizePipHexColor(
+  raw: string | undefined | null,
+  fallback: string = '#FFFFFF'
+): string {
+  return parsePipHexColor(raw, true) ?? fallback;
+}
+
+export function sanitizeClientBorderImageTransform(
+  raw?: Partial<BorderImageTransform> | null
+): BorderImageTransform {
+  const width = Number(clamp(Number(raw?.width ?? 1), 0.2, 2.0, 1).toFixed(3));
+  const height = Number(clamp(Number(raw?.height ?? 1), 0.2, 2.0, 1).toFixed(3));
+  const x = Number(clamp(Number(raw?.x ?? 0), -0.6, 0.8, 0).toFixed(3));
+  const y = Number(clamp(Number(raw?.y ?? 0), -0.6, 0.8, 0).toFixed(3));
+  const opacity = Number(clamp(Number(raw?.opacity ?? 1), 0.1, 1, 1).toFixed(2));
+  return { x, y, width, height, opacity };
 }
 
 export function createDefaultClientPipOverlay(
@@ -29,8 +68,16 @@ export function createDefaultClientPipOverlay(
     width: clamp(Number(overrides?.width ?? 0.33), 0.12, 0.88, 0.33),
     aspectRatio: overrides?.aspectRatio ?? 'original',
     borderRadius: Math.round(clamp(Number(overrides?.borderRadius ?? 18), 0, 64, 18)),
-    borderWidth: Math.round(clamp(Number(overrides?.borderWidth ?? 2), 0, 12, 2)),
-    borderColor: overrides?.borderColor || '#FFFFFF',
+    borderWidth: Math.round(clamp(Number(overrides?.borderWidth ?? 2), 0, 24, 2)),
+    borderColor: normalizePipHexColor(overrides?.borderColor, '#FFFFFF'),
+    borderImageRelativePath: overrides?.borderImageRelativePath || undefined,
+    borderImageFilename: overrides?.borderImageRelativePath
+      ? overrides?.borderImageFilename || undefined
+      : undefined,
+    borderImageTransform:
+      overrides?.borderImageRelativePath && overrides?.borderImageTransform
+        ? sanitizeClientBorderImageTransform(overrides.borderImageTransform)
+        : undefined,
     opacity: clamp(Number(overrides?.opacity ?? 1), 0.2, 1, 1),
     loopVideo: overrides?.loopVideo !== false,
     muted: overrides?.muted !== false,
