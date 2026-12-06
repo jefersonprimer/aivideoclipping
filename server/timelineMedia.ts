@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
+import { computeEvenCropPixels, sanitizeMediaCropRect } from './cropUtils.ts';
 import {
   ensurePipOverlayPngAssets,
   resolvePipRenderPixels,
@@ -11,10 +12,10 @@ import { execFfmpegWithProgress } from './ffmpeg.ts';
 import { storage } from './storage.ts';
 import type {
   Clip,
-  MediaCropAspectPreset,
   MediaCropRect,
   MediaLibraryKind,
   PipOverlayAspectRatio,
+  TimelineAudioMuteZone,
   TimelineAudioOverlayItem,
   TimelineLayerFramingMode,
   TimelineMainBackgroundConfig,
@@ -25,6 +26,8 @@ import type {
   TimelineMediaSequenceConfig,
   TimelineSequenceItem,
 } from './types.ts';
+
+export { computeEvenCropPixels, sanitizeMediaCropRect };
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
@@ -38,85 +41,8 @@ const ALLOWED_RATIOS = new Set<PipOverlayAspectRatio>([
   '4:5',
 ]);
 
-const ALLOWED_CROP_PRESETS = new Set<MediaCropAspectPreset>([
-  'free',
-  'original',
-  '9:16',
-  '16:9',
-  '1:1',
-  '4:5',
-]);
-
 function clamp(value: number, min: number, max: number, fallback: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
-}
-
-export function sanitizeMediaCropRect(rawCrop: unknown): MediaCropRect | undefined {
-  if (!rawCrop || typeof rawCrop !== 'object') return undefined;
-  const obj = rawCrop as Partial<MediaCropRect>;
-  const rawX = Number(obj.x ?? 0);
-  const rawY = Number(obj.y ?? 0);
-  const rawW = Number(obj.width ?? 1);
-  const rawH = Number(obj.height ?? 1);
-  if (
-    !Number.isFinite(rawX) ||
-    !Number.isFinite(rawY) ||
-    !Number.isFinite(rawW) ||
-    !Number.isFinite(rawH)
-  ) {
-    return undefined;
-  }
-  const x = Number(clamp(rawX, 0, 0.95, 0).toFixed(4));
-  const y = Number(clamp(rawY, 0, 0.95, 0).toFixed(4));
-  const width = Number(clamp(rawW, 0.05, Math.max(0.05, 1 - x), 1).toFixed(4));
-  const height = Number(clamp(rawH, 0.05, Math.max(0.05, 1 - y), 1).toFixed(4));
-
-  const isFullFrame = x <= 0.002 && y <= 0.002 && width >= 0.996 && height >= 0.996;
-  if (isFullFrame) return undefined;
-
-  const aspectPreset =
-    obj.aspectPreset && ALLOWED_CROP_PRESETS.has(obj.aspectPreset)
-      ? obj.aspectPreset
-      : undefined;
-  const fitMode: TimelineMediaOverlayFit | undefined =
-    obj.fitMode === 'cover' || obj.fitMode === 'contain' ? obj.fitMode : undefined;
-
-  return {
-    x,
-    y,
-    width,
-    height,
-    ...(aspectPreset ? { aspectPreset } : {}),
-    ...(fitMode ? { fitMode } : {}),
-  };
-}
-
-export function computeEvenCropPixels(
-  crop: MediaCropRect,
-  srcWidth: number,
-  srcHeight: number
-): { cropW: number; cropH: number; cropX: number; cropY: number } {
-  const evenSrcW = Math.max(2, srcWidth - (srcWidth % 2));
-  const evenSrcH = Math.max(2, srcHeight - (srcHeight % 2));
-  const minDimW = Math.min(evenSrcW, 16);
-  const minDimH = Math.min(evenSrcH, 16);
-
-  const x = Math.max(0, Math.min(0.95, crop.x));
-  const y = Math.max(0, Math.min(0.95, crop.y));
-  const w = Math.max(0.05, Math.min(1 - x, crop.width));
-  const h = Math.max(0.05, Math.min(1 - y, crop.height));
-
-  let cropW = Math.floor((evenSrcW * w) / 2) * 2;
-  cropW = Math.max(minDimW, Math.min(evenSrcW, cropW));
-  let cropH = Math.floor((evenSrcH * h) / 2) * 2;
-  cropH = Math.max(minDimH, Math.min(evenSrcH, cropH));
-
-  let cropX = Math.round((evenSrcW * x) / 2) * 2;
-  cropX = Math.max(0, Math.min(evenSrcW - cropW, cropX));
-  let cropY = Math.round((evenSrcH * y) / 2) * 2;
-  cropY = Math.max(0, Math.min(evenSrcH - cropH, cropY));
-
-  return { cropW, cropH, cropX, cropY };
 }
 
 function buildTimelineAssetCropFilterPrefix(
@@ -308,7 +234,10 @@ export function sanitizeMainTransform(
   const x = Number(clamp(rawX, 0, 0.85, 0).toFixed(3));
   const y = Number(clamp(rawY, 0, 0.85, 0).toFixed(3));
 
-  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0) {
+  const flipX = Boolean(obj.flipX);
+  const flipY = Boolean(obj.flipY);
+
+  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !flipX && !flipY) {
     return undefined;
   }
 
@@ -318,6 +247,8 @@ export function sanitizeMainTransform(
     y,
     fitMode,
     borderRadius,
+    ...(flipX ? { flipX: true } : {}),
+    ...(flipY ? { flipY: true } : {}),
   };
 }
 
@@ -402,6 +333,9 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
   const borderRadius = Math.round(
     clamp(Number(mainTransform?.borderRadius ?? 0), 0, 48, 0)
   );
+  const flipX = Boolean(mainTransform?.flipX);
+  const flipY = Boolean(mainTransform?.flipY);
+  const flipFilters = [flipX ? 'hflip' : '', flipY ? 'vflip' : ''].filter(Boolean).join(',');
   const hasCustomBg = Boolean(
     mainBackground &&
       (mainBackground.type === 'color' ||
@@ -414,6 +348,8 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     scale >= 0.995 &&
     fitMode === 'cover' &&
     borderRadius === 0 &&
+    !flipX &&
+    !flipY &&
     !hasCustomBg;
 
   if (isIdentity) {
@@ -423,6 +359,17 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
       inputCount: 0,
       filterChain: [],
       outLabel: inVideoLabel,
+    };
+  }
+
+  // Fast path: full-frame mirroring without scaling, rounded corners, or custom background
+  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !hasCustomBg && flipFilters) {
+    return {
+      applied: true,
+      inputArgs: [],
+      inputCount: 0,
+      filterChain: [`${inVideoLabel}${flipFilters},setsar=1${outVideoLabel}`],
+      outLabel: outVideoLabel,
     };
   }
 
@@ -495,8 +442,9 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
   }
 
   const fgScaleLabel = '[vmain_fg_s]';
+  const fgFlipPrefix = flipFilters ? `${flipFilters},` : '';
   filterChain.push(
-    `${inVideoLabel}scale=${boxW}:${boxH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${boxW}:${boxH},setsar=1,format=rgba${fgScaleLabel}`
+    `${inVideoLabel}${fgFlipPrefix}scale=${boxW}:${boxH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${boxW}:${boxH},setsar=1,format=rgba${fgScaleLabel}`
   );
 
   let readyFgLabel = fgScaleLabel;
@@ -615,6 +563,8 @@ export function sanitizeMediaOverlays(
           ? Number(item.sourceEndSec.toFixed(2))
           : undefined,
       hasAudio: typeof item.hasAudio === 'boolean' ? item.hasAudio : undefined,
+      ...(item.flipX ? { flipX: true } : {}),
+      ...(item.flipY ? { flipY: true } : {}),
     });
   }
 
@@ -721,12 +671,120 @@ export function sanitizeMediaSequence(
   };
 }
 
+export function sanitizeAudioMuteZones(
+  rawList: unknown,
+  maxTimelineSec = 36000
+): TimelineAudioMuteZone[] {
+  if (!Array.isArray(rawList)) return [];
+  const safeMax = Math.max(1, clamp(Number(maxTimelineSec), 1, 36000, 36000));
+  const out: TimelineAudioMuteZone[] = [];
+
+  for (const raw of rawList.slice(0, 100)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<TimelineAudioMuteZone>;
+    const rawStart = Number(item.startSec);
+    const rawEnd = Number(item.endSec);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+
+    const startSec = Number(clamp(rawStart, 0, Math.max(0, safeMax - 0.15), 0).toFixed(2));
+    const endSec = Number(
+      clamp(rawEnd, Math.min(safeMax, startSec + 0.15), safeMax, Math.min(safeMax, startSec + 1)).toFixed(2)
+    );
+    if (endSec <= startSec + 0.05) continue;
+
+    const span = endSec - startSec;
+    const mode = item.mode === 'muffle' ? 'muffle' : 'mute';
+    const fadeSec = Number(clamp(Number(item.fadeSec ?? 0.2), 0, Math.min(1.5, span / 2), 0.2).toFixed(2));
+    const muffleCutoffHz = Math.round(clamp(Number(item.muffleCutoffHz ?? 380), 150, 1400, 380));
+    const attenuateVolume = Number(clamp(Number(item.attenuateVolume ?? 0.14), 0, 0.6, 0.14).toFixed(2));
+    const cleanLabel =
+      typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim().slice(0, 40)
+        : undefined;
+
+    out.push({
+      id:
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim().slice(0, 64)
+          : `mz-${crypto.randomUUID().slice(0, 8)}`,
+      startSec,
+      endSec,
+      mode,
+      fadeSec,
+      muffleCutoffHz,
+      attenuateVolume,
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+    });
+  }
+
+  return out.sort((a, b) => a.startSec - b.startSec);
+}
+
+function buildAudioMuteZonesFilterChain(
+  inLabel: string,
+  outLabel: string,
+  zones: TimelineAudioMuteZone[],
+  totalDur: number
+): string[] {
+  const validZones = zones
+    .map((z) => {
+      const s = clamp(z.startSec, 0, Math.max(0.05, totalDur - 0.05), 0);
+      const e = clamp(z.endSec, s + 0.05, totalDur, Math.min(totalDur, s + 0.5));
+      const span = e - s;
+      const fade = clamp(z.fadeSec ?? 0.2, 0, span / 2, 0);
+      const targetGain = z.mode === 'mute' ? 0 : clamp(z.attenuateVolume ?? 0.14, 0, 0.6, 0.14);
+      const cutoffHz = Math.round(clamp(z.muffleCutoffHz ?? 380, 150, 1400, 380));
+      return { s, e, fade, targetGain, mode: z.mode, cutoffHz };
+    })
+    .filter((z) => z.e > z.s + 0.05);
+
+  if (validZones.length === 0) return [];
+
+  const chainFilters: string[] = [];
+
+  // Group muffle zones by rounded cutoff frequency so each frequency adds one clean lowpass stage
+  const muffleGroups = new Map<number, Array<{ s: number; e: number }>>();
+  for (const z of validZones) {
+    if (z.mode !== 'muffle') continue;
+    const hz = Math.round(z.cutoffHz / 10) * 10;
+    const list = muffleGroups.get(hz) ?? [];
+    list.push({ s: z.s, e: z.e });
+    muffleGroups.set(hz, list);
+  }
+  for (const [hz, intervals] of muffleGroups.entries()) {
+    const enableExpr = intervals
+      .map((iv) => `between(t,${iv.s.toFixed(3)},${iv.e.toFixed(3)})`)
+      .join('+');
+    chainFilters.push(`lowpass=f=${hz}:enable='${enableExpr}'`);
+  }
+
+  // Smooth volume envelope across all mute/muffle zones in batches of up to 8 zones
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < validZones.length; i += BATCH_SIZE) {
+    const batch = validZones.slice(i, i + BATCH_SIZE);
+    const exprFactors = batch.map((z) => {
+      const drop = (1 - z.targetGain).toFixed(3);
+      const sStr = z.s.toFixed(3);
+      const eStr = z.e.toFixed(3);
+      if (z.fade <= 0.005) {
+        return `(1-${drop}*between(t,${sStr},${eStr}))`;
+      }
+      const fStr = z.fade.toFixed(3);
+      return `(1-${drop}*min(1,max(0,min((t-${sStr})/${fStr},(${eStr}-t)/${fStr}))))`;
+    });
+    chainFilters.push(`volume=volume='${exprFactors.join('*')}':eval=frame`);
+  }
+
+  return [`${inLabel}${chainFilters.join(',')}${outLabel}`];
+}
+
 export function clipHasTimelineMedia(clip: Clip): boolean {
   const overlays = clip.mediaOverlays?.length ?? 0;
   const audios = clip.audioOverlays?.length ?? 0;
   const before = clip.mediaSequence?.before?.length ?? 0;
   const after = clip.mediaSequence?.after?.length ?? 0;
-  return overlays > 0 || audios > 0 || before > 0 || after > 0;
+  const muteZones = clip.audioMuteZones?.length ?? 0;
+  return overlays > 0 || audios > 0 || before > 0 || after > 0 || muteZones > 0;
 }
 
 export async function applyTimelineMediaComposition(params: {
@@ -749,13 +807,12 @@ export async function applyTimelineMediaComposition(params: {
   const audioItems = (clip.audioOverlays ?? []).filter((item) =>
     storage.fileExists(item.relativePath)
   );
+  const muteZones = sanitizeAudioMuteZones(clip.audioMuteZones);
 
-  if (
-    beforeItems.length === 0 &&
-    afterItems.length === 0 &&
-    overlayItems.length === 0 &&
-    audioItems.length === 0
-  ) {
+  const hasVideoComposition =
+    beforeItems.length > 0 || afterItems.length > 0 || overlayItems.length > 0;
+
+  if (!hasVideoComposition && audioItems.length === 0 && muteZones.length === 0) {
     return;
   }
 
@@ -781,6 +838,10 @@ export async function applyTimelineMediaComposition(params: {
     hasAnySequenceAudio ||
     hasAnyVideoOverlayAudio ||
     audioItems.some((ao) => !ao.muted);
+
+  if (!hasVideoComposition && (!hasAnyAudio || (audioItems.every((ao) => ao.muted) && !mainProbe.hasAudio))) {
+    return;
+  }
 
   const inputArgs: string[] = ['-y'];
   const filters: string[] = [];
@@ -914,8 +975,10 @@ export async function applyTimelineMediaComposition(params: {
       currentVLabel = '[v_seq_out]';
     }
   } else {
-    filters.push(`[${mainIdx}:v]format=yuv420p,setsar=1[v_main_norm]`);
-    currentVLabel = '[v_main_norm]';
+    if (hasVideoComposition) {
+      filters.push(`[${mainIdx}:v]format=yuv420p,setsar=1[v_main_norm]`);
+      currentVLabel = '[v_main_norm]';
+    }
     if (hasAnyAudio) {
       if (mainProbe.hasAudio) {
         filters.push(
@@ -1021,11 +1084,14 @@ export async function applyTimelineMediaComposition(params: {
         ? `,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
         : '';
 
+    const ovFlipList = [ov.flipX ? 'hflip' : '', ov.flipY ? 'vflip' : ''].filter(Boolean);
+    const ovFlipPrefix = ovFlipList.length ? `${ovFlipList.join(',')},` : '';
+
     if (ov.mode === 'fullscreen') {
       const scaledLabel = `[ov_fs_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
           `[ov_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[ov_bgs_${i}]`,
           `[ov_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ov_fgs_${i}]`,
           `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
@@ -1039,7 +1105,7 @@ export async function applyTimelineMediaComposition(params: {
           ov.cropOffsetY
         );
         filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
         );
       }
       filters.push(
@@ -1086,7 +1152,7 @@ export async function applyTimelineMediaComposition(params: {
       const scaledBase = `[ov_win_${i}]`;
       if (ov.fitMode === 'contain') {
         filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
         );
       } else {
         const winCoverCrop = buildCoverCropFilter(
@@ -1097,7 +1163,7 @@ export async function applyTimelineMediaComposition(params: {
           ov.cropOffsetY
         );
         filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
         );
       }
 
@@ -1152,6 +1218,19 @@ export async function applyTimelineMediaComposition(params: {
 
   let finalAudioMapArgs: string[] = ['-an'];
   if (hasAnyAudio && currentALabel) {
+    if (muteZones.length > 0) {
+      const muteChain = buildAudioMuteZonesFilterChain(
+        currentALabel,
+        '[a_mute_zones]',
+        muteZones,
+        totalDur
+      );
+      if (muteChain.length > 0) {
+        filters.push(...muteChain);
+        currentALabel = '[a_mute_zones]';
+      }
+    }
+
     if (extraAudioLabels.length > 0) {
       const allAudio = [currentALabel, ...extraAudioLabels].join('');
       filters.push(
@@ -1164,21 +1243,26 @@ export async function applyTimelineMediaComposition(params: {
   }
 
   const tmpOutPath = `${outClipAbsPath}.tmpmix.mp4`;
+  const videoCodecArgs = hasVideoComposition
+    ? [
+        '-map',
+        currentVLabel,
+        ...finalAudioMapArgs,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p',
+      ]
+    : ['-map', `${mainIdx}:v`, ...finalAudioMapArgs, '-c:v', 'copy'];
+
   const args = [
     ...inputArgs,
-    '-filter_complex',
-    filters.join(';'),
-    '-map',
-    currentVLabel,
-    ...finalAudioMapArgs,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-crf',
-    '22',
-    '-pix_fmt',
-    'yuv420p',
+    ...(filters.length > 0 ? ['-filter_complex', filters.join(';')] : []),
+    ...videoCodecArgs,
     '-movflags',
     '+faststart',
     tmpOutPath,

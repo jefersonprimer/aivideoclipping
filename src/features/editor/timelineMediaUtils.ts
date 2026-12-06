@@ -354,6 +354,8 @@ export interface ComputedMainStageLayout {
   topPct: number;
   widthPct: number;
   heightPct: number;
+  flipX: boolean;
+  flipY: boolean;
   isIdentity: boolean;
 }
 
@@ -386,6 +388,8 @@ export function computeMainStageBoxLayout(params: {
   const borderRadius = Math.round(
     clamp(Number(transform?.borderRadius ?? 0), 0, 48, 0)
   );
+  const flipX = Boolean(transform?.flipX);
+  const flipY = Boolean(transform?.flipY);
 
   let widthNorm = scale;
   let heightNorm = scale;
@@ -441,8 +445,14 @@ export function computeMainStageBoxLayout(params: {
     topPct: clampedY * 100,
     widthPct: widthNorm * 100,
     heightPct: heightNorm * 100,
+    flipX,
+    flipY,
     isIdentity:
-      scale >= 0.995 && fitMode === 'cover' && borderRadius === 0,
+      scale >= 0.995 &&
+      fitMode === 'cover' &&
+      borderRadius === 0 &&
+      !flipX &&
+      !flipY,
   };
 }
 
@@ -456,7 +466,9 @@ export function sanitizeClientMainTransform(
   const borderRadius = Math.round(
     clamp(Number(raw.borderRadius ?? 0), 0, 48, 0)
   );
-  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0) {
+  const flipX = Boolean(raw.flipX);
+  const flipY = Boolean(raw.flipY);
+  if (scale >= 0.995 && fitMode === 'cover' && borderRadius === 0 && !flipX && !flipY) {
     return null;
   }
   return {
@@ -465,6 +477,8 @@ export function sanitizeClientMainTransform(
     y: Number(clamp(Number(raw.y ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
     fitMode,
     borderRadius,
+    ...(flipX ? { flipX: true } : {}),
+    ...(flipY ? { flipY: true } : {}),
   };
 }
 

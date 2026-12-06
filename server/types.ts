@@ -1928,6 +1928,9 @@ export interface PipOverlayConfig {
   swapEasing?: DynamicLayoutEasing;
   swapStateA?: PipSwapCustomState;
   swapStateB?: PipSwapCustomState;
+  flipX?: boolean;
+  flipY?: boolean;
+  crop?: MediaCropRect | null;
 }
 
 export type MediaLibraryKind = 'image' | 'video' | 'audio';
@@ -1992,6 +1995,8 @@ export interface TimelineMediaOverlayItem {
   sourceStartSec?: number;
   sourceEndSec?: number;
   hasAudio?: boolean;
+  flipX?: boolean;
+  flipY?: boolean;
 }
 
 export interface TimelineMainSourceConfig {
@@ -2014,6 +2019,8 @@ export interface TimelineMainTransformConfig {
   y: number;
   fitMode?: TimelineMediaOverlayFit;
   borderRadius?: number;
+  flipX?: boolean;
+  flipY?: boolean;
 }
 
 export type TimelineMainBackgroundType = 'none' | 'color' | 'image';
@@ -2063,6 +2070,19 @@ export interface TimelineSequenceItem {
 export interface TimelineMediaSequenceConfig {
   before: TimelineSequenceItem[];
   after: TimelineSequenceItem[];
+}
+
+export type TimelineAudioMuteZoneMode = 'mute' | 'muffle';
+
+export interface TimelineAudioMuteZone {
+  id: string;
+  startSec: number;
+  endSec: number;
+  mode: TimelineAudioMuteZoneMode;
+  fadeSec: number;
+  muffleCutoffHz?: number;
+  attenuateVolume?: number;
+  label?: string;
 }
 
 export interface SubtitleStyle {
@@ -2176,6 +2196,7 @@ export interface Clip {
   mainBackground?: TimelineMainBackgroundConfig | null;
   mediaOverlays?: TimelineMediaOverlayItem[];
   audioOverlays?: TimelineAudioOverlayItem[];
+  audioMuteZones?: TimelineAudioMuteZone[];
   mediaSequence?: TimelineMediaSequenceConfig;
   enhancements?: EnhancementOptions;
   subtitleStyle: SubtitleStyle;

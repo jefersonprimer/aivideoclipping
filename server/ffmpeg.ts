@@ -1914,12 +1914,14 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       ];
     }
 
+    const hasMainFlip = Boolean(params.mainTransform?.flipX || params.mainTransform?.flipY);
     const bypassBaseForPipSwap = Boolean(
       pipSwapActiveForExport &&
         !params.manualCrop &&
         params.selectedAiLayout !== 'fit' &&
         !wantsContainMain &&
-        !hasMainTransform
+        !hasMainTransform &&
+        !hasMainFlip
     );
     if (bypassBaseForPipSwap) {
       baseFilters = [];

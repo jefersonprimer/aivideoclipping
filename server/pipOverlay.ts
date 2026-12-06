@@ -10,6 +10,7 @@ import {
   sanitizePipSwapBoxConfig,
 } from '../src/lib/pipSwapLayout.ts';
 import { computeCoverCropRect, evenInt } from '../src/lib/smartLayoutGeometry.ts';
+import { computeEvenCropPixels, sanitizeMediaCropRect } from './cropUtils.ts';
 import {
   ensureAlphaCornerMaskPngSync,
   ensureCornerSpandrelPngSync,
@@ -19,6 +20,7 @@ import {
 import { storage } from './storage.ts';
 import type {
   DynamicLayoutEasing,
+  MediaCropRect,
   PipAnimationMode,
   PipOverlayAspectRatio,
   PipOverlayConfig,
@@ -123,6 +125,9 @@ export function createDefaultPipOverlayConfig(
           pip: sanitizePipSwapBoxConfig(overrides.swapStateB.pip),
         }
       : undefined,
+    flipX: Boolean(overrides?.flipX),
+    flipY: Boolean(overrides?.flipY),
+    crop: sanitizeMediaCropRect(overrides?.crop),
   };
 }
 
@@ -255,6 +260,46 @@ export function sanitizePipOverlayPatch(
         : base.swapEasing,
     swapStateA: sanitizeStatePatch(incoming.swapStateA, base.swapStateA),
     swapStateB: sanitizeStatePatch(incoming.swapStateB, base.swapStateB),
+    flipX: typeof incoming.flipX === 'boolean' ? incoming.flipX : Boolean(base.flipX),
+    flipY: typeof incoming.flipY === 'boolean' ? incoming.flipY : Boolean(base.flipY),
+    crop:
+      incoming.crop === null
+        ? undefined
+        : incoming.crop !== undefined
+          ? sanitizeMediaCropRect(incoming.crop)
+          : base.crop,
+  };
+}
+
+function buildPipSourceCropInfo(
+  crop: MediaCropRect | null | undefined,
+  rawW?: number,
+  rawH?: number
+): {
+  cropFilter: string;
+  effW?: number;
+  effH?: number;
+} {
+  const cleanCrop = sanitizeMediaCropRect(crop);
+  if (!cleanCrop) {
+    return { cropFilter: '', effW: rawW, effH: rawH };
+  }
+  if (rawW && rawH && rawW >= 16 && rawH >= 16) {
+    const { cropW, cropH, cropX, cropY } = computeEvenCropPixels(cleanCrop, rawW, rawH);
+    return {
+      cropFilter: `crop=${cropW}:${cropH}:${cropX}:${cropY},`,
+      effW: cropW,
+      effH: cropH,
+    };
+  }
+  const w = clamp(cleanCrop.width, 0.05, 1, 1);
+  const h = clamp(cleanCrop.height, 0.05, 1, 1);
+  const x = clamp(cleanCrop.x, 0, 0.95, 0);
+  const y = clamp(cleanCrop.y, 0, 0.95, 0);
+  return {
+    cropFilter: `crop=w='max(2,floor(iw*${w.toFixed(4)}/2)*2)':h='max(2,floor(ih*${h.toFixed(4)}/2)*2)':x='min(iw-ow,max(0,floor(iw*${x.toFixed(4)})))':y='min(ih-oh,max(0,floor(ih*${y.toFixed(4)})))',`,
+    effW: rawW ? makeEven(Math.max(16, rawW * w), 2) : undefined,
+    effH: rawH ? makeEven(Math.max(16, rawH * h), 2) : undefined,
   };
 }
 
@@ -591,8 +636,16 @@ async function buildFfmpegPipSwapPlan(params: {
   const mSrcW = evenInt(Math.max(32, params.mainSrcWidth ?? outWidth), 2);
   const mSrcH = evenInt(Math.max(32, params.mainSrcHeight ?? outHeight), 2);
   const mOffsetX = clamp(Number(params.mainCropOffsetX ?? 0.5), 0, 1, 0.5);
-  const pSrcW = evenInt(Math.max(32, params.pipSrcWidth ?? pip.srcWidth ?? outWidth), 2);
-  const pSrcH = evenInt(Math.max(32, params.pipSrcHeight ?? pip.srcHeight ?? outHeight), 2);
+  const rawPSrcW = evenInt(Math.max(32, params.pipSrcWidth ?? pip.srcWidth ?? outWidth), 2);
+  const rawPSrcH = evenInt(Math.max(32, params.pipSrcHeight ?? pip.srcHeight ?? outHeight), 2);
+  const pipSourceCrop = buildPipSourceCropInfo(pip.crop, rawPSrcW, rawPSrcH);
+  const pSrcW = evenInt(Math.max(16, pipSourceCrop.effW ?? rawPSrcW), 2);
+  const pSrcH = evenInt(Math.max(16, pipSourceCrop.effH ?? rawPSrcH), 2);
+  const pipFlipFilters = [
+    pip.flipX ? 'hflip' : '',
+    pip.flipY ? 'vflip' : '',
+  ].filter(Boolean);
+  const pipFlipChain = pipFlipFilters.length > 0 ? `${pipFlipFilters.join(',')},` : '';
 
   const style: PipSwapStyle = pip.swapStyle ?? 'floating_cards';
   const dt = 1 / fps;
@@ -817,8 +870,9 @@ async function buildFfmpegPipSwapPlan(params: {
         ? ''
         : `scale=${mSrcW}:${mSrcH}:flags=bilinear,`;
     const pipPreScale =
-      (params.pipSrcWidth ?? pip.srcWidth) === pSrcW &&
-      (params.pipSrcHeight ?? pip.srcHeight) === pSrcH
+      pipSourceCrop.cropFilter ||
+      ((params.pipSrcWidth ?? pip.srcWidth) === pSrcW &&
+        (params.pipSrcHeight ?? pip.srcHeight) === pSrcH)
         ? ''
         : `scale=${pSrcW}:${pSrcH}:flags=bilinear,`;
 
@@ -826,7 +880,7 @@ async function buildFfmpegPipSwapPlan(params: {
       `${mainInputLabel}fps=${fps},setpts=PTS-STARTPTS,${mainPreScale}format=yuv420p,setsar=1${cornerHasSendCmd ? `,sendcmd=f='${escapedCmd}'` : ''},split=${mSplitCount}${mSplitTargets}`
     );
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,fps=${fps},${pipPreScale}format=yuv420p,setsar=1,split=${mSplitCount}${pSplitTargets}`
+      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,split=${mSplitCount}${pSplitTargets}`
     );
 
     filterChain.push(
@@ -1166,8 +1220,9 @@ async function buildFfmpegPipSwapPlan(params: {
       ? ''
       : `scale=${mSrcW}:${mSrcH}:flags=bilinear,`;
   const pipPreScale =
-    (params.pipSrcWidth ?? pip.srcWidth) === pSrcW &&
-    (params.pipSrcHeight ?? pip.srcHeight) === pSrcH
+    pipSourceCrop.cropFilter ||
+    ((params.pipSrcWidth ?? pip.srcWidth) === pSrcW &&
+      (params.pipSrcHeight ?? pip.srcHeight) === pSrcH)
       ? ''
       : `scale=${pSrcW}:${pSrcH}:flags=bilinear,`;
   const maskLutExpr = "clip((val-16)*255/219,0,255)";
@@ -1213,7 +1268,7 @@ async function buildFfmpegPipSwapPlan(params: {
       ? `scale=${initP.ow}:${initP.oh}:flags=bilinear,setsar=1,format=yuva420p[ps_p_framed]`
       : `scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_raw]`;
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},${pipRawScale}`
+      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},${pipRawScale}`
     );
     if (!constSizeP) {
       filterChain.push(
@@ -1237,7 +1292,7 @@ async function buildFfmpegPipSwapPlan(params: {
     );
   } else {
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_cell]`
+      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_cell]`
     );
   }
 
@@ -1398,12 +1453,15 @@ export async function buildFfmpegPipOverlayPlan(params: {
     });
   }
 
+  const rawPipW = params.pipSrcWidth ?? pip.srcWidth;
+  const rawPipH = params.pipSrcHeight ?? pip.srcHeight;
+  const pipSourceCrop = buildPipSourceCropInfo(pip.crop, rawPipW, rawPipH);
   const dims = resolvePipRenderPixels({
     pip,
     outW: outWidth,
     outH: outHeight,
-    pipSrcW: params.pipSrcWidth ?? pip.srcWidth,
-    pipSrcH: params.pipSrcHeight ?? pip.srcHeight,
+    pipSrcW: pipSourceCrop.effW,
+    pipSrcH: pipSourceCrop.effH,
   });
 
   const { maskPngPath, borderPngPath } = await ensurePipOverlayPngAssets({
@@ -1440,9 +1498,15 @@ export async function buildFfmpegPipOverlayPlan(params: {
   const safeDur = Math.max(0.5, clipDurationSec).toFixed(3);
   const filterChain: string[] = [];
 
-  // Normalize PiP stream size, aspect crop, trim duration and RGBA format for compositing
+  const pipFlipFilters = [
+    pip.flipX ? 'hflip' : '',
+    pip.flipY ? 'vflip' : '',
+  ].filter(Boolean);
+  const pipFlipChain = pipFlipFilters.length > 0 ? `${pipFlipFilters.join(',')},` : '';
+
+  // Normalize PiP stream size, source crop, aspect crop, trim duration and RGBA format for compositing
   filterChain.push(
-    `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
+    `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
   );
 
   let pipStreamLabel = '[pip_scaled]';

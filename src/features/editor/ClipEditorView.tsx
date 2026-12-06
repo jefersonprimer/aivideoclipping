@@ -18,6 +18,8 @@ import {
   Eye,
   FileText,
   Film,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderPlus,
   Globe,
   GripVertical,
@@ -115,6 +117,12 @@ import {
   sanitizeClientMediaSequence,
 } from './timelineMediaUtils';
 import { DynamicLayoutAnimationPanel } from './DynamicLayoutAnimationPanel';
+import { AudioMuteZonesPanel } from './AudioMuteZonesPanel';
+import {
+  computeAudioMuteEnvelopeAtTime,
+  createAudioMuteZoneAtCursor,
+  makeAudioMuteZoneId,
+} from './audioMuteZonesUtils';
 import { SmartLayoutPanel } from './SmartLayoutPanel';
 import {
   buildSplitScreenBaseAndSpecs,
@@ -328,6 +336,7 @@ interface EditorUndoSnapshot {
   cropOffsetX: number;
   mediaOverlays: TimelineMediaOverlayItem[];
   audioOverlays: TimelineAudioOverlayItem[];
+  audioMuteZones: import('../../types/studio').TimelineAudioMuteZone[];
   mediaSequence: TimelineMediaSequenceConfig;
   pipOverlay: PipOverlayConfig;
   autoHook: AutoHookConfig;
@@ -667,6 +676,10 @@ export function ClipEditorView({
   const [mediaLibraryUploadPct, setMediaLibraryUploadPct] = useState(0);
   const [mediaOverlays, setMediaOverlays] = useState<TimelineMediaOverlayItem[]>([]);
   const [audioOverlays, setAudioOverlays] = useState<TimelineAudioOverlayItem[]>([]);
+  const [audioMuteZones, setAudioMuteZones] = useState<
+    import('../../types/studio').TimelineAudioMuteZone[]
+  >([]);
+  const [selectedMuteZoneId, setSelectedMuteZoneId] = useState<string | null>(null);
   const [mediaSequence, setMediaSequence] = useState<TimelineMediaSequenceConfig>(
     createEmptyMediaSequence
   );
@@ -690,6 +703,7 @@ export function ClipEditorView({
   const [manualCrop, setManualCrop] = useState<MediaCropRect | null>(null);
   const [cropEditorTarget, setCropEditorTarget] = useState<
     | { kind: 'main' }
+    | { kind: 'pip' }
     | { kind: 'overlay'; id: string }
     | { kind: 'sequence'; edge: 'before' | 'after'; id: string }
     | null
@@ -703,6 +717,11 @@ export function ClipEditorView({
   const audioOverlayRefs = useRef<Record<string, HTMLAudioElement | null>>({});
   const mediaOverlayTrackRef = useRef<HTMLDivElement | null>(null);
   const mediaAudioTrackRef = useRef<HTMLDivElement | null>(null);
+  const muteZonesTrackRef = useRef<HTMLDivElement | null>(null);
+  const muteAudioCtxRef = useRef<AudioContext | null>(null);
+  const muteFilterNodesRef = useRef<
+    WeakMap<HTMLMediaElement, { ctx: AudioContext; filter: BiquadFilterNode }>
+  >(new WeakMap());
   const mainSequenceRowRef = useRef<HTMLDivElement | null>(null);
   const mainTrackRowRef = useRef<HTMLDivElement | null>(null);
   const layerRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -738,6 +757,7 @@ export function ClipEditorView({
     | 'motion'
     | 'cleanup'
     | 'audio'
+    | 'mute_zones'
     | 'dubbing'
     | 'caption_translation'
     | 'sfx'
@@ -966,9 +986,14 @@ export function ClipEditorView({
       const loadedAudios = Array.isArray(data.clip.audioOverlays)
         ? data.clip.audioOverlays
         : [];
+      const loadedMuteZones = Array.isArray(data.clip.audioMuteZones)
+        ? data.clip.audioMuteZones
+        : [];
       const loadedSeq = sanitizeClientMediaSequence(data.clip.mediaSequence);
       setMediaOverlays(loadedOverlays);
       setAudioOverlays(loadedAudios);
+      setAudioMuteZones(loadedMuteZones);
+      setSelectedMuteZoneId(null);
       setMediaSequence(loadedSeq);
       setSelectedMediaLayer(null);
       setPreferMainLayout(false);
@@ -1645,6 +1670,147 @@ export function ClipEditorView({
     }
   }, [audioOverlays, mediaOverlays, composedTimeSec, isPlaying, previewMode, compareView]);
 
+  // Real-time audio mute & low-pass muffle preview envelope for manual [X -> Y] zones
+  const syncAudioMuteEnvelopeAtTime = useCallback(
+    (atComposedSec: number) => {
+      const liveAfterActive = previewMode === 'live' && compareView === 'after';
+      const env = liveAfterActive
+        ? computeAudioMuteEnvelopeAtTime(audioMuteZones, atComposedSec)
+        : { gain: 1, isMuffled: false, cutoffHz: 20000, activeZoneId: null };
+
+      const needsMuffleGraph =
+        liveAfterActive && audioMuteZones.some((z) => z.mode === 'muffle');
+
+      const applyFilterToElement = (el: HTMLMediaElement | null) => {
+        if (!el) return;
+        let entry = muteFilterNodesRef.current.get(el);
+        if (!entry && needsMuffleGraph) {
+          try {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                .webkitAudioContext;
+            if (AudioCtx) {
+              if (!muteAudioCtxRef.current) {
+                muteAudioCtxRef.current = new AudioCtx();
+              }
+              const ctx = muteAudioCtxRef.current;
+              const src = ctx.createMediaElementSource(el);
+              const filter = ctx.createBiquadFilter();
+              filter.type = 'lowpass';
+              filter.Q.value = 0.7;
+              filter.frequency.value = 20000;
+              src.connect(filter);
+              filter.connect(ctx.destination);
+              entry = { ctx, filter };
+              muteFilterNodesRef.current.set(el, entry);
+            }
+          } catch {
+            // Fall back silently to gain attenuation if element source cannot be attached
+          }
+        }
+        if (entry) {
+          if (entry.ctx.state === 'suspended' && isPlaying) {
+            void entry.ctx.resume().catch(() => undefined);
+          }
+          const targetFreq = env.isMuffled ? env.cutoffHz : 20000;
+          entry.filter.frequency.setTargetAtTime(
+            targetFreq,
+            entry.ctx.currentTime,
+            0.02
+          );
+        }
+      };
+
+      if (videoRef.current) {
+        const baseVol = effectiveMainMedia.volume;
+        videoRef.current.volume = Math.max(0, Math.min(1, baseVol * env.gain));
+        applyFilterToElement(videoRef.current);
+      }
+      if (enhancedAudioRef.current) {
+        enhancedAudioRef.current.volume = Math.max(0, Math.min(1, env.gain));
+        applyFilterToElement(enhancedAudioRef.current);
+      }
+      if (dubAudioRef.current) {
+        dubAudioRef.current.volume = Math.max(0, Math.min(1, env.gain));
+        applyFilterToElement(dubAudioRef.current);
+      }
+      if (sfxMixAudioRef.current) {
+        sfxMixAudioRef.current.volume = Math.max(0, Math.min(1, env.gain));
+        applyFilterToElement(sfxMixAudioRef.current);
+      }
+      if (pipVideoRef.current) {
+        pipVideoRef.current.volume = Math.max(
+          0,
+          Math.min(1, pipOverlay.volume * env.gain)
+        );
+        applyFilterToElement(pipVideoRef.current);
+      }
+      if (sequenceVideoRef.current && activeComposedSegment.kind !== 'main') {
+        sequenceVideoRef.current.volume = Math.max(
+          0,
+          Math.min(1, activeComposedSegment.item.volume * env.gain)
+        );
+        applyFilterToElement(sequenceVideoRef.current);
+      }
+    },
+    [
+      previewMode,
+      compareView,
+      audioMuteZones,
+      isPlaying,
+      effectiveMainMedia.volume,
+      pipOverlay.volume,
+      activeComposedSegment,
+    ]
+  );
+
+  useEffect(() => {
+    syncAudioMuteEnvelopeAtTime(composedTimeSec);
+  }, [syncAudioMuteEnvelopeAtTime, composedTimeSec]);
+
+  useEffect(() => {
+    if (selectedMediaLayer || selectedStageComponent) {
+      setSelectedMuteZoneId(null);
+    }
+  }, [selectedMediaLayer, selectedStageComponent]);
+
+  useEffect(() => {
+    if (
+      !isPlaying ||
+      previewMode !== 'live' ||
+      compareView !== 'after' ||
+      audioMuteZones.length === 0
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      let liveSec = composedTimeSec;
+      if (
+        activeComposedSegment.kind === 'main' &&
+        effectiveMainMedia.kind === 'video' &&
+        videoRef.current
+      ) {
+        liveSec =
+          composedMetrics.beforeDuration +
+          Math.max(0, videoRef.current.currentTime - startTime);
+      }
+      syncAudioMuteEnvelopeAtTime(liveSec);
+    }, 35);
+    return () => window.clearInterval(timer);
+  }, [
+    isPlaying,
+    previewMode,
+    compareView,
+    audioMuteZones.length,
+    activeComposedSegment.kind,
+    effectiveMainMedia.kind,
+    composedMetrics.beforeDuration,
+    startTime,
+    composedTimeSec,
+    syncAudioMuteEnvelopeAtTime,
+  ]);
+
   // Drive playback smoothly when playhead is inside a before/after sequence item
   useEffect(() => {
     if (!isPlaying || previewMode !== 'live' || activeComposedSegment.kind === 'main') {
@@ -1654,7 +1820,6 @@ export function ClipEditorView({
     const seqVid = sequenceVideoRef.current;
     if (activeComposedSegment.item.kind === 'video' && seqVid) {
       seqVid.muted = activeComposedSegment.item.muted;
-      seqVid.volume = Math.max(0, Math.min(1, activeComposedSegment.item.volume));
       if (seqVid.paused) {
         void seqVid.play().catch(() => undefined);
       }
@@ -2032,6 +2197,9 @@ export function ClipEditorView({
   };
 
   const togglePlay = () => {
+    if (muteAudioCtxRef.current?.state === 'suspended') {
+      void muteAudioCtxRef.current.resume().catch(() => undefined);
+    }
     const video = videoRef.current;
     const bot = bottomVideoRef.current;
     const rgt = rightVideoRef.current;
@@ -2585,13 +2753,16 @@ export function ClipEditorView({
       voiceDubbing,
       captionTranslation,
       talkingEdit: talkingEdit ?? undefined,
-      pipOverlay: pipOverlay.videoRelativePath ? pipOverlay : null,
+      pipOverlay: pipOverlay.videoRelativePath
+        ? { ...pipOverlay, crop: pipOverlay.crop ?? null }
+        : null,
       mainSource: mainSource ?? null,
       mainTransform: sanitizeClientMainTransform(mainTransform),
       mainBackground: sanitizeClientMainBackground(mainBackground),
       manualCrop: manualCrop ?? null,
       mediaOverlays,
       audioOverlays,
+      audioMuteZones,
       mediaSequence,
     };
   }, [
@@ -2627,6 +2798,7 @@ export function ClipEditorView({
     manualCrop,
     mediaOverlays,
     audioOverlays,
+    audioMuteZones,
     mediaSequence,
   ]);
 
@@ -2717,6 +2889,11 @@ export function ClipEditorView({
               }
               if (Array.isArray(updated.audioOverlays)) {
                 setAudioOverlays(updated.audioOverlays);
+              }
+              if (Array.isArray(updated.audioMuteZones)) {
+                setAudioMuteZones(updated.audioMuteZones);
+              } else if (payloadAtStart.audioMuteZones?.length === 0) {
+                setAudioMuteZones([]);
               }
               if (updated.mediaSequence) {
                 setMediaSequence(sanitizeClientMediaSequence(updated.mediaSequence));
@@ -4627,14 +4804,22 @@ export function ClipEditorView({
       : isPlaying
         ? pipAnimTimeSec
         : relPlayheadSec;
+    const rawSwapPipW = pipOverlay.srcWidth || media?.width || 1080;
+    const rawSwapPipH = pipOverlay.srcHeight || media?.height || 1920;
+    const effSwapPipW = pipOverlay.crop
+      ? Math.max(16, Math.round(rawSwapPipW * pipOverlay.crop.width))
+      : rawSwapPipW;
+    const effSwapPipH = pipOverlay.crop
+      ? Math.max(16, Math.round(rawSwapPipH * pipOverlay.crop.height))
+      : rawSwapPipH;
     return evaluatePipSwapFrame({
       pip: pipOverlay,
       outW: canvasDims.w,
       outH: canvasDims.h,
       mainSrcW: effectiveMainMedia.width || 1080,
       mainSrcH: effectiveMainMedia.height || 1920,
-      pipSrcW: pipOverlay.srcWidth || media?.width || 1080,
-      pipSrcH: pipOverlay.srcHeight || media?.height || 1920,
+      pipSrcW: effSwapPipW,
+      pipSrcH: effSwapPipH,
       mainCropOffsetX: cropOffsetX,
       tSec: evalTSec,
       durationSec: clipDuration,
@@ -5147,6 +5332,7 @@ export function ClipEditorView({
     cropOffsetX,
     mediaOverlays: cloneSnapshotValue(mediaOverlays),
     audioOverlays: cloneSnapshotValue(audioOverlays),
+    audioMuteZones: cloneSnapshotValue(audioMuteZones),
     mediaSequence: cloneSnapshotValue(mediaSequence),
     pipOverlay: cloneSnapshotValue(pipOverlay),
     autoHook: cloneSnapshotValue(autoHook),
@@ -5163,6 +5349,7 @@ export function ClipEditorView({
     cropOffsetX,
     mediaOverlays,
     audioOverlays,
+    audioMuteZones,
     mediaSequence,
     pipOverlay,
     autoHook,
@@ -5181,6 +5368,7 @@ export function ClipEditorView({
     setCropOffsetX(snap.cropOffsetX);
     setMediaOverlays(cloneSnapshotValue(snap.mediaOverlays));
     setAudioOverlays(cloneSnapshotValue(snap.audioOverlays));
+    setAudioMuteZones(cloneSnapshotValue(snap.audioMuteZones));
     setMediaSequence(cloneSnapshotValue(snap.mediaSequence));
     setPipOverlay(cloneSnapshotValue(snap.pipOverlay));
     setAutoHook(cloneSnapshotValue(snap.autoHook));
@@ -5627,6 +5815,8 @@ export function ClipEditorView({
         y: resolvedPatch.y ?? mainStageBoxLayout.clampedY,
         fitMode: resolvedPatch.fitMode ?? mainStageBoxLayout.fitMode,
         borderRadius: resolvedPatch.borderRadius ?? mainStageBoxLayout.borderRadius,
+        flipX: resolvedPatch.flipX ?? mainStageBoxLayout.flipX,
+        flipY: resolvedPatch.flipY ?? mainStageBoxLayout.flipY,
       };
       const nextLayout = computeMainStageBoxLayout({
         transform: nextRaw,
@@ -5643,6 +5833,8 @@ export function ClipEditorView({
         y: nextLayout.clampedY,
         fitMode: nextLayout.fitMode,
         borderRadius: nextLayout.borderRadius,
+        flipX: nextLayout.flipX,
+        flipY: nextLayout.flipY,
       });
       setMainTransform(sanitized);
       if (
@@ -5820,6 +6012,8 @@ export function ClipEditorView({
           y: initialY,
           fitMode: mainStageBoxLayout.fitMode,
           borderRadius: mainStageBoxLayout.borderRadius,
+          flipX: mainStageBoxLayout.flipX,
+          flipY: mainStageBoxLayout.flipY,
         },
         aspectRatio,
         mediaWidth: effectiveMainMedia.width,
@@ -6426,6 +6620,11 @@ export function ClipEditorView({
     const curDur = Math.max(1, endTime - startTime);
     const nextDur = Math.max(0.5, Math.min(oldPip.durationSec ?? curDur, curDur));
 
+    const prevMainFlipX = Boolean(mainTransform?.flipX);
+    const prevMainFlipY = Boolean(mainTransform?.flipY);
+    const prevPipFlipX = Boolean(pipOverlay.flipX);
+    const prevPipFlipY = Boolean(pipOverlay.flipY);
+
     setMainSource(
       isOldPipOriginal
         ? null
@@ -6442,6 +6641,12 @@ export function ClipEditorView({
             hasAudio: oldPip.hasAudio,
           }
     );
+    if (prevMainFlipX || prevMainFlipY || prevPipFlipX || prevPipFlipY) {
+      handleUpdateMainTransform({
+        flipX: prevPipFlipX,
+        flipY: prevPipFlipY,
+      });
+    }
     setPipOverlay((prev) => ({
       ...prev,
       enabled: true,
@@ -6451,6 +6656,9 @@ export function ClipEditorView({
       srcHeight: oldMain.height,
       durationSec: oldMain.durationSec,
       hasAudio: oldMain.hasAudio,
+      flipX: prevMainFlipX,
+      flipY: prevMainFlipY,
+      crop: null,
     }));
 
     if (isOldPipOriginal) {
@@ -6614,6 +6822,81 @@ export function ClipEditorView({
       setSelectedMediaLayer(null);
     }
     flashShortcutToast('Áudio removido');
+  };
+
+  const handleAddAudioMuteZoneAtCursor = (
+    mode: import('../../types/studio').TimelineAudioMuteZoneMode = 'mute'
+  ) => {
+    pushEditorSnapshot();
+    const created = createAudioMuteZoneAtCursor(
+      composedTimeSec,
+      composedMetrics.totalDuration,
+      mode
+    );
+    setAudioMuteZones((prev) =>
+      [...prev, created].sort((a, b) => a.startSec - b.startSec)
+    );
+    setSelectedMediaLayer(null);
+    setSelectedStageComponent(null);
+    setSelectedMuteZoneId(created.id);
+    setInspectorTab('mute_zones');
+    setInspectorOpen(true);
+    setPreviewMode('live');
+    setCompareView('after');
+    flashShortcutToast(
+      mode === 'muffle' ? 'Trecho abafado marcado' : 'Trecho silenciado marcado'
+    );
+  };
+
+  const handleUpdateAudioMuteZone = (
+    id: string,
+    patch: Partial<import('../../types/studio').TimelineAudioMuteZone>
+  ) => {
+    setAudioMuteZones((prev) =>
+      prev.map((z) => (z.id === id ? { ...z, ...patch } : z))
+    );
+  };
+
+  const handleDuplicateAudioMuteZone = (id: string) => {
+    const found = audioMuteZones.find((z) => z.id === id);
+    if (!found) return;
+    pushEditorSnapshot();
+    const span = Math.max(0.25, found.endSec - found.startSec);
+    const totalDur = Math.max(0.5, composedMetrics.totalDuration);
+    const nextStart = Math.min(
+      Math.max(0, totalDur - span),
+      Number((found.endSec + 0.5).toFixed(2))
+    );
+    const clone: import('../../types/studio').TimelineAudioMuteZone = {
+      ...cloneSnapshotValue(found),
+      id: makeAudioMuteZoneId(),
+      startSec: nextStart,
+      endSec: Number(Math.min(totalDur, nextStart + span).toFixed(2)),
+    };
+    setAudioMuteZones((prev) =>
+      [...prev, clone].sort((a, b) => a.startSec - b.startSec)
+    );
+    setSelectedMediaLayer(null);
+    setSelectedStageComponent(null);
+    setSelectedMuteZoneId(clone.id);
+    flashShortcutToast('Trecho duplicado');
+  };
+
+  const handleDeleteAudioMuteZone = (id: string) => {
+    pushEditorSnapshot();
+    setAudioMuteZones((prev) => prev.filter((z) => z.id !== id));
+    if (selectedMuteZoneId === id) {
+      setSelectedMuteZoneId(null);
+    }
+    flashShortcutToast('Trecho removido');
+  };
+
+  const handleClearAudioMuteZones = () => {
+    if (audioMuteZones.length === 0) return;
+    pushEditorSnapshot();
+    setAudioMuteZones([]);
+    setSelectedMuteZoneId(null);
+    flashShortcutToast('Trechos silenciados removidos');
   };
 
   const handleDeleteMotionElement = (id: string) => {
@@ -6872,6 +7155,11 @@ export function ClipEditorView({
   };
 
   const handleDeleteSelected = (): boolean => {
+    if (selectedMuteZoneId) {
+      handleDeleteAudioMuteZone(selectedMuteZoneId);
+      return true;
+    }
+
     if (selectedMediaLayer) {
       if (selectedMediaLayer.kind === 'overlay') {
         handleDeleteOverlay(selectedMediaLayer.id);
@@ -6926,6 +7214,10 @@ export function ClipEditorView({
   };
 
   const handleDuplicateSelected = (): boolean => {
+    if (selectedMuteZoneId) {
+      handleDuplicateAudioMuteZone(selectedMuteZoneId);
+      return true;
+    }
     if (selectedMediaLayer?.kind === 'overlay') {
       handleDuplicateOverlay(selectedMediaLayer.id);
       return true;
@@ -7040,7 +7332,7 @@ export function ClipEditorView({
     ready: !loading && Boolean(clip && media),
     cropOpen: Boolean(cropEditorTarget),
     saving,
-    hasSelection: Boolean(selectedMediaLayer || selectedStageComponent),
+    hasSelection: Boolean(selectedMediaLayer || selectedStageComponent || selectedMuteZoneId),
     hasClipboard: Boolean(clipboardItem),
     handleSave: () => {
       void handleSave().then((res) => {
@@ -7057,6 +7349,7 @@ export function ClipEditorView({
     clearSelection: () => {
       setSelectedMediaLayer(null);
       setSelectedStageComponent(null);
+      setSelectedMuteZoneId(null);
     },
     flashToast: flashShortcutToast,
   };
@@ -7334,12 +7627,23 @@ export function ClipEditorView({
           ? `Layout Principal: ${framingLabel}`
           : `Layout: ${framingLabel}`;
 
+  const isPipCropFocus =
+    activeLayoutTarget.kind === 'main' &&
+    pipOverlay.enabled &&
+    Boolean(pipStreamUrl) &&
+    (selectedStageComponent?.kind === 'pip' ||
+      (inspectorTab === 'pip' &&
+        inspectorOpen &&
+        selectedStageComponent?.kind !== 'main'));
+
   const activeCropHasValue =
     activeLayoutTarget.kind === 'overlay'
       ? Boolean(activeLayoutTarget.overlay.crop)
       : activeLayoutTarget.kind === 'sequence'
         ? Boolean(activeLayoutTarget.item.crop)
-        : Boolean(manualCrop);
+        : isPipCropFocus
+          ? Boolean(pipOverlay.crop)
+          : Boolean(manualCrop);
 
   const railTools: Array<{
     id: typeof inspectorTab;
@@ -7380,6 +7684,12 @@ export function ClipEditorView({
       activeIndicator: voiceDubbing.enabled,
     },
     { id: 'audio', label: 'Áudio IA', icon: Volume2, activeIndicator: enhanceAudio.enabled },
+    {
+      id: 'mute_zones',
+      label: 'Silenciar',
+      icon: VolumeX,
+      activeIndicator: audioMuteZones.length > 0,
+    },
     { id: 'sfx', label: 'Auto SFX', icon: Music, activeIndicator: autoSfx.enabled },
     {
       id: 'motion',
@@ -7931,6 +8241,10 @@ export function ClipEditorView({
                   });
                   return;
                 }
+                if (isPipCropFocus) {
+                  setCropEditorTarget({ kind: 'pip' });
+                  return;
+                }
                 setCropEditorTarget({ kind: 'main' });
               }}
               title={
@@ -7940,7 +8254,9 @@ export function ClipEditorView({
                     ? `Recortar camada V${activeLayoutTarget.layerNumber} (Crop)`
                     : activeLayoutTarget.kind === 'sequence'
                       ? `Recortar ${activeLayoutTarget.edge === 'before' ? 'abertura' : 'encerramento'} (Crop)`
-                      : 'Recortar área do vídeo (Crop)'
+                      : isPipCropFocus
+                        ? 'Recortar vídeo PiP (Crop)'
+                        : 'Recortar área do vídeo (Crop)'
               }
               aria-label="Recortar área (Crop)"
               className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
@@ -8094,6 +8410,31 @@ export function ClipEditorView({
                     />
                   );
                 }
+              } else if (cropEditorTarget.kind === 'pip' && pipStreamUrl) {
+                return (
+                  <CropStageOverlay
+                    title={`Recortar PiP · ${pipOverlay.originalFilename || 'Vídeo 2'}`}
+                    srcUrl={pipStreamUrl}
+                    kind="video"
+                    srcWidth={pipOverlay.srcWidth}
+                    srcHeight={pipOverlay.srcHeight}
+                    initialCrop={pipOverlay.crop}
+                    canvasAspectRatio={aspectRatio}
+                    allowFitModeToggle={false}
+                    defaultFitMode="cover"
+                    onApply={(nextCrop) => {
+                      pushEditorSnapshot();
+                      setPipOverlay((prev) => ({
+                        ...prev,
+                        crop: nextCrop ?? null,
+                      }));
+                      setPreviewMode('live');
+                      setCompareView('after');
+                      setCropEditorTarget(null);
+                    }}
+                    onCancel={() => setCropEditorTarget(null)}
+                  />
+                );
               }
 
               return (
@@ -8311,6 +8652,21 @@ export function ClipEditorView({
                             : ''
                     }`}
                   >
+                    <div
+                      className="h-full w-full"
+                      style={
+                        mainStageBoxLayout.flipX || mainStageBoxLayout.flipY
+                          ? {
+                              transform: [
+                                mainStageBoxLayout.flipX ? 'scaleX(-1)' : '',
+                                mainStageBoxLayout.flipY ? 'scaleY(-1)' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' '),
+                            }
+                          : undefined
+                      }
+                    >
                     {framingMode === 'smart_layout' ||
                     (framingMode === 'split_screen' &&
                       Boolean(splitScreen.dynamicAnimation?.enabled)) ? (
@@ -8959,6 +9315,7 @@ export function ClipEditorView({
                         }}
                       />
                     )}
+                    </div>
 
                     {/* Main Selection Corner Resize Handles */}
                     {isCustomSwapInteractive ? (
@@ -9049,6 +9406,8 @@ export function ClipEditorView({
                                   scale: nextScale,
                                   fitMode: mainStageBoxLayout.fitMode,
                                   borderRadius: mainStageBoxLayout.borderRadius,
+                                  flipX: mainStageBoxLayout.flipX,
+                                  flipY: mainStageBoxLayout.flipY,
                                 },
                                 aspectRatio,
                                 mediaWidth: effectiveMainMedia.width,
@@ -9083,6 +9442,8 @@ export function ClipEditorView({
                                 scale: mainStageBoxLayout.scale,
                                 fitMode: nextFit,
                                 borderRadius: mainStageBoxLayout.borderRadius,
+                                flipX: mainStageBoxLayout.flipX,
+                                flipY: mainStageBoxLayout.flipY,
                               },
                               aspectRatio,
                               mediaWidth: effectiveMainMedia.width,
@@ -9101,6 +9462,42 @@ export function ClipEditorView({
                           className="rounded px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
                         >
                           {mainStageBoxLayout.fitMode === 'cover' ? 'Fit' : 'Fill'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            handleUpdateMainTransform({
+                              flipX: !mainStageBoxLayout.flipX,
+                            });
+                          }}
+                          title="Espelhar horizontalmente"
+                          aria-pressed={mainStageBoxLayout.flipX}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            mainStageBoxLayout.flipX
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipHorizontal2 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            handleUpdateMainTransform({
+                              flipY: !mainStageBoxLayout.flipY,
+                            });
+                          }}
+                          title="Espelhar verticalmente"
+                          aria-pressed={mainStageBoxLayout.flipY}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            mainStageBoxLayout.flipY
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipVertical2 className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
@@ -9145,12 +9542,66 @@ export function ClipEditorView({
                                 );
                               }
                             }}
-                            title="Restaurar tamanho 100%"
+                            title="Restaurar tamanho 100% e espelhamento"
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-300 hover:bg-white/10 hover:text-white cursor-pointer whitespace-nowrap"
                           >
                             100%
                           </button>
                         )}
+                      </div>
+                    )}
+
+                  {/* Floating Mirror Bar for Main Video during PiP Swap mode */}
+                  {pipSwapEval &&
+                    selectedStageComponent?.kind === 'main' &&
+                    activeComposedSegment.kind === 'main' && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181D]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-md"
+                      >
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-300 whitespace-nowrap">
+                          Vídeo 1
+                        </span>
+                        <div className="h-3.5 w-px bg-white/15" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            handleUpdateMainTransform({
+                              flipX: !mainStageBoxLayout.flipX,
+                            });
+                          }}
+                          title="Espelhar horizontalmente"
+                          aria-pressed={mainStageBoxLayout.flipX}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            mainStageBoxLayout.flipX
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipHorizontal2 className="h-3 w-3" />
+                          <span>Horizontal</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            handleUpdateMainTransform({
+                              flipY: !mainStageBoxLayout.flipY,
+                            });
+                          }}
+                          title="Espelhar verticalmente"
+                          aria-pressed={mainStageBoxLayout.flipY}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            mainStageBoxLayout.flipY
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipVertical2 className="h-3 w-3" />
+                          <span>Vertical</span>
+                        </button>
                       </div>
                     )}
 
@@ -9531,6 +9982,21 @@ export function ClipEditorView({
                               className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-2xl"
                             />
                           )}
+                          <div
+                            className="relative flex h-full w-full items-center justify-center overflow-hidden"
+                            style={
+                              ov.flipX || ov.flipY
+                                ? {
+                                    transform: [
+                                      ov.flipX ? 'scaleX(-1)' : '',
+                                      ov.flipY ? 'scaleY(-1)' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' '),
+                                  }
+                                : undefined
+                            }
+                          >
                           {fsCropStyle && fsViewportStyle ? (
                             <div
                               className="relative overflow-hidden shrink-0"
@@ -9583,6 +10049,7 @@ export function ClipEditorView({
                               }`}
                             />
                           )}
+                          </div>
 
                           {isSelected && (
                             <div
@@ -9599,6 +10066,38 @@ export function ClipEditorView({
                                 className="rounded p-1.5 text-zinc-200 hover:bg-white/10 cursor-pointer"
                               >
                                 <Crop className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipX: !ov.flipX });
+                                }}
+                                title="Espelhar horizontalmente"
+                                aria-pressed={Boolean(ov.flipX)}
+                                className={`rounded p-1.5 transition-colors cursor-pointer ${
+                                  ov.flipX
+                                    ? 'bg-indigo-500/25 text-indigo-200'
+                                    : 'text-zinc-200 hover:bg-white/10'
+                                }`}
+                              >
+                                <FlipHorizontal2 className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipY: !ov.flipY });
+                                }}
+                                title="Espelhar verticalmente"
+                                aria-pressed={Boolean(ov.flipY)}
+                                className={`rounded p-1.5 transition-colors cursor-pointer ${
+                                  ov.flipY
+                                    ? 'bg-indigo-500/25 text-indigo-200'
+                                    : 'text-zinc-200 hover:bg-white/10'
+                                }`}
+                              >
+                                <FlipVertical2 className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 type="button"
@@ -9830,6 +10329,21 @@ export function ClipEditorView({
                               : 'ring-1 ring-white/25 hover:ring-white/60'
                           }`}
                         >
+                          <div
+                            className="flex h-full w-full items-center justify-center overflow-hidden pointer-events-none"
+                            style={
+                              ov.flipX || ov.flipY
+                                ? {
+                                    transform: [
+                                      ov.flipX ? 'scaleX(-1)' : '',
+                                      ov.flipY ? 'scaleY(-1)' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' '),
+                                  }
+                                : undefined
+                            }
+                          >
                           {ovInnerCropStyle && ovViewportStyle ? (
                             <div
                               className="relative overflow-hidden shrink-0 pointer-events-none"
@@ -9884,6 +10398,7 @@ export function ClipEditorView({
                               }`}
                             />
                           )}
+                          </div>
                         </div>
 
                         {isSelected && (
@@ -9923,6 +10438,38 @@ export function ClipEditorView({
                                 }`}
                               >
                                 <Crop className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipX: !ov.flipX });
+                                }}
+                                title="Espelhar horizontalmente"
+                                aria-pressed={Boolean(ov.flipX)}
+                                className={`rounded p-1.5 transition-colors cursor-pointer ${
+                                  ov.flipX
+                                    ? 'bg-indigo-500/25 text-indigo-200'
+                                    : 'text-zinc-200 hover:bg-white/10'
+                                }`}
+                              >
+                                <FlipHorizontal2 className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipY: !ov.flipY });
+                                }}
+                                title="Espelhar verticalmente"
+                                aria-pressed={Boolean(ov.flipY)}
+                                className={`rounded p-1.5 transition-colors cursor-pointer ${
+                                  ov.flipY
+                                    ? 'bg-indigo-500/25 text-indigo-200'
+                                    : 'text-zinc-200 hover:bg-white/10'
+                                }`}
+                              >
+                                <FlipVertical2 className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 type="button"
@@ -10144,14 +10691,30 @@ export function ClipEditorView({
                               : 'cursor-pointer hover:ring-1 hover:ring-white/60'
                       }`}
                     >
-                      <video
-                        ref={pipVideoRef}
-                        src={pipStreamUrl}
-                        playsInline
-                        preload="auto"
-                        loop={pipOverlay.loopVideo}
-                        muted={pipOverlay.muted}
-                        onLoadedMetadata={(ev) => {
+                      {(() => {
+                        const pipInnerCropStyle = computeCroppedInnerElementStyle(
+                          pipOverlay.crop
+                        );
+                        const pipContainerAspect = pipSwapEval
+                          ? pipSwapEval.pip.outW / Math.max(1, pipSwapEval.pip.outH)
+                          : (pipBoxLayout.widthNorm *
+                              getCanvasAspectNumeric(aspectRatio)) /
+                            Math.max(0.01, pipBoxLayout.heightNorm);
+                        const pipViewportStyle = pipInnerCropStyle
+                          ? computeCroppedViewportBoxStyle({
+                              containerAspect: pipContainerAspect,
+                              croppedSourceAspect: getCroppedMediaAspect(
+                                pipOverlay.srcWidth ?? effectiveMainMedia.width,
+                                pipOverlay.srcHeight ?? effectiveMainMedia.height,
+                                pipOverlay.crop
+                              ),
+                              fitMode: 'cover',
+                            })
+                          : undefined;
+
+                        const handlePipMeta = (
+                          ev: React.SyntheticEvent<HTMLVideoElement>
+                        ) => {
                           const pv = ev.currentTarget;
                           pv.muted = pipOverlay.muted;
                           pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
@@ -10174,9 +10737,55 @@ export function ClipEditorView({
                               void pv.play().catch(() => undefined);
                             }
                           }
-                        }}
-                        className="pointer-events-none h-full w-full object-cover"
-                      />
+                        };
+
+                        return (
+                          <div
+                            className="flex h-full w-full items-center justify-center overflow-hidden pointer-events-none"
+                            style={
+                              pipOverlay.flipX || pipOverlay.flipY
+                                ? {
+                                    transform: [
+                                      pipOverlay.flipX ? 'scaleX(-1)' : '',
+                                      pipOverlay.flipY ? 'scaleY(-1)' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' '),
+                                  }
+                                : undefined
+                            }
+                          >
+                            {pipInnerCropStyle && pipViewportStyle ? (
+                              <div
+                                className="relative overflow-hidden shrink-0 pointer-events-none"
+                                style={pipViewportStyle}
+                              >
+                                <video
+                                  ref={pipVideoRef}
+                                  src={pipStreamUrl}
+                                  playsInline
+                                  preload="auto"
+                                  loop={pipOverlay.loopVideo}
+                                  muted={pipOverlay.muted}
+                                  onLoadedMetadata={handlePipMeta}
+                                  style={pipInnerCropStyle}
+                                />
+                              </div>
+                            ) : (
+                              <video
+                                ref={pipVideoRef}
+                                src={pipStreamUrl}
+                                playsInline
+                                preload="auto"
+                                loop={pipOverlay.loopVideo}
+                                muted={pipOverlay.muted}
+                                onLoadedMetadata={handlePipMeta}
+                                className="pointer-events-none h-full w-full object-cover"
+                              />
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {isCustomSwapInteractive && (
                         <span className="pointer-events-none absolute left-2 top-2 z-20 rounded bg-indigo-950/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-indigo-200 ring-1 ring-indigo-400/40 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -10184,21 +10793,63 @@ export function ClipEditorView({
                         </span>
                       )}
 
-                      {isPipSelected && !isCustomSwapInteractive && (
+                      {isPipSelected && isCustomSwapInteractive && (
                         <button
                           type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
-                            pushEditorSnapshot();
-                            setPipOverlay((prev) => ({ ...prev, enabled: false }));
-                            setSelectedStageComponent(null);
-                            flashShortcutToast('PiP desativado');
+                            if (isPlaying) togglePlay();
+                            setCropEditorTarget({ kind: 'pip' });
                           }}
-                          title="Desativar vídeo PiP (Delete)"
-                          className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-950/90 text-red-400 ring-1 ring-white/25 hover:bg-red-600 hover:text-white cursor-pointer"
+                          title="Recortar vídeo PiP (Crop)"
+                          className={`absolute left-1/2 top-1.5 z-30 -translate-x-1/2 inline-flex h-5 items-center gap-1 rounded-full px-2 text-[10px] font-medium ring-1 ring-white/25 cursor-pointer ${
+                            pipOverlay.crop
+                              ? 'bg-indigo-600 text-white hover:bg-indigo-500'
+                              : 'bg-zinc-950/90 text-zinc-200 hover:bg-indigo-600 hover:text-white'
+                          }`}
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Crop className="h-3 w-3" />
+                          <span>Crop</span>
                         </button>
+                      )}
+
+                      {isPipSelected && !isCustomSwapInteractive && (
+                        <div
+                          onPointerDown={(e) => e.stopPropagation()}
+                          className="absolute right-1 top-1 z-20 flex items-center gap-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isPlaying) togglePlay();
+                              setCropEditorTarget({ kind: 'pip' });
+                            }}
+                            title="Recortar vídeo PiP (Crop)"
+                            className={`flex h-5 w-5 items-center justify-center rounded-full ring-1 ring-white/25 cursor-pointer ${
+                              pipOverlay.crop
+                                ? 'bg-indigo-600 text-white hover:bg-indigo-500'
+                                : 'bg-zinc-950/90 text-zinc-200 hover:bg-indigo-600 hover:text-white'
+                            }`}
+                          >
+                            <Crop className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              pushEditorSnapshot();
+                              setPipOverlay((prev) => ({ ...prev, enabled: false }));
+                              setSelectedStageComponent(null);
+                              flashShortcutToast('PiP desativado');
+                            }}
+                            title="Desativar vídeo PiP (Delete)"
+                            className="flex h-5 w-5 items-center justify-center rounded-full bg-zinc-950/90 text-red-400 ring-1 ring-white/25 hover:bg-red-600 hover:text-white cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       )}
 
                       {isCustomSwapInteractive ? (
@@ -10282,6 +10933,81 @@ export function ClipEditorView({
                         )
                       )}
                     </div>
+
+                    {isPipSelected && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181D]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-md"
+                      >
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-indigo-300 whitespace-nowrap">
+                          Vídeo PiP
+                        </span>
+                        <div className="h-3.5 w-px bg-white/15" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            setPipOverlay((prev) => ({
+                              ...prev,
+                              flipX: !prev.flipX,
+                            }));
+                            setPreviewMode('live');
+                            setCompareView('after');
+                          }}
+                          title="Espelhar PiP horizontalmente"
+                          aria-pressed={Boolean(pipOverlay.flipX)}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            pipOverlay.flipX
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipHorizontal2 className="h-3 w-3" />
+                          <span>Horizontal</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushEditorSnapshot();
+                            setPipOverlay((prev) => ({
+                              ...prev,
+                              flipY: !prev.flipY,
+                            }));
+                            setPreviewMode('live');
+                            setCompareView('after');
+                          }}
+                          title="Espelhar PiP verticalmente"
+                          aria-pressed={Boolean(pipOverlay.flipY)}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            pipOverlay.flipY
+                              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <FlipVertical2 className="h-3 w-3" />
+                          <span>Vertical</span>
+                        </button>
+                        {!isCustomSwapInteractive && (
+                          <>
+                            <div className="h-3.5 w-px bg-white/15" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                pushEditorSnapshot();
+                                setPipOverlay((prev) => ({ ...prev, enabled: false }));
+                                setSelectedStageComponent(null);
+                                flashShortcutToast('PiP desativado');
+                              }}
+                              title="Desativar vídeo PiP"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-red-400 hover:bg-red-500/15 cursor-pointer whitespace-nowrap"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </>
                   );
                 })()}
@@ -10960,6 +11686,17 @@ export function ClipEditorView({
                 onRemoveVideo={() => void handleRemovePipVideo()}
                 onSelectMainVideo={handleSelectMainVideoChoice}
                 onSwapMainAndPip={handleSwapMainAndPip}
+                onOpenCropPip={() => {
+                  if (!pipStreamUrl) return;
+                  if (isPlaying) togglePlay();
+                  setCropEditorTarget({ kind: 'pip' });
+                }}
+                onClearCropPip={() => {
+                  pushEditorSnapshot();
+                  setPipOverlay((prev) => ({ ...prev, crop: null }));
+                  setPreviewMode('live');
+                  setCompareView('after');
+                }}
               />
             )}
 
@@ -11285,6 +12022,46 @@ export function ClipEditorView({
                                 Limpar
                               </button>
                             )}
+                          </div>
+
+                          <div className="space-y-1.5 pt-1">
+                            <span className="block text-xs font-medium text-zinc-400">
+                              Espelhamento de V{activeLayoutTarget.layerNumber}
+                            </span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipX: !ov.flipX });
+                                }}
+                                aria-pressed={Boolean(ov.flipX)}
+                                className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  ov.flipX
+                                    ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                                    : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                <FlipHorizontal2 className="h-3.5 w-3.5" />
+                                Horizontal
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  pushEditorSnapshot();
+                                  handleUpdateOverlay(ov.id, { flipY: !ov.flipY });
+                                }}
+                                aria-pressed={Boolean(ov.flipY)}
+                                className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  ov.flipY
+                                    ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                                    : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                <FlipVertical2 className="h-3.5 w-3.5" />
+                                Vertical
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -11696,6 +12473,8 @@ export function ClipEditorView({
                             scale: nextScale,
                             fitMode: mainStageBoxLayout.fitMode,
                             borderRadius: mainStageBoxLayout.borderRadius,
+                            flipX: mainStageBoxLayout.flipX,
+                            flipY: mainStageBoxLayout.flipY,
                           },
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
@@ -11724,6 +12503,8 @@ export function ClipEditorView({
                             scale: mainStageBoxLayout.scale,
                             fitMode: 'cover',
                             borderRadius: mainStageBoxLayout.borderRadius,
+                            flipX: mainStageBoxLayout.flipX,
+                            flipY: mainStageBoxLayout.flipY,
                           },
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
@@ -11755,6 +12536,8 @@ export function ClipEditorView({
                             scale: mainStageBoxLayout.scale,
                             fitMode: 'contain',
                             borderRadius: mainStageBoxLayout.borderRadius,
+                            flipX: mainStageBoxLayout.flipX,
+                            flipY: mainStageBoxLayout.flipY,
                           },
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
@@ -11777,6 +12560,60 @@ export function ClipEditorView({
                     >
                       Ajustar (Fit)
                     </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>Espelhamento</span>
+                      {(mainStageBoxLayout.flipX || mainStageBoxLayout.flipY) && (
+                        <span className="font-mono text-[10px] text-indigo-300">
+                          {[
+                            mainStageBoxLayout.flipX ? 'H' : '',
+                            mainStageBoxLayout.flipY ? 'V' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' + ')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pushEditorSnapshot();
+                          handleUpdateMainTransform({
+                            flipX: !mainStageBoxLayout.flipX,
+                          });
+                        }}
+                        aria-pressed={mainStageBoxLayout.flipX}
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          mainStageBoxLayout.flipX
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                            : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        <FlipHorizontal2 className="h-3.5 w-3.5" />
+                        Horizontal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pushEditorSnapshot();
+                          handleUpdateMainTransform({
+                            flipY: !mainStageBoxLayout.flipY,
+                          });
+                        }}
+                        aria-pressed={mainStageBoxLayout.flipY}
+                        className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          mainStageBoxLayout.flipY
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                            : 'border-zinc-800 bg-[#09090B] text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        <FlipVertical2 className="h-3.5 w-3.5" />
+                        Vertical
+                      </button>
+                    </div>
                   </div>
 
                   <div className="space-y-1">
@@ -12879,6 +13716,27 @@ export function ClipEditorView({
                   setPreviewMode('live');
                   setAbAudioMode(mode);
                 }}
+              />
+            )}
+
+            {inspectorTab === 'mute_zones' && (
+              <AudioMuteZonesPanel
+                zones={audioMuteZones}
+                selectedZoneId={selectedMuteZoneId}
+                composedTimeSec={composedTimeSec}
+                totalDurationSec={composedMetrics.totalDuration}
+                hasMainAudio={Boolean(effectiveMainMedia.hasAudio)}
+                onSelectZone={(id) => {
+                  setSelectedMediaLayer(null);
+                  setSelectedStageComponent(null);
+                  setSelectedMuteZoneId(id);
+                }}
+                onAddZoneAtCursor={handleAddAudioMuteZoneAtCursor}
+                onUpdateZone={handleUpdateAudioMuteZone}
+                onDuplicateZone={handleDuplicateAudioMuteZone}
+                onDeleteZone={handleDeleteAudioMuteZone}
+                onClearAllZones={handleClearAudioMuteZones}
+                onSeekTo={(sec) => seekToComposed(sec)}
               />
             )}
 
@@ -14766,6 +15624,28 @@ export function ClipEditorView({
               <Layers className="h-3.5 w-3.5" />
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                setInspectorTab('mute_zones');
+                setInspectorOpen(true);
+              }}
+              title="Silenciar ou abafar trechos com música (X → Y)"
+              aria-label="Silenciar trechos de áudio"
+              className={`relative flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer shrink-0 ${
+                inspectorTab === 'mute_zones' && inspectorOpen
+                  ? 'bg-red-500/20 text-red-200'
+                  : audioMuteZones.length > 0
+                    ? 'text-red-300 hover:bg-white/[0.06]'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              <VolumeX className="h-3.5 w-3.5" />
+              {audioMuteZones.length > 0 && (
+                <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-red-400" />
+              )}
+            </button>
+
             <span className="mx-1 h-4 w-px bg-white/[0.08] shrink-0" />
 
             <button
@@ -14792,7 +15672,7 @@ export function ClipEditorView({
 
             <button
               type="button"
-              disabled={!selectedMediaLayer && !selectedStageComponent}
+              disabled={!selectedMediaLayer && !selectedStageComponent && !selectedMuteZoneId}
               onClick={handleDuplicateSelected}
               title="Duplicar selecionado acima (Ctrl+D)"
               aria-label="Duplicar selecionado"
@@ -14803,7 +15683,7 @@ export function ClipEditorView({
 
             <button
               type="button"
-              disabled={!selectedMediaLayer && !selectedStageComponent}
+              disabled={!selectedMediaLayer && !selectedStageComponent && !selectedMuteZoneId}
               onClick={handleDeleteSelected}
               title="Excluir item ou camada selecionada (Delete)"
               aria-label="Excluir selecionado"
@@ -15527,6 +16407,26 @@ export function ClipEditorView({
                           <div className="h-6" />
                         ) : null}
 
+                        {(audioMuteZones.length > 0 || inspectorTab === 'mute_zones') && (
+                          <div className="flex h-6 w-full items-center justify-between gap-0.5 rounded-md bg-[#141418] px-1 text-red-300">
+                            <span
+                              title="Trechos silenciados / abafados (X → Y)"
+                              className="flex h-full flex-1 items-center justify-center opacity-80"
+                            >
+                              <VolumeX className="h-3 w-3 shrink-0" />
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleAddAudioMuteZoneAtCursor('mute')}
+                              title="Mutar trecho no cursor (X → Y)"
+                              aria-label="Adicionar trecho mutado"
+                              className="flex h-5 w-6 shrink-0 items-center justify-center rounded text-zinc-200 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
+
                         <div className="h-[18px]" />
                       </div>
 
@@ -16225,6 +17125,223 @@ export function ClipEditorView({
                                       className="absolute inset-y-0 right-0 w-1 cursor-ew-resize bg-white/50 opacity-0 group-hover:opacity-100"
                                     />
                                   </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+
+                      {/* Audio Mute / Muffle Zones Strip (Manual X -> Y copyright masking) */}
+                      {(audioMuteZones.length > 0 || inspectorTab === 'mute_zones') && (
+                        <div
+                          ref={muteZonesTrackRef}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedMediaLayer(null);
+                            setSelectedStageComponent(null);
+                            setInspectorTab('mute_zones');
+                            setInspectorOpen(true);
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const ratio = Math.max(
+                              0,
+                              Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                            );
+                            seekToComposed(ratio * totalDur);
+                          }}
+                          title="Trechos mutados / abafados — clique para posicionar o cursor ou arraste as bordas"
+                          className="relative h-6 w-full overflow-hidden rounded-md bg-[#121216] ring-1 ring-white/[0.06]"
+                        >
+                          {audioMuteZones.length === 0 ? (
+                            <div className="flex h-full items-center justify-center pointer-events-none">
+                              <span className="text-[10px] text-zinc-500">
+                                Clique em + à esquerda ou &ldquo;Mutar aqui (X→Y)&rdquo; para marcar um trecho
+                              </span>
+                            </div>
+                          ) : (
+                            audioMuteZones.map((zone) => {
+                              const leftPct = Math.max(
+                                0,
+                                Math.min(99, (zone.startSec / totalDur) * 100)
+                              );
+                              const widthPct = Math.max(
+                                2.2,
+                                Math.min(
+                                  100 - leftPct,
+                                  ((zone.endSec - zone.startSec) / totalDur) * 100
+                                )
+                              );
+                              const isSel = selectedMuteZoneId === zone.id;
+                              const isMuffle = zone.mode === 'muffle';
+
+                              const startDragMuteZone = (
+                                dragMode: 'move' | 'start' | 'end',
+                                e: React.PointerEvent<HTMLElement>
+                              ) => {
+                                e.stopPropagation();
+                                setSelectedStageComponent(null);
+                                setSelectedMediaLayer(null);
+                                setSelectedMuteZoneId(zone.id);
+                                setInspectorTab('mute_zones');
+                                setInspectorOpen(true);
+                                const trackEl = muteZonesTrackRef.current;
+                                if (!trackEl) return;
+                                const rect = trackEl.getBoundingClientRect();
+                                const originX = e.clientX;
+                                const origStart = zone.startSec;
+                                const origEnd = zone.endSec;
+                                const span = Math.max(0.25, origEnd - origStart);
+                                let didPushUndo = false;
+
+                                const snapThresholdSec = Math.min(
+                                  0.5,
+                                  (8 / Math.max(1, rect.width)) * totalDur
+                                );
+                                const snapTargets: number[] = [
+                                  0,
+                                  totalDur,
+                                  composedMetrics.mainStartSec,
+                                  composedMetrics.mainEndSec,
+                                  composedTimeSec,
+                                ];
+                                audioMuteZones.forEach((other) => {
+                                  if (other.id === zone.id) return;
+                                  snapTargets.push(other.startSec, other.endSec);
+                                });
+
+                                const snapEdge = (val: number): { val: number; guide: number | null } => {
+                                  let bestDelta = Infinity;
+                                  let bestGuide: number | null = null;
+                                  for (const t of snapTargets) {
+                                    const d = Math.abs(val - t);
+                                    if (d < snapThresholdSec && d < Math.abs(bestDelta)) {
+                                      bestDelta = t - val;
+                                      bestGuide = t;
+                                    }
+                                  }
+                                  return bestGuide !== null
+                                    ? { val: bestGuide, guide: bestGuide }
+                                    : { val, guide: null };
+                                };
+
+                                const onMove = (mv: PointerEvent) => {
+                                  if (!didPushUndo) {
+                                    pushEditorSnapshot();
+                                    didPushUndo = true;
+                                  }
+                                  const dSec =
+                                    ((mv.clientX - originX) / Math.max(1, rect.width)) *
+                                    totalDur;
+                                  if (dragMode === 'move') {
+                                    const rawStart = Math.max(
+                                      0,
+                                      Math.min(totalDur - span, origStart + dSec)
+                                    );
+                                    const sSnap = snapEdge(rawStart);
+                                    const eSnap = snapEdge(rawStart + span);
+                                    let finalStart = rawStart;
+                                    let guide: number | null = null;
+                                    if (sSnap.guide !== null) {
+                                      finalStart = Math.max(0, Math.min(totalDur - span, sSnap.val));
+                                      guide = sSnap.guide;
+                                    } else if (eSnap.guide !== null) {
+                                      finalStart = Math.max(0, Math.min(totalDur - span, eSnap.val - span));
+                                      guide = eSnap.guide;
+                                    }
+                                    setTimelineSnapGuideSec(guide);
+                                    handleUpdateAudioMuteZone(zone.id, {
+                                      startSec: Number(finalStart.toFixed(2)),
+                                      endSec: Number((finalStart + span).toFixed(2)),
+                                    });
+                                  } else if (dragMode === 'start') {
+                                    const rawStart = Math.max(
+                                      0,
+                                      Math.min(origEnd - 0.15, origStart + dSec)
+                                    );
+                                    const snapped = snapEdge(rawStart);
+                                    const nextStart = Math.max(
+                                      0,
+                                      Math.min(origEnd - 0.15, snapped.val)
+                                    );
+                                    setTimelineSnapGuideSec(snapped.guide);
+                                    const nextSpan = origEnd - nextStart;
+                                    handleUpdateAudioMuteZone(zone.id, {
+                                      startSec: Number(nextStart.toFixed(2)),
+                                      fadeSec: Number(
+                                        Math.min(zone.fadeSec ?? 0.2, nextSpan / 2).toFixed(2)
+                                      ),
+                                    });
+                                  } else {
+                                    const rawEnd = Math.max(
+                                      origStart + 0.15,
+                                      Math.min(totalDur, origEnd + dSec)
+                                    );
+                                    const snapped = snapEdge(rawEnd);
+                                    const nextEnd = Math.max(
+                                      origStart + 0.15,
+                                      Math.min(totalDur, snapped.val)
+                                    );
+                                    setTimelineSnapGuideSec(snapped.guide);
+                                    const nextSpan = nextEnd - origStart;
+                                    handleUpdateAudioMuteZone(zone.id, {
+                                      endSec: Number(nextEnd.toFixed(2)),
+                                      fadeSec: Number(
+                                        Math.min(zone.fadeSec ?? 0.2, nextSpan / 2).toFixed(2)
+                                      ),
+                                    });
+                                  }
+                                };
+
+                                const onUp = () => {
+                                  window.removeEventListener('pointermove', onMove);
+                                  window.removeEventListener('pointerup', onUp);
+                                  window.removeEventListener('pointercancel', onUp);
+                                  setTimelineSnapGuideSec(null);
+                                };
+                                window.addEventListener('pointermove', onMove);
+                                window.addEventListener('pointerup', onUp);
+                                window.addEventListener('pointercancel', onUp);
+                              };
+
+                              return (
+                                <div
+                                  key={zone.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedStageComponent(null);
+                                    setSelectedMediaLayer(null);
+                                    setSelectedMuteZoneId(zone.id);
+                                    setInspectorTab('mute_zones');
+                                    setInspectorOpen(true);
+                                    seekToComposed(zone.startSec);
+                                  }}
+                                  onPointerDown={(e) => startDragMuteZone('move', e)}
+                                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                  title={`${isMuffle ? 'Abafado' : 'Mudo'}: ${zone.startSec.toFixed(1)}s → ${zone.endSec.toFixed(1)}s`}
+                                  className={`group absolute inset-y-0.5 flex items-center gap-1 overflow-hidden rounded px-1.5 cursor-grab active:cursor-grabbing ${
+                                    isMuffle
+                                      ? isSel
+                                        ? 'bg-amber-500/45 ring-1 ring-white text-amber-50'
+                                        : 'bg-amber-500/25 border border-amber-400/50 text-amber-100 hover:bg-amber-500/35'
+                                      : isSel
+                                        ? 'bg-red-500/45 ring-1 ring-white text-red-50'
+                                        : 'bg-red-500/25 border border-red-400/50 text-red-100 hover:bg-red-500/35'
+                                  }`}
+                                >
+                                  <VolumeX className="h-3 w-3 shrink-0 opacity-90" />
+                                  <span className="truncate font-mono text-[10px] tabular-nums">
+                                    {zone.label?.trim()
+                                      ? zone.label
+                                      : `${zone.startSec.toFixed(1)}–${zone.endSec.toFixed(1)}s`}
+                                  </span>
+                                  <div
+                                    onPointerDown={(e) => startDragMuteZone('start', e)}
+                                    className="absolute inset-y-0 left-0 w-1.5 cursor-ew-resize bg-white/60 opacity-0 group-hover:opacity-100"
+                                  />
+                                  <div
+                                    onPointerDown={(e) => startDragMuteZone('end', e)}
+                                    className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize bg-white/60 opacity-0 group-hover:opacity-100"
+                                  />
                                 </div>
                               );
                             })

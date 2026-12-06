@@ -564,6 +564,7 @@ export const api = {
         mainBackground?: Clip['mainBackground'];
         mediaOverlays?: TimelineMediaOverlayItem[];
         audioOverlays?: TimelineAudioOverlayItem[];
+        audioMuteZones?: import('../types/studio').TimelineAudioMuteZone[];
         mediaSequence?: TimelineMediaSequenceConfig;
       }
     ) =>

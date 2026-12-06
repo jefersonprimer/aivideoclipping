@@ -83,6 +83,7 @@ import { sanitizePipOverlayPatch } from './server/pipOverlay.ts';
 import {
   probeMediaLibraryAsset,
   sanitizeAllowedClipAssetPath,
+  sanitizeAudioMuteZones,
   sanitizeAudioOverlays,
   sanitizeMainBackground,
   sanitizeMainSource,
@@ -441,7 +442,7 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: 1024 * 1024 * 500, // 500 MB local limit
+    fileSize: 1024 * 1024 * 1024, // 1 GB local limit
   },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
@@ -539,7 +540,7 @@ const pipUpload = multer({
       cb(null, `pip-${Date.now()}${safeExt}`);
     },
   }),
-  limits: { fileSize: 1024 * 1024 * 300 },
+  limits: { fileSize: 1024 * 1024 * 1024 }, // 1 GB local limit
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const isVideoMime = file.mimetype.startsWith('video/');
@@ -711,6 +712,10 @@ async function bootstrap() {
 
     upload.single('video')(req, res, async (uploadErr) => {
       if (uploadErr) {
+        if ((uploadErr as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'Tamanho de arquivo inválido (limite máximo de 1 GB).' });
+          return;
+        }
         res.status(400).json({ error: uploadErr.message || 'Erro no upload do vídeo.' });
         return;
       }
@@ -834,9 +839,9 @@ async function bootstrap() {
     }
 
     const size = Number(sizeBytes) || 0;
-    if (size <= 0 || size > 1024 * 1024 * 500) {
+    if (size <= 0 || size > 1024 * 1024 * 1024) {
       res.status(400).json({
-        error: 'Tamanho de arquivo inválido (limite máximo de 500 MB).',
+        error: 'Tamanho de arquivo inválido (limite máximo de 1 GB).',
       });
       return;
     }
@@ -878,10 +883,10 @@ async function bootstrap() {
         return;
       }
 
-      if (session.writtenBytes + req.body.length > 1024 * 1024 * 500) {
+      if (session.writtenBytes + req.body.length > 1024 * 1024 * 1024) {
         chunkSessions.delete(uploadId);
         fs.unlink(session.absPath, () => undefined);
-        res.status(413).json({ error: 'Arquivo excede o limite máximo de 500 MB.' });
+        res.status(413).json({ error: 'Arquivo excede o limite máximo de 1 GB.' });
         return;
       }
 
@@ -1328,6 +1333,7 @@ async function bootstrap() {
         srcHeight: probe.height,
         durationSec: probe.durationSec,
         hasAudio: probe.hasAudio,
+        crop: null,
       },
       clip.pipOverlay
     );
@@ -1378,9 +1384,9 @@ async function bootstrap() {
     }
 
     const size = Number(sizeBytes) || 0;
-    if (size <= 0 || size > 1024 * 1024 * 300) {
+    if (size <= 0 || size > 1024 * 1024 * 1024) {
       res.status(400).json({
-        error: 'Tamanho de arquivo inválido para PiP (limite máximo de 300 MB).',
+        error: 'Tamanho de arquivo inválido para PiP (limite máximo de 1 GB).',
       });
       return;
     }
@@ -1423,10 +1429,10 @@ async function bootstrap() {
         return;
       }
 
-      if (session.writtenBytes + req.body.length > 1024 * 1024 * 300) {
+      if (session.writtenBytes + req.body.length > 1024 * 1024 * 1024) {
         pipChunkSessions.delete(uploadId);
         fs.unlink(session.absPath, () => undefined);
-        res.status(413).json({ error: 'Vídeo PiP excede o limite máximo de 300 MB.' });
+        res.status(413).json({ error: 'Vídeo PiP excede o limite máximo de 1 GB.' });
         return;
       }
 
@@ -1483,6 +1489,12 @@ async function bootstrap() {
 
     pipUpload.single('file')(req, res, async (uploadErr) => {
       if (uploadErr) {
+        if ((uploadErr as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({
+            error: 'Tamanho de arquivo inválido para PiP (limite máximo de 1 GB).',
+          });
+          return;
+        }
         res.status(400).json({ error: uploadErr.message || 'Erro no upload do vídeo PiP.' });
         return;
       }
@@ -2718,6 +2730,7 @@ async function bootstrap() {
       mainBackground?: unknown;
       mediaOverlays?: unknown;
       audioOverlays?: unknown;
+      audioMuteZones?: unknown;
       mediaSequence?: unknown;
     };
 
@@ -3189,6 +3202,14 @@ async function bootstrap() {
         maxComposedDur
       );
       clip.audioOverlays = sanitizedAudios.length > 0 ? sanitizedAudios : undefined;
+    }
+
+    if (body.audioMuteZones !== undefined) {
+      const sanitizedMuteZones = sanitizeAudioMuteZones(
+        body.audioMuteZones,
+        maxComposedDur
+      );
+      clip.audioMuteZones = sanitizedMuteZones.length > 0 ? sanitizedMuteZones : undefined;
     }
 
     if (body.talkingEdit && typeof body.talkingEdit === 'object' && clip.talkingEdit) {

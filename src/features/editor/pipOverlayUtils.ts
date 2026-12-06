@@ -60,6 +60,9 @@ export function createDefaultClientPipOverlay(
         : 'ease-in-out',
     swapStateA: overrides?.swapStateA,
     swapStateB: overrides?.swapStateB,
+    flipX: Boolean(overrides?.flipX),
+    flipY: Boolean(overrides?.flipY),
+    crop: overrides?.crop ?? undefined,
   };
 }
 
@@ -127,8 +130,16 @@ export function computePipBoxLayout(params: {
 }): ComputedPipLayout {
   const { pip, aspectRatio, fallbackSrcWidth, fallbackSrcHeight, relTimeSec } = params;
   const canvasRatio = getCanvasAspectNumeric(aspectRatio);
-  const srcW = pip.srcWidth ?? fallbackSrcWidth;
-  const srcH = pip.srcHeight ?? fallbackSrcHeight;
+  const rawSrcW = pip.srcWidth ?? fallbackSrcWidth;
+  const rawSrcH = pip.srcHeight ?? fallbackSrcHeight;
+  const srcW =
+    rawSrcW && pip.crop
+      ? Math.max(16, rawSrcW * clamp(Number(pip.crop.width ?? 1), 0.05, 1, 1))
+      : rawSrcW;
+  const srcH =
+    rawSrcH && pip.crop
+      ? Math.max(16, rawSrcH * clamp(Number(pip.crop.height ?? 1), 0.05, 1, 1))
+      : rawSrcH;
   const pipRatio = Math.max(0.25, getPipAspectNumeric(pip.aspectRatio, srcW, srcH));
 
   const widthNorm = clamp(pip.width, 0.12, 0.88, 0.33);

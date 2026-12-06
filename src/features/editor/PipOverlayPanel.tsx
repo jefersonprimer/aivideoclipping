@@ -5,7 +5,10 @@ import {
   ArrowLeftRight,
   ArrowUp,
   Copy,
+  Crop,
   Film,
+  FlipHorizontal2,
+  FlipVertical2,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -82,6 +85,8 @@ interface PipOverlayPanelProps {
   onRemoveVideo: () => void;
   onSelectMainVideo?: (choice: PipVideoChoice) => void;
   onSwapMainAndPip?: () => void;
+  onOpenCropPip?: () => void;
+  onClearCropPip?: () => void;
 }
 
 const PIP_CYCLE_PRESETS = [5, 10, 20, 30] as const;
@@ -191,6 +196,8 @@ export function PipOverlayPanel({
   onRemoveVideo,
   onSelectMainVideo,
   onSwapMainAndPip,
+  onOpenCropPip,
+  onClearCropPip,
 }: PipOverlayPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bgFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -206,8 +213,14 @@ export function PipOverlayPanel({
 
   const mainSrcW = mainVideoInfo?.width ?? projectMedia?.width ?? 1920;
   const mainSrcH = mainVideoInfo?.height ?? projectMedia?.height ?? 1080;
-  const pipSrcW = value.srcWidth ?? projectMedia?.width ?? 1280;
-  const pipSrcH = value.srcHeight ?? projectMedia?.height ?? 720;
+  const rawPipSrcW = value.srcWidth ?? projectMedia?.width ?? 1280;
+  const rawPipSrcH = value.srcHeight ?? projectMedia?.height ?? 720;
+  const pipSrcW = value.crop
+    ? Math.max(16, Math.round(rawPipSrcW * value.crop.width))
+    : rawPipSrcW;
+  const pipSrcH = value.crop
+    ? Math.max(16, Math.round(rawPipSrcH * value.crop.height))
+    : rawPipSrcH;
 
   const ensureCustomStates = (cfg: PipOverlayConfig): {
     stateA: PipSwapCustomState;
@@ -412,6 +425,7 @@ export function PipOverlayPanel({
   }
 
   const selectPipChoice = (choice: PipVideoChoice) => {
+    const isSameVideo = choice.relativePath === value.videoRelativePath;
     patch({
       enabled: true,
       videoRelativePath: choice.relativePath,
@@ -420,6 +434,7 @@ export function PipOverlayPanel({
       srcHeight: choice.height,
       durationSec: choice.durationSec,
       hasAudio: choice.hasAudio,
+      ...(isSameVideo ? {} : { crop: null }),
     });
   };
 
@@ -610,6 +625,37 @@ export function PipOverlayPanel({
                   <span>Remover</span>
                 </button>
               </div>
+
+              {onOpenCropPip && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onOpenCropPip}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                      value.crop
+                        ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25'
+                        : 'border-zinc-800 bg-[#141418] text-zinc-200 hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Crop className="h-3.5 w-3.5" />
+                    <span>
+                      {value.crop ? 'Editar recorte (Crop)' : 'Recortar vídeo (Crop)'}
+                    </span>
+                  </button>
+                  {value.crop && (
+                    <button
+                      type="button"
+                      title="Remover recorte do vídeo PiP"
+                      onClick={() =>
+                        onClearCropPip ? onClearCropPip() : patch({ crop: null })
+                      }
+                      className="inline-flex items-center justify-center rounded-lg border border-zinc-800 bg-[#141418] px-2.5 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -1597,6 +1643,39 @@ export function PipOverlayPanel({
                     }}
                     className="w-full accent-indigo-500"
                   />
+
+                  {onOpenCropPip && value.videoRelativePath && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={onOpenCropPip}
+                        className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                          value.crop
+                            ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25'
+                            : 'border-zinc-800 bg-[#121216] text-zinc-200 hover:bg-zinc-800'
+                        }`}
+                      >
+                        <Crop className="h-3.5 w-3.5" />
+                        <span>
+                          {value.crop
+                            ? 'Ajustar recorte do PiP (Crop)'
+                            : 'Recortar vídeo do PiP (Crop)'}
+                        </span>
+                      </button>
+                      {value.crop && (
+                        <button
+                          type="button"
+                          title="Remover recorte do PiP"
+                          onClick={() =>
+                            onClearCropPip ? onClearCropPip() : patch({ crop: null })
+                          }
+                          className="inline-flex items-center justify-center rounded-lg border border-zinc-800 bg-[#121216] px-2.5 py-1.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -2090,6 +2169,47 @@ export function PipOverlayPanel({
             </div>
           </>
         )}
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+            <span>Espelhamento (PiP)</span>
+            {(value.flipX || value.flipY) && (
+              <span className="font-mono text-[10px] text-indigo-300">
+                {[value.flipX ? 'H' : '', value.flipY ? 'V' : '']
+                  .filter(Boolean)
+                  .join(' + ')}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => patch({ flipX: !value.flipX })}
+              aria-pressed={Boolean(value.flipX)}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                value.flipX
+                  ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                  : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <FlipHorizontal2 className="h-3.5 w-3.5" />
+              <span>Horizontal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => patch({ flipY: !value.flipY })}
+              aria-pressed={Boolean(value.flipY)}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                value.flipY
+                  ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                  : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <FlipVertical2 className="h-3.5 w-3.5" />
+              <span>Vertical</span>
+            </button>
+          </div>
+        </div>
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-zinc-400">
