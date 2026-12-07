@@ -9,7 +9,7 @@ import {
   resolvePipRenderPixels,
   sanitizeBorderImageTransform,
 } from './pipOverlay.ts';
-import { execFfmpegWithProgress } from './ffmpeg.ts';
+import { execFfmpegWithProgress, ExportCancelledError } from './ffmpeg.ts';
 import { storage } from './storage.ts';
 import type {
   Clip,
@@ -961,8 +961,12 @@ export async function applyTimelineMediaComposition(params: {
   mainClipAbsPath: string;
   outClipAbsPath: string;
   onProgress?: (ratio: number) => void;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { clip, mainClipAbsPath, outClipAbsPath, onProgress } = params;
+  const { clip, mainClipAbsPath, outClipAbsPath, onProgress, signal } = params;
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
 
   const beforeItems = (clip.mediaSequence?.before ?? []).filter((item) =>
     storage.fileExists(item.relativePath)
@@ -1348,7 +1352,15 @@ export async function applyTimelineMediaComposition(params: {
       }
 
       const shiftedLbl = `[ov_shift_${i}]`;
-      filters.push(`${readyOvLabel}${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${shiftedLbl}`);
+      const shiftFilters = [
+        ov.kind === 'image'
+          ? `loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
+          : '',
+        `setpts=PTS-STARTPTS+${start.toFixed(3)}/TB`,
+      ]
+        .filter(Boolean)
+        .join(',');
+      filters.push(`${readyOvLabel}${shiftFilters}${shiftedLbl}`);
       filters.push(
         `${currentVLabel}${shiftedLbl}overlay=x=${dims.xPx}:y=${dims.yPx}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
       );
@@ -1441,7 +1453,11 @@ export async function applyTimelineMediaComposition(params: {
     await execFfmpegWithProgress(args, {
       durationSec: totalDur,
       onProgress,
+      signal,
     });
+    if (signal?.aborted) {
+      throw new ExportCancelledError();
+    }
     await fs.promises.rename(tmpOutPath, outClipAbsPath);
   } finally {
     await fs.promises.unlink(tmpOutPath).catch(() => undefined);

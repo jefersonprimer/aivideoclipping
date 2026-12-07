@@ -68,9 +68,11 @@ import {
 import {
   api,
   downloadFileFromApi,
+  ExportCancelledError,
   formatTimecode,
   getMediaLibraryAssetUrl,
   getThumbnailUrl,
+  isExportCancelledError,
   mediaLibraryApi,
   type LocalizationLanguageOption,
   type LocalizationProviderOption,
@@ -138,9 +140,12 @@ import {
   evaluatePipSwapFrame,
   fitBoxToAspectRatio,
   isPipSwapActive,
+  isPipVisibleAtTime,
   materializePipSwapCustomStates,
+  resolvePipPlaybackTimeSec,
   resolveSwapBoxAspectNumeric,
   sanitizePipSwapBoxConfig,
+  sanitizePipVisibilityWindows,
 } from '../../lib/pipSwapLayout';
 import {
   computeCoverCropRect,
@@ -656,7 +661,12 @@ export function ClipEditorView({
   const [exportProgressPct, setExportProgressPct] = useState(0);
   const [exportProgressMsg, setExportProgressMsg] = useState('');
   const [exportSuccessMsg, setExportSuccessMsg] = useState<string | null>(null);
+  const [exportCancelledMsg, setExportCancelledMsg] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [cancellingExport, setCancellingExport] = useState(false);
+  const exportAbortControllerRef = useRef<AbortController | null>(null);
+  const exportTaskKeyRef = useRef<string | null>(null);
+  const exportRunIdRef = useRef(0);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const enhancedAudioRef = useRef<HTMLAudioElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -2034,7 +2044,12 @@ export function ClipEditorView({
           beforeCompareVideoRef.current.currentTime = startTime;
         }
         if (pipVideoRef.current && pipOverlay.enabled) {
+          const pipVisibleAtStart = isPipVisibleAtTime(pipOverlay, 0, clipDuration);
+          pipVideoRef.current.muted = pipOverlay.muted || !pipVisibleAtStart;
           pipVideoRef.current.currentTime = 0;
+          if (!pipVisibleAtStart && !pipVideoRef.current.paused) {
+            pipVideoRef.current.pause();
+          }
         }
         if (enhancedAudioRef.current) {
           enhancedAudioRef.current.currentTime = 0;
@@ -2093,16 +2108,26 @@ export function ClipEditorView({
             pipOverlay.durationSec && pipOverlay.durationSec > 0
               ? pipOverlay.durationSec
               : pipVideoRef.current.duration || 0;
-          const expectedPip =
-            pipDur > 0
-              ? pipOverlay.loopVideo
-                ? relMain % pipDur
-                : Math.min(relMain, pipDur)
-              : relMain;
+          const pipVisibleNow = isPipVisibleAtTime(pipOverlay, relMain, clipDuration);
+          pipVideoRef.current.muted = pipOverlay.muted || !pipVisibleNow;
+          const expectedPip = resolvePipPlaybackTimeSec({
+            pip: pipOverlay,
+            relTimeSec: relMain,
+            pipDurationSec: pipDur,
+            clipDurationSec: clipDuration,
+          });
           if (Math.abs(pipVideoRef.current.currentTime - expectedPip) > 0.35) {
             pipVideoRef.current.currentTime = expectedPip;
           }
-          if (!video.paused && pipVideoRef.current.paused && (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur)) {
+          if (!pipVisibleNow) {
+            if (!pipVideoRef.current.paused) {
+              pipVideoRef.current.pause();
+            }
+          } else if (
+            !video.paused &&
+            pipVideoRef.current.paused &&
+            (pipOverlay.loopVideo || pipDur <= 0 || expectedPip < pipDur - 0.02)
+          ) {
             void pipVideoRef.current.play().catch(() => undefined);
           } else if (video.paused && !pipVideoRef.current.paused) {
             pipVideoRef.current.pause();
@@ -2345,16 +2370,24 @@ export function ClipEditorView({
           pipOverlay.durationSec && pipOverlay.durationSec > 0
             ? pipOverlay.durationSec
             : pipVideoRef.current.duration || 0;
+        const pipVisibleNow = isPipVisibleAtTime(pipOverlay, relMain, clipDuration);
+        pipVideoRef.current.muted = pipOverlay.muted || !pipVisibleNow;
+        const expectedPip = resolvePipPlaybackTimeSec({
+          pip: pipOverlay,
+          relTimeSec: relMain,
+          pipDurationSec: pipDur,
+          clipDurationSec: clipDuration,
+        });
         if (pipVideoRef.current.readyState >= 1) {
-          pipVideoRef.current.currentTime =
-            pipDur > 0
-              ? pipOverlay.loopVideo
-                ? relMain % pipDur
-                : Math.min(relMain, pipDur)
-              : relMain;
+          pipVideoRef.current.currentTime = expectedPip;
         }
-        if (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur) {
+        if (
+          pipVisibleNow &&
+          (pipOverlay.loopVideo || pipDur <= 0 || expectedPip < pipDur - 0.02)
+        ) {
           void pipVideoRef.current.play().catch(() => undefined);
+        } else {
+          pipVideoRef.current.pause();
         }
       }
       const playPromise = video.play();
@@ -2435,12 +2468,17 @@ export function ClipEditorView({
         pipOverlay.durationSec && pipOverlay.durationSec > 0
           ? pipOverlay.durationSec
           : pipVideoRef.current.duration || 0;
-      pipVideoRef.current.currentTime =
-        pipDur > 0
-          ? pipOverlay.loopVideo
-            ? relMain % pipDur
-            : Math.min(relMain, pipDur)
-          : relMain;
+      const pipVisibleNow = isPipVisibleAtTime(pipOverlay, relMain, clipDuration);
+      pipVideoRef.current.muted = pipOverlay.muted || !pipVisibleNow;
+      pipVideoRef.current.currentTime = resolvePipPlaybackTimeSec({
+        pip: pipOverlay,
+        relTimeSec: relMain,
+        pipDurationSec: pipDur,
+        clipDurationSec: clipDuration,
+      });
+      if (!pipVisibleNow && !pipVideoRef.current.paused) {
+        pipVideoRef.current.pause();
+      }
     }
   };
 
@@ -4102,16 +4140,55 @@ export function ClipEditorView({
     }
   };
 
+  const handleCancelExport = async () => {
+    if (!clip || !exporting || cancellingExport) return;
+    setCancellingExport(true);
+    setExportProgressMsg('Cancelando exportação...');
+    const activeTaskKey = exportTaskKeyRef.current || undefined;
+    exportAbortControllerRef.current?.abort();
+    try {
+      await api.clips.cancelExport(clip.id, activeTaskKey);
+    } catch {
+      // Local abort already stopped client-side preparation/download
+    } finally {
+      const refreshed = await api.clips.get(clip.id, true).catch(() => null);
+      if (refreshed?.clip) {
+        setClip(refreshed.clip);
+        onClipUpdated();
+      }
+      setCancellingExport(false);
+      setExporting(false);
+      setExportProgressPct(0);
+      setExportProgressMsg('');
+      setExportError(null);
+      setError(null);
+      setExportCancelledMsg(
+        'Exportação cancelada. Ajuste o que precisar e exporte novamente.'
+      );
+      flashShortcutToast('Exportação cancelada');
+    }
+  };
+
   const handleStartExport = async (payload: ExportSidebarPayload) => {
     if (!clip || exporting) return;
+    const runId = ++exportRunIdRef.current;
+    const controller = new AbortController();
+    exportAbortControllerRef.current = controller;
+    exportTaskKeyRef.current = null;
+
     setExporting(true);
+    setCancellingExport(false);
     setExportError(null);
     setExportSuccessMsg(null);
+    setExportCancelledMsg(null);
     setExportProgressPct(6);
     setExportProgressMsg('Salvando alterações...');
     setError(null);
     try {
       const saved = await handleSave({ silent: true });
+      if (controller.signal.aborted) {
+        throw new ExportCancelledError();
+      }
       if (!saved) {
         throw new Error('Não foi possível salvar as alterações antes de exportar.');
       }
@@ -4134,26 +4211,66 @@ export function ClipEditorView({
         filename: payload.filename,
       });
 
-      await downloadFileFromApi(downloadUrl, fallbackFilename, ({ message, progressPct }) => {
-        if (message) setExportProgressMsg(message);
-        if (typeof progressPct === 'number') setExportProgressPct(progressPct);
+      await downloadFileFromApi(downloadUrl, fallbackFilename, {
+        signal: controller.signal,
+        onTaskKey: (tk) => {
+          if (exportRunIdRef.current === runId) {
+            exportTaskKeyRef.current = tk;
+          }
+        },
+        onProgress: ({ message, progressPct }) => {
+          if (controller.signal.aborted || exportRunIdRef.current !== runId) return;
+          if (message) setExportProgressMsg(message);
+          if (typeof progressPct === 'number') setExportProgressPct(progressPct);
+        },
       });
+
+      if (controller.signal.aborted) {
+        throw new ExportCancelledError();
+      }
 
       const refreshed = await api.clips.get(clip.id, true).catch(() => null);
       if (refreshed?.clip) {
         setClip(refreshed.clip);
         onClipUpdated();
       }
-      setExportProgressPct(100);
-      setExportSuccessMsg(`Arquivo ${fallbackFilename} exportado!`);
+      if (exportRunIdRef.current === runId) {
+        setExportProgressPct(100);
+        setExportSuccessMsg(`Arquivo ${fallbackFilename} exportado!`);
+      }
     } catch (err) {
+      if (isExportCancelledError(err) || controller.signal.aborted) {
+        if (exportRunIdRef.current === runId) {
+          setExportError(null);
+          setError(null);
+          setExportCancelledMsg(
+            'Exportação cancelada. Ajuste o que precisar e exporte novamente.'
+          );
+        }
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Erro ao exportar arquivo.';
-      setExportError(msg);
-      setError(msg);
+      if (exportRunIdRef.current === runId) {
+        setExportError(msg);
+        setError(msg);
+      }
     } finally {
-      setExporting(false);
+      if (exportRunIdRef.current === runId) {
+        if (exportAbortControllerRef.current === controller) {
+          exportAbortControllerRef.current = null;
+        }
+        exportTaskKeyRef.current = null;
+        setExporting(false);
+        setCancellingExport(false);
+      }
     }
   };
+
+  useEffect(() => {
+    return () => {
+      exportAbortControllerRef.current?.abort();
+    };
+  }, []);
 
   const handleDownloadSubtitles = async (format: 'srt' | 'vtt') => {
     if (!clip || exporting) return;
@@ -4730,6 +4847,16 @@ export function ClipEditorView({
 
   const relPlayheadSec = Math.max(0, currentTime - startTime);
 
+  const isPipVisibleAtPlayhead = useMemo(
+    () =>
+      isPipVisibleAtTime(
+        pipOverlay,
+        pipOverlay.animationEnabled && isPlaying ? pipAnimTimeSec : relPlayheadSec,
+        clipDuration
+      ),
+    [pipOverlay, isPlaying, pipAnimTimeSec, relPlayheadSec, clipDuration]
+  );
+
   const pipStreamUrl = useMemo(
     () => resolvePipStreamUrl(pipOverlay, media?.id),
     [pipOverlay, media?.id]
@@ -4739,9 +4866,12 @@ export function ClipEditorView({
   useEffect(() => {
     const pv = pipVideoRef.current;
     if (!pv) return;
-    pv.muted = pipOverlay.muted;
+    pv.muted = pipOverlay.muted || !isPipVisibleAtPlayhead;
     pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
-  }, [pipOverlay.muted, pipOverlay.volume, pipStreamUrl, pipOverlay.enabled]);
+    if (!isPipVisibleAtPlayhead && !pv.paused) {
+      pv.pause();
+    }
+  }, [pipOverlay.muted, pipOverlay.volume, pipStreamUrl, pipOverlay.enabled, isPipVisibleAtPlayhead]);
 
   latestRelPlayheadRef.current = relPlayheadSec;
 
@@ -4886,7 +5016,9 @@ export function ClipEditorView({
     clipDuration,
   ]);
 
-  const isCustomSwapInteractive = Boolean(pipSwapEval && !isPlaying);
+  const isCustomSwapInteractive = Boolean(
+    pipSwapEval && !pipSwapEval.pipHidden && !isPlaying
+  );
 
   const activeDynAnimConfig = useMemo(() => {
     if (framingMode === 'smart_layout' && smartLayout.enabled !== false) {
@@ -8063,26 +8195,44 @@ export function ClipEditorView({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setExportError(null);
-              setExportSuccessMsg(null);
-              setExportSidebarOpen((prev) => !prev);
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              exportSidebarOpen
-                ? 'bg-indigo-600 text-white hover:bg-indigo-500'
-                : 'bg-white text-zinc-950 hover:bg-zinc-200'
-            }`}
-          >
-            {exporting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
+          <div className="inline-flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setExportError(null);
+                setExportSuccessMsg(null);
+                setExportCancelledMsg(null);
+                setExportSidebarOpen((prev) => !prev);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                exportSidebarOpen
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-500'
+                  : 'bg-white text-zinc-950 hover:bg-zinc-200'
+              }`}
+            >
+              {exporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>{exporting ? 'Exportando...' : 'Exportar'}</span>
+            </button>
+            {exporting && (
+              <button
+                type="button"
+                disabled={cancellingExport}
+                onClick={() => void handleCancelExport()}
+                title="Cancelar exportação"
+                aria-label="Cancelar exportação"
+                className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">
+                  {cancellingExport ? 'Cancelando...' : 'Cancelar'}
+                </span>
+              </button>
             )}
-            <span>{exporting ? 'Exportando...' : 'Exportar'}</span>
-          </button>
+          </div>
 
           {onOpenCreditsModal && (
             <>
@@ -9731,10 +9881,11 @@ export function ClipEditorView({
                   {mainBorderImageUrl &&
                     activeComposedSegment.kind === 'main' &&
                     (!pipSwapEval ||
-                      pipSwapEval.style !== 'pip_corner' ||
-                      pipSwapEval.main.widthPct < 99.5 ||
-                      pipSwapEval.main.heightPct < 99.5 ||
-                      pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex) && (
+                      (!pipSwapEval.pipHidden &&
+                        (pipSwapEval.style !== 'pip_corner' ||
+                          pipSwapEval.main.widthPct < 99.5 ||
+                          pipSwapEval.main.heightPct < 99.5 ||
+                          pipSwapEval.main.zIndex > pipSwapEval.pip.zIndex))) && (
                       <StageBorderOverlay
                         imageUrl={mainBorderImageUrl}
                         label="Moldura Principal"
@@ -9794,6 +9945,7 @@ export function ClipEditorView({
 
                   {/* Floating Mirror Bar for Main Video during PiP Swap mode */}
                   {pipSwapEval &&
+                    !pipSwapEval.pipHidden &&
                     selectedStageComponent?.kind === 'main' &&
                     activeComposedSegment.kind === 'main' && (
                       <div
@@ -10773,10 +10925,24 @@ export function ClipEditorView({
                 compareView === 'after' &&
                 pipOverlay.enabled &&
                 pipStreamUrl && (() => {
-                  const isPipSelected = selectedStageComponent?.kind === 'pip';
+                  const isPipHiddenNow =
+                    !isPipVisibleAtPlayhead || Boolean(pipSwapEval?.pipHidden);
+                  const isPipSelected =
+                    !isPipHiddenNow && selectedStageComponent?.kind === 'pip';
+                  const showPipPngBorder = Boolean(
+                    !isPipHiddenNow &&
+                      pipBorderImageUrl &&
+                      (!pipSwapEval ||
+                        (pipOverlay.swapBorderBySize
+                          ? !pipSwapEval.pip.isBig
+                          : pipSwapEval.style !== 'pip_corner' ||
+                            pipSwapEval.pip.widthPct < 99.5 ||
+                            pipSwapEval.pip.heightPct < 99.5))
+                  );
                   return (
                   <>
-                    {inspectorTab === 'pip' &&
+                    {!isPipHiddenNow &&
+                      inspectorTab === 'pip' &&
                       pipOverlay.animationEnabled &&
                       pipOverlay.animationMode !== 'swap_focus' && (
                       <div
@@ -10803,8 +10969,9 @@ export function ClipEditorView({
                     )}
 
                     <div
-                      data-stage-align-id="__pip__"
+                      data-stage-align-id={isPipHiddenNow ? undefined : '__pip__'}
                       onClick={(e) => {
+                        if (isPipHiddenNow) return;
                         e.stopPropagation();
                         setSelectedMediaLayer(null);
                         setSelectedStageComponent({ kind: 'pip' });
@@ -10815,6 +10982,7 @@ export function ClipEditorView({
                         }
                       }}
                       onPointerDown={(e) => {
+                        if (isPipHiddenNow) return;
                         e.stopPropagation();
                         setSelectedMediaLayer(null);
                         setSelectedStageComponent({ kind: 'pip' });
@@ -10901,22 +11069,25 @@ export function ClipEditorView({
                         top: `${pipSwapEval ? pipSwapEval.pip.topPct : pipBoxLayout.topPct}%`,
                         width: `${pipSwapEval ? pipSwapEval.pip.widthPct : pipBoxLayout.widthPct}%`,
                         height: `${pipSwapEval ? pipSwapEval.pip.heightPct : pipBoxLayout.heightPct}%`,
-                        zIndex: pipSwapEval
-                          ? pipSwapEval.style === 'pip_corner'
-                            ? pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
-                              ? 16
-                              : 2
-                            : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
-                              ? 8
-                              : 4
-                          : 18,
+                        pointerEvents: isPipHiddenNow ? 'none' : undefined,
+                        zIndex: isPipHiddenNow
+                          ? 0
+                          : pipSwapEval
+                            ? pipSwapEval.style === 'pip_corner'
+                              ? pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                                ? 16
+                                : 2
+                              : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
+                                ? 8
+                                : 4
+                            : 18,
                         borderRadius: pipSwapEval
                           ? pipSwapEval.pip.borderRadius > 0
                             ? `${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outW)) * 100}% / ${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outH)) * 100}%`
                             : '0px'
                           : `${Math.max(0, Math.round(pipOverlay.borderRadius * 0.38))}px`,
                         border:
-                          pipBorderImageUrl && (!pipSwapEval || pipSwapEval.pip.widthPct < 99.5)
+                          isPipHiddenNow || showPipPngBorder
                             ? 'none'
                             : pipSwapEval
                               ? pipSwapEval.pip.borderWidth > 0
@@ -10925,22 +11096,29 @@ export function ClipEditorView({
                               : pipOverlay.borderWidth > 0
                                 ? `${Math.max(1, Math.round(pipOverlay.borderWidth * 0.45))}px solid ${pipOverlay.borderColor}`
                                 : 'none',
-                        opacity: pipSwapEval ? pipSwapEval.pip.opacity : pipOverlay.opacity,
+                        opacity: isPipHiddenNow
+                          ? 0
+                          : pipSwapEval
+                            ? pipSwapEval.pip.opacity
+                            : pipOverlay.opacity,
                       }}
                       className={`group absolute overflow-hidden bg-black ${
-                        pipSwapEval && pipSwapEval.style !== 'pip_corner' && !isCustomSwapInteractive
+                        isPipHiddenNow ||
+                        (pipSwapEval && pipSwapEval.style !== 'pip_corner' && !isCustomSwapInteractive)
                           ? ''
                           : 'shadow-[0_12px_32px_rgba(0,0,0,0.65)]'
                       } ${
-                        isCustomSwapInteractive
-                          ? isPipSelected
-                            ? 'cursor-grab active:cursor-grabbing ring-2 ring-inset ring-indigo-400 shadow-2xl'
-                            : 'cursor-grab active:cursor-grabbing ring-1 ring-inset ring-white/30 hover:ring-indigo-400/80'
-                          : inspectorTab === 'pip' && (!pipSwapEval || pipSwapEval.style === 'pip_corner')
-                            ? 'cursor-grab active:cursor-grabbing ring-2 ring-indigo-400/80'
-                            : isPipSelected && !pipSwapEval
-                              ? 'cursor-pointer ring-2 ring-white'
-                              : 'cursor-pointer hover:ring-1 hover:ring-white/60'
+                        isPipHiddenNow
+                          ? ''
+                          : isCustomSwapInteractive
+                            ? isPipSelected
+                              ? 'cursor-grab active:cursor-grabbing ring-2 ring-inset ring-indigo-400 shadow-2xl'
+                              : 'cursor-grab active:cursor-grabbing ring-1 ring-inset ring-white/30 hover:ring-indigo-400/80'
+                            : inspectorTab === 'pip' && (!pipSwapEval || pipSwapEval.style === 'pip_corner')
+                              ? 'cursor-grab active:cursor-grabbing ring-2 ring-indigo-400/80'
+                              : isPipSelected && !pipSwapEval
+                                ? 'cursor-pointer ring-2 ring-white'
+                                : 'cursor-pointer hover:ring-1 hover:ring-white/60'
                       }`}
                     >
                       {(() => {
@@ -10968,26 +11146,35 @@ export function ClipEditorView({
                           ev: React.SyntheticEvent<HTMLVideoElement>
                         ) => {
                           const pv = ev.currentTarget;
-                          pv.muted = pipOverlay.muted;
-                          pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
                           const relMain = Math.max(
                             0,
                             (videoRef.current?.currentTime ?? currentTime) - startTime
                           );
+                          const pipVisibleNow = isPipVisibleAtTime(
+                            pipOverlay,
+                            relMain,
+                            clipDuration
+                          );
+                          pv.muted = pipOverlay.muted || !pipVisibleNow;
+                          pv.volume = Math.max(0, Math.min(1, pipOverlay.volume));
                           const pipDur =
                             pipOverlay.durationSec && pipOverlay.durationSec > 0
                               ? pipOverlay.durationSec
                               : pv.duration || 0;
-                          pv.currentTime =
-                            pipDur > 0
-                              ? pipOverlay.loopVideo
-                                ? relMain % pipDur
-                                : Math.min(relMain, pipDur)
-                              : relMain;
-                          if (videoRef.current && !videoRef.current.paused) {
-                            if (pipOverlay.loopVideo || pipDur <= 0 || relMain < pipDur) {
-                              void pv.play().catch(() => undefined);
-                            }
+                          const expectedPip = resolvePipPlaybackTimeSec({
+                            pip: pipOverlay,
+                            relTimeSec: relMain,
+                            pipDurationSec: pipDur,
+                            clipDurationSec: clipDuration,
+                          });
+                          pv.currentTime = expectedPip;
+                          if (
+                            pipVisibleNow &&
+                            videoRef.current &&
+                            !videoRef.current.paused &&
+                            (pipOverlay.loopVideo || pipDur <= 0 || expectedPip < pipDur - 0.02)
+                          ) {
+                            void pv.play().catch(() => undefined);
                           }
                         };
 
@@ -11104,7 +11291,7 @@ export function ClipEditorView({
                         </div>
                       )}
 
-                      {isCustomSwapInteractive ? (
+                      {!isPipHiddenNow && isCustomSwapInteractive ? (
                         <>
                           {(
                             [
@@ -11128,6 +11315,7 @@ export function ClipEditorView({
                           ))}
                         </>
                       ) : (
+                        !isPipHiddenNow &&
                         inspectorTab === 'pip' &&
                         (!pipSwapEval || pipSwapEval.style === 'pip_corner') && (
                           <div
@@ -11240,11 +11428,7 @@ export function ClipEditorView({
                           <FlipVertical2 className="h-3 w-3" />
                           <span>Vertical</span>
                         </button>
-                        {pipBorderImageUrl &&
-                          (!pipSwapEval ||
-                            pipSwapEval.style !== 'pip_corner' ||
-                            pipSwapEval.pip.widthPct < 99.5 ||
-                            pipSwapEval.pip.heightPct < 99.5) && (
+                        {showPipPngBorder && (
                             <>
                               <div className="h-3.5 w-px bg-white/15" />
                               <button
@@ -11282,11 +11466,7 @@ export function ClipEditorView({
                     )}
 
                     {/* Interactive PiP PNG Border Layer */}
-                    {pipBorderImageUrl &&
-                      (!pipSwapEval ||
-                        pipSwapEval.style !== 'pip_corner' ||
-                        pipSwapEval.pip.widthPct < 99.5 ||
-                        pipSwapEval.pip.heightPct < 99.5) && (
+                    {showPipPngBorder && pipBorderImageUrl && (
                         <StageBorderOverlay
                           imageUrl={pipBorderImageUrl}
                           label="Moldura PiP"
@@ -11760,12 +11940,15 @@ export function ClipEditorView({
                   : undefined
               }
               exporting={exporting}
+              cancellingExport={cancellingExport}
               exportProgressPct={exportProgressPct}
               exportProgressMsg={exportProgressMsg}
               exportSuccessMsg={exportSuccessMsg}
+              exportCancelledMsg={exportCancelledMsg}
               exportError={exportError}
               onClose={() => setExportSidebarOpen(false)}
               onStartExport={(payload) => void handleStartExport(payload)}
+              onCancelExport={() => void handleCancelExport()}
               onDownloadSubtitles={(fmt) => void handleDownloadSubtitles(fmt)}
             />
           ) : (
@@ -12020,6 +12203,8 @@ export function ClipEditorView({
                 uploading={uploadingPip}
                 uploadProgress={pipUploadProgress}
                 clipDurationSec={clipDuration}
+                currentRelTimeSec={relPlayheadSec}
+                onSeekToRelTime={(relSec) => seekToAbsolute(startTime + relSec)}
                 selectedTarget={
                   selectedStageComponent?.kind === 'main' ||
                   selectedStageComponent?.kind === 'main_border'
@@ -19027,7 +19212,91 @@ export function ClipEditorView({
                 </div>
               )}
 
-            {pipSwapEval && pipSwapEval.state.timelineBlocks.length > 0 && (
+            {pipOverlay.enabled && pipStreamUrl && pipOverlay.visibilityWindowEnabled && (() => {
+              const visList = sanitizePipVisibilityWindows(
+                pipOverlay.visibilityWindows,
+                clipDuration
+              );
+              return (
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorTab('pip');
+                        setInspectorOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
+                    >
+                      <PictureInPicture2 className="h-3.5 w-3.5 text-cyan-400" />
+                      <span>Exibição do PiP (Trechos Visíveis)</span>
+                    </button>
+                    <span className="font-mono tabular-nums text-zinc-500">
+                      {visList.length === 0
+                        ? 'PiP oculto (só Principal)'
+                        : `${visList.length} ${visList.length === 1 ? 'trecho' : 'trechos'}`}
+                    </span>
+                  </div>
+                  <div
+                    className="relative h-5 w-full overflow-hidden rounded border border-white/[0.07] bg-[#0D0D10] cursor-pointer"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const ratio = Math.max(
+                        0,
+                        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                      );
+                      seekToAbsolute(startTime + ratio * clipDuration);
+                    }}
+                  >
+                    {visList.map((win, wIdx) => {
+                      const clampedStart = Math.max(0, Math.min(clipDuration, win.startSec));
+                      const clampedEnd = Math.max(clampedStart, Math.min(clipDuration, win.endSec));
+                      const span = clampedEnd - clampedStart;
+                      if (span <= 0.01) return null;
+                      const left = (clampedStart / clipDuration) * 100;
+                      const width = Math.max(0.8, (span / clipDuration) * 100);
+                      return (
+                        <button
+                          key={`pip-vis-${win.id || wIdx}`}
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            seekToAbsolute(startTime + clampedStart);
+                          }}
+                          title={`PiP visível (${clampedStart.toFixed(1)}s–${clampedEnd.toFixed(1)}s)`}
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          className="absolute top-0.5 bottom-0.5 flex items-center justify-center overflow-hidden rounded-sm border border-cyan-400/50 bg-cyan-500/45 px-1 text-[9px] font-medium text-white/95 hover:bg-cyan-400/65"
+                        >
+                          {width >= 10 ? (
+                            <span className="truncate">
+                              PiP {clampedStart.toFixed(1)}s–{clampedEnd.toFixed(1)}s
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    <div
+                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.8)]"
+                      style={{
+                        left: `${Math.max(
+                          0,
+                          Math.min(
+                            100,
+                            ((isPlaying && pipOverlay.animationEnabled
+                              ? pipAnimTimeSec
+                              : relPlayheadSec) /
+                              clipDuration) *
+                              100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {pipSwapEval && !pipSwapEval.pipHidden && pipSwapEval.state.timelineBlocks.length > 0 && (
               <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <button

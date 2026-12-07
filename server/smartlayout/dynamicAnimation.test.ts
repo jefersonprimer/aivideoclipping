@@ -15,12 +15,22 @@ import {
 } from '../../src/lib/dynamicLayoutAnimation.ts';
 import {
   buildPipSwapPresetStates,
+  buildPipVisibilityEnableExpr,
   evaluatePipSwapFrame,
+  isPipVisibleAtTime,
   materializePipSwapCustomStates,
   resizeSwapBoxProportionally,
+  resolvePipPlaybackTimeSec,
+  sanitizePipVisibilityWindows,
 } from '../../src/lib/pipSwapLayout.ts';
 import { resolveIntervalCompositionWithSpecs } from '../../src/lib/smartLayoutGeometry.ts';
-import { execFfmpegWithProgress, probeVideo, renderClipVideo } from '../ffmpeg.ts';
+import {
+  execFfmpegWithProgress,
+  ExportCancelledError,
+  isExportCancelledError,
+  probeVideo,
+  renderClipVideo,
+} from '../ffmpeg.ts';
 import { storage } from '../storage.ts';
 import type {
   DynamicLayoutAnimationConfig,
@@ -1250,6 +1260,650 @@ test('execFfmpegWithProgress and renderClipVideo emit live progress ratios witho
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test('pipOverlay optional swapBorderBySize: PNG moldura when small and colored border when big', async () => {
+  const relBorderPath = `pip_assets/test-swap-border-${Date.now()}/frame.png`;
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-swap-bdr-size-'));
+  try {
+    // 1. Unit assertions across floating_cards, pip_corner, and custom (default false vs true)
+    const baseCfg: PipOverlayConfig = {
+      enabled: true,
+      videoRelativePath: 'pip_assets/proj/webcam.mp4',
+      srcWidth: 1280,
+      srcHeight: 720,
+      x: 0.6,
+      y: 0.06,
+      width: 0.34,
+      aspectRatio: '16:9',
+      borderRadius: 12,
+      borderWidth: 10,
+      borderColor: '#00FF00',
+      borderImageRelativePath: relBorderPath,
+      opacity: 1,
+      loopVideo: true,
+      muted: true,
+      volume: 0.8,
+      animationEnabled: true,
+      animationMode: 'swap_focus',
+      cycleDurationSec: 10,
+      topY: 0.06,
+      bottomY: 0.68,
+      swapIntervalSec: 1.8,
+      swapTransitionSec: 0.6,
+      swapStyle: 'floating_cards',
+      swapInitialFocus: 'pip_first',
+      swapBigShare: 0.68,
+      swapEasing: 'ease-in-out',
+    };
+
+    // Default (swapBorderBySize omitted/false): floating_cards suppresses colored borderWidth when PNG exists
+    const defaultBig = evaluatePipSwapFrame({
+      pip: baseCfg,
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 0.5,
+      durationSec: 4.5,
+    });
+    assert.equal(defaultBig.pip.isBig, true);
+    assert.equal(defaultBig.pip.borderWidth, 0);
+
+    // Optional swapBorderBySize: true -> big has colored borderWidth, small has 0 (uses PNG)
+    const dualCfg: PipOverlayConfig = { ...baseCfg, swapBorderBySize: true };
+    const dualCardsBig = evaluatePipSwapFrame({
+      pip: dualCfg,
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 0.5,
+      durationSec: 4.5,
+    });
+    const dualCardsSmall = evaluatePipSwapFrame({
+      pip: dualCfg,
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 3.2,
+      durationSec: 4.5,
+    });
+    assert.equal(dualCardsBig.pip.isBig, true);
+    assert.equal(dualCardsBig.pip.borderWidth, 10);
+    assert.equal(dualCardsSmall.pip.isBig, false);
+    assert.equal(dualCardsSmall.pip.borderWidth, 0);
+
+    const dualCornerBig = evaluatePipSwapFrame({
+      pip: { ...dualCfg, swapStyle: 'pip_corner' },
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 0.5,
+      durationSec: 4.5,
+    });
+    const dualCornerSmall = evaluatePipSwapFrame({
+      pip: { ...dualCfg, swapStyle: 'pip_corner' },
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 3.2,
+      durationSec: 4.5,
+    });
+    assert.equal(dualCornerBig.pip.isBig, true);
+    assert.equal(dualCornerBig.pip.borderWidth, 10);
+    assert.equal(dualCornerSmall.pip.isBig, false);
+    assert.equal(dualCornerSmall.pip.borderWidth, 0);
+
+    const dualCustomCfg: PipOverlayConfig = {
+      ...dualCfg,
+      swapStyle: 'custom',
+      swapStateA: {
+        main: { x: 0.05, y: 0.05, width: 0.3, height: 0.25, zIndex: 2 },
+        pip: { x: 0.1, y: 0.35, width: 0.8, height: 0.55, zIndex: 1 },
+      },
+      swapStateB: {
+        main: { x: 0.1, y: 0.35, width: 0.8, height: 0.55, zIndex: 1 },
+        pip: { x: 0.05, y: 0.05, width: 0.3, height: 0.25, zIndex: 2 },
+      },
+    };
+    const dualCustomBig = evaluatePipSwapFrame({
+      pip: dualCustomCfg,
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 0.5,
+      durationSec: 4.5,
+    });
+    const dualCustomSmall = evaluatePipSwapFrame({
+      pip: dualCustomCfg,
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 3.2,
+      durationSec: 4.5,
+    });
+    assert.equal(dualCustomBig.pip.isBig, true);
+    assert.equal(dualCustomBig.pip.borderWidth, 10);
+    assert.equal(dualCustomSmall.pip.isBig, false);
+    assert.equal(dualCustomSmall.pip.borderWidth, 0);
+
+    // 2. Create real transparent-center magenta (#FF00FF) PNG frame & two solid test videos
+    const pngTmpPath = path.join(tmpDir, 'frame.png');
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      "color=c=0xFF00FF:s=400x400:d=1,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,24)+gte(X,376)+lt(Y,24)+gte(Y,376),255,0)'",
+      '-frames:v',
+      '1',
+      pngTmpPath,
+    ]);
+    const pngBuf = await fs.promises.readFile(pngTmpPath);
+    await storage.saveBuffer(relBorderPath, pngBuf);
+
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x38bdf8:s=1280x720:d=5:r=25',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0xf59e0b:s=1280x720:d=5:r=25',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      pipPath,
+    ]);
+
+    // 3. E2E floating_cards with swapBorderBySize: true
+    const outCards = path.join(tmpDir, 'dual_cards.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outCards,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: false,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: {
+        ...dualCfg,
+        videoRelativePath: pipPath,
+        borderRadius: 0,
+        borderWidth: 14,
+        borderColor: '#00FF00',
+      },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 1280,
+      pipSrcHeight: 720,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+    });
+
+    const evalCardsA = evaluatePipSwapFrame({
+      pip: { ...dualCfg, borderRadius: 0, borderWidth: 14, borderColor: '#00FF00' },
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 0.5,
+      durationSec: 4.5,
+      roundToEven: true,
+    });
+    const evalCardsB = evaluatePipSwapFrame({
+      pip: { ...dualCfg, borderRadius: 0, borderWidth: 14, borderColor: '#00FF00' },
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 3.2,
+      durationSec: 4.5,
+      roundToEven: true,
+    });
+
+    const rgbCardsA = await sampleFrameRgbAtTime(outCards, 0.5, 1080, 1920);
+    const rgbCardsB = await sampleFrameRgbAtTime(outCards, 3.2, 1080, 1920);
+    // Top border midpoint of PiP in State A (big -> green #00FF00) and State B (small -> magenta #FF00FF)
+    const edgeA = getRgbAt(
+      rgbCardsA,
+      1080,
+      Math.round(evalCardsA.pip.outX + evalCardsA.pip.outW / 2),
+      Math.round(evalCardsA.pip.outY + 4)
+    );
+    const edgeB = getRgbAt(
+      rgbCardsB,
+      1080,
+      Math.round(evalCardsB.pip.outX + evalCardsB.pip.outW / 2),
+      Math.round(evalCardsB.pip.outY + 4)
+    );
+    assert.ok(
+      edgeA[1] > edgeA[0] + 80 && edgeA[1] > edgeA[2] + 80,
+      `Expected green colored border on big PiP (floating_cards), got RGB=${edgeA}`
+    );
+    assert.ok(
+      edgeB[0] > edgeB[1] + 80 && edgeB[2] > edgeB[1] + 80,
+      `Expected magenta PNG border on small PiP (floating_cards), got RGB=${edgeB}`
+    );
+
+    // 4. E2E pip_corner with swapBorderBySize: true
+    const outCorner = path.join(tmpDir, 'dual_corner.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outCorner,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 1280,
+      srcHeight: 720,
+      hasAudio: false,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: {
+        ...dualCfg,
+        swapStyle: 'pip_corner',
+        videoRelativePath: pipPath,
+        borderRadius: 0,
+        borderWidth: 14,
+        borderColor: '#00FF00',
+      },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 1280,
+      pipSrcHeight: 720,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+    });
+
+    const evalCornerB = evaluatePipSwapFrame({
+      pip: { ...dualCfg, swapStyle: 'pip_corner', borderRadius: 0, borderWidth: 14, borderColor: '#00FF00' },
+      outW: 1080,
+      outH: 1920,
+      mainSrcW: 1280,
+      mainSrcH: 720,
+      pipSrcW: 1280,
+      pipSrcH: 720,
+      tSec: 3.2,
+      durationSec: 4.5,
+      roundToEven: true,
+    });
+    const rgbCornerA = await sampleFrameRgbAtTime(outCorner, 0.5, 1080, 1920);
+    const rgbCornerB = await sampleFrameRgbAtTime(outCorner, 3.2, 1080, 1920);
+    // At t=0.5s: PiP is fullscreen -> bottom edge (540, 1915) has green border; Main corner top edge does NOT have magenta PNG
+    const fullEdgeA = getRgbAt(rgbCornerA, 1080, 540, 1915);
+    const mainCornerEdgeA = getRgbAt(
+      rgbCornerA,
+      1080,
+      Math.round(evalCornerB.pip.outX + evalCornerB.pip.outW / 2),
+      Math.round(evalCornerB.pip.outY + 4)
+    );
+    const pipCornerEdgeB = getRgbAt(
+      rgbCornerB,
+      1080,
+      Math.round(evalCornerB.pip.outX + evalCornerB.pip.outW / 2),
+      Math.round(evalCornerB.pip.outY + 4)
+    );
+    assert.ok(
+      fullEdgeA[1] > fullEdgeA[0] + 80 && fullEdgeA[1] > fullEdgeA[2] + 80,
+      `Expected green colored border on big fullscreen PiP (pip_corner), got RGB=${fullEdgeA}`
+    );
+    assert.ok(
+      mainCornerEdgeA[2] > mainCornerEdgeA[0] + 60,
+      `Expected clean Main corner without PiP PNG border at t=0.5s, got RGB=${mainCornerEdgeA}`
+    );
+    assert.ok(
+      pipCornerEdgeB[0] > pipCornerEdgeB[1] + 80 && pipCornerEdgeB[2] > pipCornerEdgeB[1] + 80,
+      `Expected magenta PNG border on small corner PiP (pip_corner), got RGB=${pipCornerEdgeB}`
+    );
+  } finally {
+    storage.deleteFile(relBorderPath);
+    const parentDir = path.dirname(storage.getFilePath(relBorderPath));
+    await fs.promises.rm(parentDir, { recursive: true, force: true }).catch(() => undefined);
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('pipOverlay optional visibility windows: helpers, swap pipHidden, and FFmpeg E2E render', async () => {
+  const basePip: PipOverlayConfig = {
+    enabled: true,
+    videoRelativePath: 'pip_assets/proj/react.mp4',
+    srcWidth: 1280,
+    srcHeight: 720,
+    x: 0.62,
+    y: 0.08,
+    width: 0.34,
+    aspectRatio: '16:9',
+    borderRadius: 0,
+    borderWidth: 0,
+    borderColor: '#FFFFFF',
+    opacity: 1,
+    loopVideo: true,
+    muted: false,
+    volume: 0.8,
+    animationEnabled: false,
+    animationMode: 'vertical_bounce',
+    cycleDurationSec: 10,
+    topY: 0.06,
+    bottomY: 0.68,
+    swapIntervalSec: 1.5,
+    swapTransitionSec: 0.5,
+    swapStyle: 'floating_cards',
+    swapInitialFocus: 'pip_first',
+    swapBigShare: 0.68,
+    swapEasing: 'linear',
+    visibilityWindowEnabled: false,
+    visibilityWindows: [{ id: 'w1', startSec: 2, endSec: 4.5 }],
+    visibilitySyncMode: 'from_window_start',
+  };
+
+  // 1. Optional off -> existing behavior unchanged (always visible)
+  assert.equal(isPipVisibleAtTime(basePip, 0.5, 4.5), true);
+  assert.equal(buildPipVisibilityEnableExpr(basePip, 4.5), undefined);
+
+  // 2. Optional on -> visible only inside [2..4.5]
+  const winPip: PipOverlayConfig = { ...basePip, visibilityWindowEnabled: true };
+  assert.equal(isPipVisibleAtTime(winPip, 0.5, 4.5), false);
+  assert.equal(isPipVisibleAtTime(winPip, 2.0, 4.5), true);
+  assert.equal(isPipVisibleAtTime(winPip, 3.2, 4.5), true);
+  assert.equal(sanitizePipVisibilityWindows(winPip.visibilityWindows, 4.5).length, 1);
+  assert.equal(
+    buildPipVisibilityEnableExpr(winPip, 4.5),
+    'between(t,2.000,4.500)'
+  );
+  assert.equal(
+    resolvePipPlaybackTimeSec({
+      pip: winPip,
+      relTimeSec: 3.25,
+      pipDurationSec: 10,
+      clipDurationSec: 4.5,
+    }),
+    1.25
+  );
+
+  // 3. Swap evaluation with visibilityWindowEnabled
+  const swapWinPip: PipOverlayConfig = {
+    ...winPip,
+    animationEnabled: true,
+    animationMode: 'swap_focus',
+  };
+  const hiddenEval = evaluatePipSwapFrame({
+    pip: swapWinPip,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1280,
+    mainSrcH: 720,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 0.8,
+    durationSec: 4.5,
+    roundToEven: true,
+  });
+  assert.equal(hiddenEval.pipHidden, true);
+  assert.equal(hiddenEval.main.outW, 1080);
+  assert.equal(hiddenEval.main.outH, 1920);
+  assert.equal(hiddenEval.pip.opacity, 0);
+
+  const visibleEval = evaluatePipSwapFrame({
+    pip: swapWinPip,
+    outW: 1080,
+    outH: 1920,
+    mainSrcW: 1280,
+    mainSrcH: 720,
+    pipSrcW: 1280,
+    pipSrcH: 720,
+    tSec: 2.3, // 0.3s into window [2..4.5] -> still hold_a (PiP big)
+    durationSec: 4.5,
+    roundToEven: true,
+  });
+  assert.equal(Boolean(visibleEval.pipHidden), false);
+  assert.equal(visibleEval.state.phase, 'hold_a');
+  assert.ok(visibleEval.pip.isBig);
+
+  // 4. Real FFmpeg E2E tests (standard PiP w/ audio + swap_focus floating_cards + pip_corner)
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-vis-win-e2e-'));
+  try {
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x2563EB:s=640x360:d=4.5:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xF59E0B:s=640x360:d=4.5:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=4.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', pipPath,
+    ]);
+
+    // Standard corner PiP visible [2.0, 4.5] with audio unmuted + from_window_start
+    const outStd = path.join(tmpDir, 'std_vis_win.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outStd,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: { ...winPip, videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: true,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_std'),
+    });
+
+    const probeStd = await probeVideo(outStd);
+    assert.equal(probeStd.width, 1080);
+    assert.equal(probeStd.height, 1920);
+    assert.equal(probeStd.hasAudio, true);
+
+    // At t=0.8s (hidden): PiP box top-right (820, 220) is blue Main video
+    const rgbStdHidden = await sampleFrameRgbAtTime(outStd, 0.8, 1080, 1920);
+    const stdHiddenPx = getRgbAt(rgbStdHidden, 1080, 820, 220);
+    assert.ok(
+      stdHiddenPx[2] > stdHiddenPx[0] + 60,
+      `Expected blue Main before window at t=0.8s, got RGB=${stdHiddenPx}`
+    );
+
+    // At t=3.2s (visible): PiP box top-right (820, 220) is amber PiP
+    const rgbStdShown = await sampleFrameRgbAtTime(outStd, 3.2, 1080, 1920);
+    const stdShownPx = getRgbAt(rgbStdShown, 1080, 820, 220);
+    assert.ok(
+      stdShownPx[0] > stdShownPx[2] + 60,
+      `Expected amber PiP inside window at t=3.2s, got RGB=${stdShownPx}`
+    );
+
+    // Swap focus floating_cards visible [2.0, 4.5]
+    const outSwapCards = path.join(tmpDir, 'swap_cards_vis_win.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outSwapCards,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: { ...swapWinPip, swapStyle: 'floating_cards', videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: true,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_cards'),
+    });
+
+    // At t=0.8s (hidden): Main is fullscreen (540, 400 is blue AND margin/top edge 540, 20 is blue, not dark canvas backdrop)
+    const rgbCardsHidden = await sampleFrameRgbAtTime(outSwapCards, 0.8, 1080, 1920);
+    const cardsHiddenTop = getRgbAt(rgbCardsHidden, 1080, 540, 20);
+    const cardsHiddenMid = getRgbAt(rgbCardsHidden, 1080, 540, 960);
+    assert.ok(cardsHiddenTop[2] > cardsHiddenTop[0] + 60, `Expected fullscreen blue top at t=0.8s, got RGB=${cardsHiddenTop}`);
+    assert.ok(cardsHiddenMid[2] > cardsHiddenMid[0] + 60, `Expected fullscreen blue center at t=0.8s, got RGB=${cardsHiddenMid}`);
+
+    // At t=2.6s (0.6s into window -> hold_a, PiP big on top, Main small below)
+    const rgbCardsShown = await sampleFrameRgbAtTime(outSwapCards, 2.6, 1080, 1920);
+    const cardsTopPip = getRgbAt(rgbCardsShown, 1080, 540, 500);
+    const cardsBotMain = getRgbAt(rgbCardsShown, 1080, 540, 1600);
+    assert.ok(cardsTopPip[0] > cardsTopPip[2] + 60, `Expected amber big PiP on top at t=2.6s, got RGB=${cardsTopPip}`);
+    assert.ok(cardsBotMain[2] > cardsBotMain[0] + 60, `Expected blue small Main on bottom at t=2.6s, got RGB=${cardsBotMain}`);
+
+    // Swap focus pip_corner visible [2.0, 4.5]
+    const outSwapCorner = path.join(tmpDir, 'swap_corner_vis_win.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outSwapCorner,
+      startTime: 0,
+      endTime: 4.5,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: false,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      pipOverlay: { ...swapWinPip, swapStyle: 'pip_corner', videoRelativePath: pipPath },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 640,
+      pipSrcHeight: 360,
+      pipHasAudio: false,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_corner'),
+    });
+    const rgbCornerHidden = await sampleFrameRgbAtTime(outSwapCorner, 0.8, 1080, 1920);
+    const rgbCornerShown = await sampleFrameRgbAtTime(outSwapCorner, 2.6, 1080, 1920);
+    const cornerHiddenPx = getRgbAt(rgbCornerHidden, 1080, 540, 960);
+    const cornerShownMainPx = getRgbAt(rgbCornerShown, 1080, 540, 960); // at hold_a in pip_corner with pip_first, PiP is fullscreen so 540,960 is amber!
+    assert.ok(cornerHiddenPx[2] > cornerHiddenPx[0] + 60, `Expected blue fullscreen Main in pip_corner hidden intro, got RGB=${cornerHiddenPx}`);
+    assert.ok(cornerShownMainPx[0] > cornerShownMainPx[2] + 60, `Expected amber fullscreen PiP at hold_a inside window in pip_corner, got RGB=${cornerShownMainPx}`);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('execFfmpegWithProgress and renderClipVideo abort mid-encode via AbortSignal and clean up partial outputs', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ffmpeg-abort-test-'));
+  try {
+    // 1. Pre-aborted signal rejects immediately with ExportCancelledError without creating output
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preOut = path.join(tmpDir, 'pre-aborted.mp4');
+    await assert.rejects(
+      () =>
+        execFfmpegWithProgress(
+          ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:d=1', preOut],
+          { durationSec: 1, signal: preAborted.signal }
+        ),
+      (err) => isExportCancelledError(err) && err instanceof ExportCancelledError
+    );
+    assert.equal(fs.existsSync(preOut), false);
+
+    // 2. Mid-encode abort terminates spawned FFmpeg promptly and removes partial file via renderClipVideo
+    const srcMain = path.join(tmpDir, 'long_main.mp4');
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=s=1280x720:r=30:d=12',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      srcMain,
+    ]);
+
+    const midController = new AbortController();
+    const outAborted = path.join(tmpDir, 'mid-aborted.mp4');
+    setTimeout(() => midController.abort(), 120);
+
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        renderClipVideo({
+          originalPath: srcMain,
+          outClipPath: outAborted,
+          startTime: 0,
+          endTime: 12,
+          srcWidth: 1280,
+          srcHeight: 720,
+          hasAudio: false,
+          aspectRatio: '9:16',
+          framingMode: 'center',
+          cropOffsetX: 0.5,
+          subtitleEnabled: false,
+          pipOverlayCacheDir: path.join(tmpDir, 'cache'),
+          signal: midController.signal,
+        }),
+      (err) => isExportCancelledError(err)
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs < 8000, `Expected FFmpeg abort to settle promptly, took ${elapsedMs}ms`);
+    assert.equal(
+      fs.existsSync(outAborted),
+      false,
+      'Expected partial outClipPath to be removed after mid-encode cancellation'
+    );
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+
 
 
 

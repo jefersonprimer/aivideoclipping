@@ -7,6 +7,7 @@ import type {
   PipSwapCustomState,
   PipSwapInitialFocus,
   PipSwapStyle,
+  PipVisibilityWindow,
 } from '../types/studio.ts';
 import { applyEasing, lerp } from './dynamicLayoutAnimation.ts';
 import {
@@ -65,6 +66,8 @@ export interface PipSwapFrameResult {
   pip: PipSwapBoxFrame;
   /** True dark backdrop needed when gaps exist (floating_cards / split_swap). */
   usesCanvasBackdrop: boolean;
+  /** True when visibilityWindowEnabled hides the PiP at the evaluated timestamp. */
+  pipHidden?: boolean;
 }
 
 export function isPipSwapActive(pip?: PipOverlayConfig | null): boolean {
@@ -74,6 +77,100 @@ export function isPipSwapActive(pip?: PipOverlayConfig | null): boolean {
       pip.animationMode === 'swap_focus' &&
       pip.videoRelativePath
   );
+}
+
+export function sanitizePipVisibilityWindows(
+  windows?: PipVisibilityWindow[] | null,
+  maxDurationSec?: number
+): PipVisibilityWindow[] {
+  if (!Array.isArray(windows) || windows.length === 0) return [];
+  const cap =
+    typeof maxDurationSec === 'number' && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? maxDurationSec
+      : undefined;
+  const cleaned: PipVisibilityWindow[] = [];
+  for (let i = 0; i < windows.length; i++) {
+    const raw = windows[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const rawStart = Number(raw.startSec);
+    const rawEnd = Number(raw.endSec);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const start = Math.max(0, cap !== undefined ? Math.min(cap - 0.05, rawStart) : rawStart);
+    const end = cap !== undefined ? Math.min(cap, rawEnd) : rawEnd;
+    if (end <= start + 0.05) continue;
+    const id =
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id.trim()
+        : `pip-win-${i + 1}`;
+    cleaned.push({
+      id,
+      startSec: Number(start.toFixed(3)),
+      endSec: Number(end.toFixed(3)),
+    });
+  }
+  cleaned.sort((a, b) => a.startSec - b.startSec);
+  return cleaned;
+}
+
+export function getActivePipVisibilityWindow(
+  pip: PipOverlayConfig | null | undefined,
+  tSec: number,
+  clipDurationSec?: number
+): PipVisibilityWindow | null {
+  if (!pip?.enabled || !pip.visibilityWindowEnabled) return null;
+  const t = Math.max(0, Number.isFinite(tSec) ? tSec : 0);
+  const windows = sanitizePipVisibilityWindows(pip.visibilityWindows, clipDurationSec);
+  for (const win of windows) {
+    if (t >= win.startSec - 0.001 && t <= win.endSec + 0.001) {
+      return win;
+    }
+  }
+  return null;
+}
+
+export function isPipVisibleAtTime(
+  pip: PipOverlayConfig | null | undefined,
+  tSec: number,
+  clipDurationSec?: number
+): boolean {
+  if (!pip?.enabled) return false;
+  if (!pip.visibilityWindowEnabled) return true;
+  return Boolean(getActivePipVisibilityWindow(pip, tSec, clipDurationSec));
+}
+
+export function resolvePipPlaybackTimeSec(params: {
+  pip: PipOverlayConfig;
+  relTimeSec: number;
+  pipDurationSec?: number;
+  clipDurationSec?: number;
+}): number {
+  const { pip, relTimeSec, pipDurationSec = 0, clipDurationSec } = params;
+  const rel = Math.max(0, Number.isFinite(relTimeSec) ? relTimeSec : 0);
+  let effective = rel;
+  if (pip.visibilityWindowEnabled && pip.visibilitySyncMode === 'from_window_start') {
+    const windows = sanitizePipVisibilityWindows(pip.visibilityWindows, clipDurationSec);
+    if (windows.length > 0) {
+      effective = Math.max(0, rel - windows[0].startSec);
+    }
+  }
+  if (pipDurationSec > 0) {
+    return pip.loopVideo !== false
+      ? effective % pipDurationSec
+      : Math.min(effective, pipDurationSec);
+  }
+  return effective;
+}
+
+export function buildPipVisibilityEnableExpr(
+  pip: PipOverlayConfig | null | undefined,
+  clipDurationSec?: number
+): string | undefined {
+  if (!pip?.visibilityWindowEnabled) return undefined;
+  const windows = sanitizePipVisibilityWindows(pip.visibilityWindows, clipDurationSec);
+  if (windows.length === 0) return '0';
+  return windows
+    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`)
+    .join('+');
 }
 
 export function resolvePipCornerAspectNumeric(
@@ -592,7 +689,65 @@ export function evaluatePipSwapFrame(params: {
   const style: PipSwapStyle = pip.swapStyle ?? 'floating_cards';
   const initialFocus: PipSwapInitialFocus = pip.swapInitialFocus ?? 'pip_first';
   const easing: DynamicLayoutEasing = pip.swapEasing ?? 'ease-in-out';
-  const state = evaluatePipSwapState({ tSec, durationSec, pip });
+
+  const activeVisWin = pip.visibilityWindowEnabled
+    ? getActivePipVisibilityWindow(pip, tSec, durationSec)
+    : null;
+  const isHiddenByWindow = Boolean(pip.visibilityWindowEnabled && !activeVisWin);
+  const stateTSec =
+    pip.visibilityWindowEnabled && activeVisWin
+      ? Math.max(0, tSec - activeVisWin.startSec)
+      : tSec;
+  const state = evaluatePipSwapState({ tSec: stateTSec, durationSec, pip });
+
+  if (isHiddenByWindow) {
+    return {
+      style,
+      canvasWidth: outW,
+      canvasHeight: outH,
+      state,
+      usesCanvasBackdrop: false,
+      pipHidden: true,
+      main: finalizeBox({
+        id: 'main',
+        x: 0,
+        y: 0,
+        w: outW,
+        h: outH,
+        outW,
+        outH,
+        srcW: mainSrcW,
+        srcH: mainSrcH,
+        offsetX: mainCropOffsetX,
+        zIndex: 20,
+        borderRadius: 0,
+        borderWidth: 0,
+        borderColor: mainBorderColor || '#FFFFFF',
+        opacity: 1,
+        isBig: true,
+        roundToEven,
+      }),
+      pip: finalizeBox({
+        id: 'pip',
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+        outW,
+        outH,
+        srcW: pipSrcW,
+        srcH: pipSrcH,
+        offsetX: 0.5,
+        zIndex: 0,
+        borderRadius: 0,
+        borderWidth: 0,
+        borderColor: pip.borderColor || '#FFFFFF',
+        opacity: 0,
+        isBig: false,
+        roundToEven,
+      }),
+    };
+  }
 
   const minSide = Math.min(outW, outH);
   const scaleFactor = minSide / 1080;
@@ -718,6 +873,11 @@ export function evaluatePipSwapFrame(params: {
 
     const mainT = firstIsPip ? secondState : firstState;
     const pipT = firstIsPip ? firstState : secondState;
+    const pipCornerBorderW = pip.swapBorderBySize
+      ? pipT.big || !pip.borderImageRelativePath
+        ? cornerBorderW
+        : 0
+      : Math.round(pipT.bw);
 
     return {
       style,
@@ -757,7 +917,7 @@ export function evaluatePipSwapFrame(params: {
         offsetX: 0.5,
         zIndex: pipT.z,
         borderRadius: Math.round(pipT.r),
-        borderWidth: Math.round(pipT.bw),
+        borderWidth: pipCornerBorderW,
         borderColor: pip.borderColor || '#FFFFFF',
         opacity: pipT.op,
         isBig: pipT.big,
@@ -812,9 +972,18 @@ export function evaluatePipSwapFrame(params: {
     const customMainBorderW = mainHasBorderImage
       ? 0
       : Math.max(0, Math.round(clamp(Number(mainBorderWidth ?? 0), 0, 24) * scaleFactor));
-    const customPipBorderW = pip.borderImageRelativePath
-      ? 0
-      : Math.max(0, Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor));
+    const rawCustomPipBorderW = Math.max(
+      0,
+      Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor)
+    );
+    const customPipIsBig = pipArea >= mainArea;
+    const customPipBorderW = pip.swapBorderBySize
+      ? customPipIsBig || !pip.borderImageRelativePath
+        ? rawCustomPipBorderW
+        : 0
+      : pip.borderImageRelativePath
+        ? 0
+        : rawCustomPipBorderW;
 
     return {
       style,
@@ -857,7 +1026,7 @@ export function evaluatePipSwapFrame(params: {
         borderWidth: customPipBorderW,
         borderColor: pip.borderColor || '#FFFFFF',
         opacity: pip.opacity ?? 1,
-        isBig: pipArea >= mainArea,
+        isBig: customPipIsBig,
         roundToEven,
       }),
     };
@@ -905,9 +1074,18 @@ export function evaluatePipSwapFrame(params: {
   const cardMainBorderW = mainHasBorderImage
     ? 0
     : Math.max(0, Math.round(clamp(Number(mainBorderWidth ?? 0), 0, 24) * scaleFactor));
-  const cardPipBorderW = pip.borderImageRelativePath
-    ? 0
-    : Math.max(0, Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor));
+  const rawCardPipBorderW = Math.max(
+    0,
+    Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24) * scaleFactor)
+  );
+  const cardPipIsBig = pipShare >= mainShare;
+  const cardPipBorderW = pip.swapBorderBySize
+    ? cardPipIsBig || !pip.borderImageRelativePath
+      ? rawCardPipBorderW
+      : 0
+    : pip.borderImageRelativePath
+      ? 0
+      : rawCardPipBorderW;
 
   return {
     style,
@@ -950,7 +1128,7 @@ export function evaluatePipSwapFrame(params: {
       borderWidth: cardPipBorderW,
       borderColor: pip.borderColor || '#FFFFFF',
       opacity: pip.opacity ?? 1,
-      isBig: pipShare >= mainShare,
+      isBig: cardPipIsBig,
       roundToEven,
     }),
   };

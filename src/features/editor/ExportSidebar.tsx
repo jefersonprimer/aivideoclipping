@@ -41,12 +41,15 @@ interface ExportSidebarProps {
   hasDubbedAudio: boolean;
   dubbedLanguageTag?: string;
   exporting: boolean;
+  cancellingExport?: boolean;
   exportProgressPct: number;
   exportProgressMsg: string;
   exportSuccessMsg: string | null;
+  exportCancelledMsg?: string | null;
   exportError: string | null;
   onClose: () => void;
   onStartExport: (payload: ExportSidebarPayload) => void;
+  onCancelExport?: () => void;
   onDownloadSubtitles: (format: 'srt' | 'vtt') => void;
 }
 
@@ -100,12 +103,15 @@ export function ExportSidebar({
   hasDubbedAudio,
   dubbedLanguageTag,
   exporting,
+  cancellingExport = false,
   exportProgressPct,
   exportProgressMsg,
   exportSuccessMsg,
+  exportCancelledMsg,
   exportError,
   onClose,
   onStartExport,
+  onCancelExport,
   onDownloadSubtitles,
 }: ExportSidebarProps) {
   const [filename, setFilename] = useState(() =>
@@ -184,10 +190,9 @@ export function ExportSidebar({
         <button
           type="button"
           onClick={onClose}
-          disabled={exporting}
           title="Fechar painel de exportação"
           aria-label="Fechar painel de exportação"
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+          className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
         >
           <X className="h-4 w-4" />
         </button>
@@ -502,6 +507,13 @@ export function ExportSidebar({
             </div>
           )}
 
+          {!exporting && exportCancelledMsg && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+              <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              <span>{exportCancelledMsg}</span>
+            </div>
+          )}
+
           {!exporting && exportError && (
             <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-300">
               <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
@@ -509,23 +521,46 @@ export function ExportSidebar({
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={exporting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors cursor-pointer"
-          >
-            {exporting ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Renderizando e exportando...</span>
-              </>
-            ) : (
-              <>
-                <Download className="h-4 w-4" />
-                <span>Exportar {format.toUpperCase()}</span>
-              </>
-            )}
-          </button>
+          {exporting && onCancelExport ? (
+            <div className="grid grid-cols-1 gap-2">
+              <button
+                type="button"
+                onClick={onCancelExport}
+                disabled={cancellingExport}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-red-500/40 bg-red-500/15 px-4 py-2.5 text-xs font-semibold text-red-200 hover:bg-red-500/25 disabled:opacity-60 transition-colors cursor-pointer"
+              >
+                {cancellingExport ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Cancelando exportação...</span>
+                  </>
+                ) : (
+                  <>
+                    <X className="h-4 w-4" />
+                    <span>Cancelar Exportação</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="submit"
+              disabled={exporting}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-white px-4 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              {exporting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Renderizando e exportando...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  <span>Exportar {format.toUpperCase()}</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </form>
     </div>

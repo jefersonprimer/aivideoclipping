@@ -22,9 +22,11 @@ import {
 } from './localization/VoiceDubbingService.ts';
 import {
   execFfmpegWithProgress,
+  ExportCancelledError,
   extractAudio,
   extractThumbnail,
   generateAssContent,
+  isExportCancelledError,
   probeVideo,
   renderClipVideo,
 } from './ffmpeg.ts';
@@ -1478,28 +1480,67 @@ const inFlightClipRenders = new Map<
   {
     promise: Promise<Clip>;
     listeners: Set<RenderProgressCallback>;
+    abortController: AbortController;
   }
 >();
+
+export function cancelInFlightClipRender(clipId: string): boolean {
+  const active = inFlightClipRenders.get(clipId);
+  if (!active) return false;
+  if (!active.abortController.signal.aborted) {
+    active.abortController.abort();
+  }
+  return true;
+}
 
 export async function renderClipAsset(
   clip: Clip,
   media: MediaFile,
   transcript?: Transcript,
-  options?: { onProgress?: RenderProgressCallback }
+  options?: { onProgress?: RenderProgressCallback; signal?: AbortSignal }
 ): Promise<Clip> {
+  if (options?.signal?.aborted) {
+    throw new ExportCancelledError();
+  }
+
   const existingInFlight = inFlightClipRenders.get(clip.id);
   if (existingInFlight) {
     if (options?.onProgress) {
       existingInFlight.listeners.add(options.onProgress);
     }
-    return existingInFlight.promise;
+    if (!options?.signal) {
+      return existingInFlight.promise;
+    }
+    return new Promise<Clip>((resolve, reject) => {
+      const onSignalAbort = () => {
+        reject(new ExportCancelledError());
+      };
+      options.signal!.addEventListener('abort', onSignalAbort, { once: true });
+      existingInFlight.promise.then(
+        (res) => {
+          options.signal?.removeEventListener('abort', onSignalAbort);
+          resolve(res);
+        },
+        (err) => {
+          options.signal?.removeEventListener('abort', onSignalAbort);
+          reject(err);
+        }
+      );
+    });
   }
 
   const listeners = new Set<RenderProgressCallback>();
   if (options?.onProgress) {
     listeners.add(options.onProgress);
   }
+  const internalController = new AbortController();
+  const onOuterAbort = () => {
+    internalController.abort();
+  };
+  options?.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
   const emitProgress: RenderProgressCallback = (progressPct, message) => {
+    if (internalController.signal.aborted) return;
     for (const listener of listeners) {
       try {
         listener(progressPct, message);
@@ -1516,6 +1557,9 @@ export async function renderClipAsset(
 
   const runRender = (async (): Promise<Clip> => {
     try {
+      if (internalController.signal.aborted) {
+        throw new ExportCancelledError();
+      }
     storage.ensureProjectDirs(clip.projectId);
     const effMain = await resolveEffectiveClipMainMedia(clip, media);
     const originalPath = effMain.mediaPath;
@@ -1887,6 +1931,7 @@ export async function renderClipAsset(
         mainBackground: clip.mainBackground,
         srcFps: media.fps,
         transcriptSegments: activeTranscript?.segments ?? renderSegments,
+        signal: internalController.signal,
         onProgress: (ratio) => {
           const hasTimeline = clipHasTimelineMedia(clip);
           const ceiling = hasTimeline ? 80 : 94;
@@ -1902,6 +1947,7 @@ export async function renderClipAsset(
           clip,
           mainClipAbsPath: clipAbsPath,
           outClipAbsPath: clipAbsPath,
+          signal: internalController.signal,
           onProgress: (ratio) => {
             const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);
             emitProgress(pct, `Aplicando camadas da timeline (${Math.round(ratio * 100)}%)...`);
@@ -2019,6 +2065,7 @@ export async function renderClipAsset(
       pipOverlayCacheDir,
       srcFps: media.fps,
       transcriptSegments: activeTranscript?.segments ?? renderSegments,
+      signal: internalController.signal,
       onProgress: (ratio) => {
         const hasTimeline = clipHasTimelineMedia(clip);
         const ceiling = hasTimeline ? 80 : 94;
@@ -2034,6 +2081,7 @@ export async function renderClipAsset(
         clip,
         mainClipAbsPath: clipAbsPath,
         outClipAbsPath: clipAbsPath,
+        signal: internalController.signal,
         onProgress: (ratio) => {
           const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);
           emitProgress(pct, `Aplicando camadas da timeline (${Math.round(ratio * 100)}%)...`);
@@ -2043,6 +2091,10 @@ export async function renderClipAsset(
       if (composedProbe?.durationSec) {
         finalDurationSec = composedProbe.durationSec;
       }
+    }
+
+    if (internalController.signal.aborted) {
+      throw new ExportCancelledError();
     }
 
     const thumbRelPath = path.join('thumbnails', clip.projectId, `${clip.id}.jpg`);
@@ -2062,6 +2114,19 @@ export async function renderClipAsset(
     db.commit();
     return clip;
   } catch (err) {
+    if (isExportCancelledError(err) || internalController.signal.aborted) {
+      const clipAbsPath = storage.getFilePath(
+        path.join('clips', clip.projectId, `${clip.id}.mp4`)
+      );
+      await fs.promises.rm(clipAbsPath, { force: true }).catch(() => undefined);
+      clip.renderStatus = 'idle';
+      clip.renderError = undefined;
+      clip.relativeVideoPath = undefined;
+      clip.renderedAt = undefined;
+      clip.updatedAt = new Date().toISOString();
+      db.commit();
+      throw isExportCancelledError(err) ? err : new ExportCancelledError();
+    }
     clip.renderStatus = 'error';
     clip.renderError = err instanceof Error ? err.message : 'Falha na renderização';
     clip.updatedAt = new Date().toISOString();
@@ -2070,11 +2135,19 @@ export async function renderClipAsset(
   }
   })();
 
-  inFlightClipRenders.set(clip.id, { promise: runRender, listeners });
+  inFlightClipRenders.set(clip.id, {
+    promise: runRender,
+    listeners,
+    abortController: internalController,
+  });
   try {
     return await runRender;
   } finally {
-    inFlightClipRenders.delete(clip.id);
+    options?.signal?.removeEventListener('abort', onOuterAbort);
+    const cur = inFlightClipRenders.get(clip.id);
+    if (cur?.promise === runRender) {
+      inFlightClipRenders.delete(clip.id);
+    }
   }
 }
 
@@ -2086,6 +2159,7 @@ export async function renderLocalizedClipVariant(params: {
   audioMode?: 'auto' | 'original' | 'dubbed';
   language?: string;
   onProgress?: RenderProgressCallback;
+  signal?: AbortSignal;
 }): Promise<string> {
   const {
     clip,
@@ -2095,7 +2169,12 @@ export async function renderLocalizedClipVariant(params: {
     audioMode = 'auto',
     language,
     onProgress,
+    signal,
   } = params;
+
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
 
   storage.ensureProjectDirs(clip.projectId);
   const effMain = await resolveEffectiveClipMainMedia(clip, media);
@@ -2259,6 +2338,7 @@ export async function renderLocalizedClipVariant(params: {
       mainBackground: clip.mainBackground,
       srcFps: media.fps,
       transcriptSegments: transcript?.segments ?? renderSegments,
+      signal,
       onProgress: (ratio) => {
         const hasTimeline = clipHasTimelineMedia(clip);
         const ceiling = hasTimeline ? 80 : 94;
@@ -2309,73 +2389,82 @@ export async function renderLocalizedClipVariant(params: {
       : undefined;
   const pipOverlayCacheDir = storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache'));
 
-  await renderClipVideo({
-    originalPath,
-    outClipPath: outAbsPath,
-    assPath: subAbsPath,
-    startTime: effStart,
-    endTime: effEnd,
-    srcWidth: effWidth,
-    srcHeight: effHeight,
-    hasAudio: effHasAudio,
-    aspectRatio: clip.aspectRatio,
-    cropOffsetX: clip.cropOffsetX,
-    framingMode: clip.framingMode,
-    selectedAiLayout: effMain.selectedAiLayoutOverride,
-    fitCropRatio: clip.fitCropRatio,
-    splitScreen: clip.splitScreen,
-    smartLayout: clip.smartLayout,
-    subtitleEnabled:
-      (!effMain.isSwapped &&
-        (clip.subtitleStyle.enabled ||
-          subtitleSource === 'translated' ||
-          subtitleSource === 'bilingual')) ||
-      Boolean(clip.autoHook?.enabled) ||
-      Boolean(clip.motionGraphics?.enabled),
-    subtitlePosition: clip.subtitleStyle.position,
-    autoHook: clip.autoHook,
-    hookTitle: effectiveHookTitle,
-    motionGraphics: clip.motionGraphics,
-    speechCleanup: clip.speechCleanup,
-    speechKeptIntervals: scRemap.keptIntervals,
-    enhancements: clip.enhancements,
-    autoSfx: clip.autoSfx,
-    autoZoom: clip.autoZoom,
-    autoTransitions: clip.autoTransitions,
-    autoColor: clip.autoColor,
-    dubAudioPath,
-    dubIsPreMixed,
-    enhancedAudioPath,
-    emojiOverlays,
-    pipOverlay: clip.pipOverlay,
-    manualCrop: clip.manualCrop,
-    mainTransform: clip.mainTransform,
-    mainBackground: clip.mainBackground,
-    pipVideoPath,
-    pipOverlayCacheDir,
-    srcFps: media.fps,
-    transcriptSegments: transcript?.segments ?? renderSegments,
-    onProgress: (ratio) => {
-      const hasTimeline = clipHasTimelineMedia(clip);
-      const ceiling = hasTimeline ? 80 : 94;
-      const pct = Math.round(20 + Math.max(0, Math.min(1, ratio)) * (ceiling - 20));
-      onProgress?.(pct, `Renderizando versão localizada (${Math.round(ratio * 100)}%)...`);
-    },
-  });
-
-  if (clipHasTimelineMedia(clip)) {
-    onProgress?.(80, 'Aplicando camadas da timeline...');
-    await applyTimelineMediaComposition({
-      clip,
-      mainClipAbsPath: outAbsPath,
-      outClipAbsPath: outAbsPath,
+  try {
+    await renderClipVideo({
+      originalPath,
+      outClipPath: outAbsPath,
+      assPath: subAbsPath,
+      startTime: effStart,
+      endTime: effEnd,
+      srcWidth: effWidth,
+      srcHeight: effHeight,
+      hasAudio: effHasAudio,
+      aspectRatio: clip.aspectRatio,
+      cropOffsetX: clip.cropOffsetX,
+      framingMode: clip.framingMode,
+      selectedAiLayout: effMain.selectedAiLayoutOverride,
+      fitCropRatio: clip.fitCropRatio,
+      splitScreen: clip.splitScreen,
+      smartLayout: clip.smartLayout,
+      subtitleEnabled:
+        (!effMain.isSwapped &&
+          (clip.subtitleStyle.enabled ||
+            subtitleSource === 'translated' ||
+            subtitleSource === 'bilingual')) ||
+        Boolean(clip.autoHook?.enabled) ||
+        Boolean(clip.motionGraphics?.enabled),
+      subtitlePosition: clip.subtitleStyle.position,
+      autoHook: clip.autoHook,
+      hookTitle: effectiveHookTitle,
+      motionGraphics: clip.motionGraphics,
+      speechCleanup: clip.speechCleanup,
+      speechKeptIntervals: scRemap.keptIntervals,
+      enhancements: clip.enhancements,
+      autoSfx: clip.autoSfx,
+      autoZoom: clip.autoZoom,
+      autoTransitions: clip.autoTransitions,
+      autoColor: clip.autoColor,
+      dubAudioPath,
+      dubIsPreMixed,
+      enhancedAudioPath,
+      emojiOverlays,
+      pipOverlay: clip.pipOverlay,
+      manualCrop: clip.manualCrop,
+      mainTransform: clip.mainTransform,
+      mainBackground: clip.mainBackground,
+      pipVideoPath,
+      pipOverlayCacheDir,
+      srcFps: media.fps,
+      transcriptSegments: transcript?.segments ?? renderSegments,
+      signal,
       onProgress: (ratio) => {
-        const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);
-        onProgress?.(pct, `Aplicando camadas da timeline (${Math.round(ratio * 100)}%)...`);
+        const hasTimeline = clipHasTimelineMedia(clip);
+        const ceiling = hasTimeline ? 80 : 94;
+        const pct = Math.round(20 + Math.max(0, Math.min(1, ratio)) * (ceiling - 20));
+        onProgress?.(pct, `Renderizando versão localizada (${Math.round(ratio * 100)}%)...`);
       },
     });
+
+    if (clipHasTimelineMedia(clip)) {
+      onProgress?.(80, 'Aplicando camadas da timeline...');
+      await applyTimelineMediaComposition({
+        clip,
+        mainClipAbsPath: outAbsPath,
+        outClipAbsPath: outAbsPath,
+        signal,
+        onProgress: (ratio) => {
+          const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);
+          onProgress?.(pct, `Aplicando camadas da timeline (${Math.round(ratio * 100)}%)...`);
+        },
+      });
+    }
+    return outAbsPath;
+  } catch (err) {
+    if (isExportCancelledError(err) || signal?.aborted) {
+      await fs.promises.rm(outAbsPath, { force: true }).catch(() => undefined);
+    }
+    throw err;
   }
-  return outAbsPath;
 }
 
 export interface NormalizedClipExportOptions {
@@ -2449,8 +2538,12 @@ export async function exportRenderedVideoVariant(params: {
   sourceAbsPath: string;
   options?: ClipExportOptions;
   onProgress?: RenderProgressCallback;
+  signal?: AbortSignal;
 }): Promise<{ filePath: string; format: ClipExportFormat; options: NormalizedClipExportOptions }> {
-  const { clip, sourceAbsPath } = params;
+  const { clip, sourceAbsPath, signal } = params;
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
   const opts = normalizeClipExportOptions(params.options, clip);
 
   if (isDefaultMasterExport(opts, clip)) {
@@ -2577,16 +2670,25 @@ export async function exportRenderedVideoVariant(params: {
 
   args.push(outAbsPath);
 
-  await execFfmpegWithProgress(args, {
-    durationSec: probed?.durationSec,
-    onProgress: (ratio) => {
-      const pct = Math.round(74 + Math.max(0, Math.min(1, ratio)) * 24);
-      params.onProgress?.(
-        pct,
-        `Convertendo para ${opts.resolution.toUpperCase()} · ${opts.format.toUpperCase()}${opts.fps !== 'original' ? ` · ${opts.fps}fps` : ''} (${Math.round(ratio * 100)}%)...`
-      );
-    },
-  });
+  try {
+    await execFfmpegWithProgress(args, {
+      durationSec: probed?.durationSec,
+      signal,
+      onProgress: (ratio) => {
+        const pct = Math.round(74 + Math.max(0, Math.min(1, ratio)) * 24);
+        params.onProgress?.(
+          pct,
+          `Convertendo para ${opts.resolution.toUpperCase()} · ${opts.format.toUpperCase()}${opts.fps !== 'original' ? ` · ${opts.fps}fps` : ''} (${Math.round(ratio * 100)}%)...`
+        );
+      },
+    });
+    if (signal?.aborted) {
+      throw new ExportCancelledError();
+    }
+  } catch (err) {
+    await fs.promises.rm(outAbsPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
 
   return { filePath: outAbsPath, format: opts.format, options: opts };
 }

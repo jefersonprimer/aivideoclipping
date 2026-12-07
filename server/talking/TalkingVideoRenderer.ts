@@ -2,7 +2,12 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { execFfmpegWithProgress, getTargetDimensions } from '../ffmpeg.ts';
+import {
+  execFfmpegWithProgress,
+  ExportCancelledError,
+  getTargetDimensions,
+  isExportCancelledError,
+} from '../ffmpeg.ts';
 import { computePersonCropPlan, createDefaultSplitScreenConfig } from '../splitScreen.ts';
 import { storage } from '../storage.ts';
 import type {
@@ -130,6 +135,7 @@ export interface RenderTalkingClipParams {
   srcFps?: number;
   transcriptSegments?: TranscriptSegment[];
   onProgress?: (ratio: number) => void;
+  signal?: AbortSignal;
 }
 
 function buildFramingBaseFilter(params: {
@@ -316,6 +322,9 @@ export async function renderTalkingEditVideo(
     talkingEdit,
   } = params;
 
+  if (params.signal?.aborted) {
+    throw new ExportCancelledError();
+  }
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
   const clipDuration = Math.max(0.5, endTime - startTime);
   const { width: outW, height: outH } = resolveExportDimensions(
@@ -805,11 +814,22 @@ export async function renderTalkingEditVideo(
     await execFfmpegWithProgress(ffmpegArgs, {
       durationSec: editedDuration,
       onProgress: params.onProgress,
+      signal: params.signal,
     });
+  } catch (err) {
+    if (isExportCancelledError(err)) {
+      await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+    }
+    throw err;
   } finally {
     for (const cp of dynCleanupPaths) {
       await fs.promises.rm(cp, { force: true }).catch(() => undefined);
     }
+  }
+
+  if (params.signal?.aborted) {
+    await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+    throw new ExportCancelledError();
   }
 
   if (!fs.existsSync(outClipPath) || fs.statSync(outClipPath).size < 1024) {

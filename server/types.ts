@@ -1896,6 +1896,14 @@ export interface PipSwapCustomState {
   pip: PipSwapBoxConfig;
 }
 
+export interface PipVisibilityWindow {
+  id: string;
+  startSec: number;
+  endSec: number;
+}
+
+export type PipVisibilitySyncMode = 'sync_with_main' | 'from_window_start';
+
 export interface PipOverlayConfig {
   enabled: boolean;
   videoRelativePath?: string;
@@ -1931,6 +1939,10 @@ export interface PipOverlayConfig {
   swapEasing?: DynamicLayoutEasing;
   swapStateA?: PipSwapCustomState;
   swapStateB?: PipSwapCustomState;
+  swapBorderBySize?: boolean;
+  visibilityWindowEnabled?: boolean;
+  visibilityWindows?: PipVisibilityWindow[];
+  visibilitySyncMode?: PipVisibilitySyncMode;
   flipX?: boolean;
   flipY?: boolean;
   crop?: MediaCropRect | null;

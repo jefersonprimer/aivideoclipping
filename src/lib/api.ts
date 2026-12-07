@@ -124,8 +124,40 @@ function parseRetryAfterMs(res: Response): number | null {
   return null;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+export class ExportCancelledError extends Error {
+  constructor(message = 'Exportação cancelada pelo usuário.') {
+    super(message);
+    this.name = 'ExportCancelledError';
+  }
+}
+
+export function isExportCancelledError(err: unknown): boolean {
+  return (
+    err instanceof ExportCancelledError ||
+    (err instanceof Error &&
+      (err.name === 'ExportCancelledError' || err.name === 'AbortError')) ||
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError')
+  );
+}
+
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ExportCancelledError());
+  }
+  return new Promise((resolve, reject) => {
+    let timer = 0;
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new ExportCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+  });
 }
 
 async function acquireRequestSlot(): Promise<void> {
@@ -150,13 +182,17 @@ async function fetchWithRetry(
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const retryable503 = method === 'GET' || method === 'HEAD';
+  const signal = init?.signal ?? undefined;
 
   await acquireRequestSlot();
   try {
     for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) {
+        throw new ExportCancelledError();
+      }
       const cooldownRemaining = rateLimitCooldownUntil - Date.now();
       if (cooldownRemaining > 0) {
-        await sleepMs(Math.min(30000, cooldownRemaining));
+        await sleepMs(Math.min(30000, cooldownRemaining), signal);
       }
 
       const res = await fetch(url, init);
@@ -179,7 +215,7 @@ async function fetchWithRetry(
         );
       }
       await res.body?.cancel().catch(() => undefined);
-      await sleepMs(waitMs);
+      await sleepMs(waitMs, signal);
     }
   } finally {
     releaseRequestSlot();
@@ -664,6 +700,15 @@ export const api = {
       const qs = params.toString();
       return `/api/v1/clips/${id}/download${qs ? `?${qs}` : ''}`;
     },
+    cancelExport: (clipId: string, taskKey?: string) =>
+      request<{ cancelled: boolean; cancelledTaskKeys: string[] }>(
+        `/api/v1/clips/${encodeURIComponent(clipId)}/export/cancel`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(taskKey ? { taskKey } : {}),
+        }
+      ),
     uploadBroll: async (
       clipId: string,
       file: File
@@ -1762,8 +1807,12 @@ function waitForExportViaSse(
   clipId: string,
   taskKey: string,
   inactivityTimeoutMs: number,
-  onProgress?: (ev: { message?: string; progressPct?: number; updatedAt?: number }) => void
+  onProgress?: (ev: { message?: string; progressPct?: number; updatedAt?: number }) => void,
+  signal?: AbortSignal
 ): Promise<'ready' | 'fallback'> {
+  if (signal?.aborted) {
+    return Promise.reject(new ExportCancelledError());
+  }
   if (typeof EventSource === 'undefined') {
     return Promise.resolve('fallback');
   }
@@ -1776,15 +1825,26 @@ function waitForExportViaSse(
     let timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       source.close();
       resolve('fallback');
     }, inactivityTimeoutMs);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      source.close();
+      reject(new ExportCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const resetInactivityTimer = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener('abort', onAbort);
         source.close();
         resolve('fallback');
       }, inactivityTimeoutMs);
@@ -1795,7 +1855,7 @@ function waitForExportViaSse(
       resetInactivityTimer();
       try {
         const parsed = JSON.parse(event.data) as {
-          status?: 'pending' | 'ready' | 'error';
+          status?: 'pending' | 'ready' | 'error' | 'cancelled';
           message?: string;
           progressPct?: number;
           error?: string;
@@ -1811,11 +1871,23 @@ function waitForExportViaSse(
         if (parsed.status === 'ready') {
           settled = true;
           window.clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
           source.close();
           resolve('ready');
+        } else if (parsed.status === 'cancelled') {
+          settled = true;
+          window.clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          source.close();
+          reject(
+            new ExportCancelledError(
+              parsed.message || 'Exportação cancelada pelo usuário.'
+            )
+          );
         } else if (parsed.status === 'error') {
           settled = true;
           window.clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
           source.close();
           reject(
             new Error(parsed.error || 'Falha ao preparar vídeo para exportação.')
@@ -1830,7 +1902,12 @@ function waitForExportViaSse(
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       source.close();
+      if (signal?.aborted) {
+        reject(new ExportCancelledError());
+        return;
+      }
       resolve('fallback');
     };
   });
@@ -1849,8 +1926,14 @@ async function prepareClipExportAndWait(
     quality?: string;
     forceRender?: boolean;
     onProgress?: (ev: { message?: string; progressPct?: number }) => void;
+    onTaskKey?: (taskKey: string) => void;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
   options?.onProgress?.({
     message: 'Verificando alterações e iniciando renderização...',
     progressPct: 12,
@@ -1860,6 +1943,7 @@ async function prepareClipExportAndWait(
     {
       method: 'POST',
       credentials: 'same-origin',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         subtitleSource: options?.subtitleSource || undefined,
@@ -1876,6 +1960,10 @@ async function prepareClipExportAndWait(
     5
   );
 
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
+
   if (!prepRes.ok) {
     throw new Error(
       await extractResponseErrorMessage(
@@ -1886,13 +1974,17 @@ async function prepareClipExportAndWait(
   }
 
   const prepData = (await prepRes.json().catch(() => ({}))) as {
-    status?: 'ready' | 'pending' | 'error';
+    status?: 'ready' | 'pending' | 'error' | 'cancelled';
     taskKey?: string;
     message?: string;
     progressPct?: number;
     error?: string;
     updatedAt?: number;
   };
+
+  if (prepData.taskKey) {
+    options?.onTaskKey?.(prepData.taskKey);
+  }
 
   const startedAt = Date.now();
   let lastActivityAt = startedAt;
@@ -1902,6 +1994,7 @@ async function prepareClipExportAndWait(
     progressPct?: number;
     updatedAt?: number;
   }) => {
+    if (signal?.aborted) return;
     const sig = `${ev.progressPct ?? ''}|${ev.message ?? ''}|${ev.updatedAt ?? ''}`;
     if (sig !== lastActivitySig) {
       lastActivitySig = sig;
@@ -1918,6 +2011,11 @@ async function prepareClipExportAndWait(
   recordActivityAndNotify(prepData);
 
   if (prepData.status === 'ready') return;
+  if (prepData.status === 'cancelled') {
+    throw new ExportCancelledError(
+      prepData.message || 'Exportação cancelada pelo usuário.'
+    );
+  }
   if (prepData.status === 'error') {
     throw new Error(prepData.error || 'Falha ao preparar vídeo para exportação.');
   }
@@ -1931,7 +2029,8 @@ async function prepareClipExportAndWait(
     clipId,
     taskKey,
     stallTimeoutMs,
-    recordActivityAndNotify
+    recordActivityAndNotify,
+    signal
   );
   if (sseOutcome === 'ready') {
     return;
@@ -1943,18 +2042,27 @@ async function prepareClipExportAndWait(
     Date.now() - lastActivityAt < stallTimeoutMs &&
     Date.now() - startedAt < hardCeilingMs
   ) {
+    if (signal?.aborted) {
+      throw new ExportCancelledError();
+    }
     const cooldownRemaining = rateLimitCooldownUntil - Date.now();
-    await sleepMs(Math.max(5000, cooldownRemaining > 0 ? cooldownRemaining : 0));
+    await sleepMs(
+      Math.max(5000, cooldownRemaining > 0 ? cooldownRemaining : 0),
+      signal
+    );
 
     const qs = taskKey ? `?taskKey=${encodeURIComponent(taskKey)}` : '';
     let statusRes: Response;
     try {
       statusRes = await fetch(
         `/api/v1/clips/${encodeURIComponent(clipId)}/export/status${qs}`,
-        { credentials: 'same-origin' }
+        { credentials: 'same-origin', signal }
       );
-    } catch {
-      await sleepMs(4000);
+    } catch (err) {
+      if (isExportCancelledError(err) || signal?.aborted) {
+        throw new ExportCancelledError();
+      }
+      await sleepMs(4000, signal);
       continue;
     }
 
@@ -1975,7 +2083,7 @@ async function prepareClipExportAndWait(
         );
       }
       await statusRes.body?.cancel().catch(() => undefined);
-      await sleepMs(waitMs);
+      await sleepMs(waitMs, signal);
       continue;
     }
     consecutive429 = 0;
@@ -1990,7 +2098,7 @@ async function prepareClipExportAndWait(
     }
 
     const statusData = (await statusRes.json().catch(() => ({}))) as {
-      status?: 'ready' | 'pending' | 'error';
+      status?: 'ready' | 'pending' | 'error' | 'cancelled';
       message?: string;
       progressPct?: number;
       error?: string;
@@ -2001,6 +2109,11 @@ async function prepareClipExportAndWait(
 
     if (statusData.status === 'ready') {
       return;
+    }
+    if (statusData.status === 'cancelled') {
+      throw new ExportCancelledError(
+        statusData.message || 'Exportação cancelada pelo usuário.'
+      );
     }
     if (statusData.status === 'error') {
       throw new Error(
@@ -2015,15 +2128,20 @@ async function prepareClipExportAndWait(
 async function fetchBinaryChunkWithRetry(
   url: string,
   rangeHeader?: string,
-  maxRetries = 6
+  maxRetries = 6,
+  signal?: AbortSignal
 ): Promise<Response> {
   const headers = rangeHeader ? { Range: rangeHeader } : undefined;
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) {
+      throw new ExportCancelledError();
+    }
     const res = await fetchWithRetry(
       url,
       {
         credentials: 'same-origin',
         headers,
+        signal,
       },
       6
     );
@@ -2046,7 +2164,7 @@ async function fetchBinaryChunkWithRetry(
           );
         }
         await res.body?.cancel().catch(() => undefined);
-        await sleepMs(waitMs);
+        await sleepMs(waitMs, signal);
         continue;
       }
     }
@@ -2054,11 +2172,29 @@ async function fetchBinaryChunkWithRetry(
   }
 }
 
+export interface DownloadFileOptions {
+  onProgress?: (ev: { message?: string; progressPct?: number }) => void;
+  signal?: AbortSignal;
+  onTaskKey?: (taskKey: string) => void;
+}
+
 export async function downloadFileFromApi(
   url: string,
   fallbackFilename: string,
-  onProgress?: (ev: { message?: string; progressPct?: number }) => void
+  onProgressOrOptions?:
+    | ((ev: { message?: string; progressPct?: number }) => void)
+    | DownloadFileOptions
 ): Promise<void> {
+  const opts: DownloadFileOptions =
+    typeof onProgressOrOptions === 'function'
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {});
+  const { onProgress, signal, onTaskKey } = opts;
+
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
+
   const downloadMatch = url.match(
     /^\/api\/v1\/clips\/([^/?]+)\/download(?:\?(.*))?$/
   );
@@ -2075,7 +2211,13 @@ export async function downloadFileFromApi(
       codec: params.get('codec') || undefined,
       quality: params.get('quality') || undefined,
       onProgress,
+      onTaskKey,
+      signal,
     });
+  }
+
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
   }
 
   onProgress?.({ message: 'Baixando arquivo final...', progressPct: 86 });
@@ -2086,7 +2228,9 @@ export async function downloadFileFromApi(
 
   const firstRes = await fetchBinaryChunkWithRetry(
     url,
-    supportsRangeChunks ? `bytes=0-${EXPORT_CHUNK_BYTES - 1}` : undefined
+    supportsRangeChunks ? `bytes=0-${EXPORT_CHUNK_BYTES - 1}` : undefined,
+    6,
+    signal
   );
   const firstContentType = (firstRes.headers.get('content-type') || '').toLowerCase();
 
@@ -2126,13 +2270,18 @@ export async function downloadFileFromApi(
 
     let offset = chunkEnd + 1;
     while (offset < totalBytes) {
+      if (signal?.aborted) {
+        throw new ExportCancelledError();
+      }
       const pct = Math.min(98, 86 + Math.round((offset / Math.max(1, totalBytes)) * 12));
       onProgress?.({ message: 'Baixando arquivo final...', progressPct: pct });
-      await sleepMs(120);
+      await sleepMs(120, signal);
       const nextEnd = Math.min(totalBytes - 1, offset + EXPORT_CHUNK_BYTES - 1);
       const chunkRes = await fetchBinaryChunkWithRetry(
         url,
-        `bytes=${offset}-${nextEnd}`
+        `bytes=${offset}-${nextEnd}`,
+        6,
+        signal
       );
       if (!chunkRes.ok) {
         throw new Error(
@@ -2165,6 +2314,10 @@ export async function downloadFileFromApi(
     blob = new Blob(chunks, { type: mimeType });
   } else {
     blob = await firstRes.blob();
+  }
+
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
   }
 
   if (blob.size === 0) {

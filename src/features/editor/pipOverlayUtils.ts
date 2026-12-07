@@ -1,4 +1,5 @@
 import { getMediaLibraryAssetUrl } from '../../lib/api';
+import { sanitizePipVisibilityWindows } from '../../lib/pipSwapLayout';
 import type {
   AspectRatio,
   BorderImageTransform,
@@ -107,6 +108,13 @@ export function createDefaultClientPipOverlay(
         : 'ease-in-out',
     swapStateA: overrides?.swapStateA,
     swapStateB: overrides?.swapStateB,
+    swapBorderBySize: Boolean(overrides?.swapBorderBySize),
+    visibilityWindowEnabled: Boolean(overrides?.visibilityWindowEnabled),
+    visibilityWindows: sanitizePipVisibilityWindows(overrides?.visibilityWindows),
+    visibilitySyncMode:
+      overrides?.visibilitySyncMode === 'from_window_start'
+        ? 'from_window_start'
+        : 'sync_with_main',
     flipX: Boolean(overrides?.flipX),
     flipY: Boolean(overrides?.flipY),
     crop: overrides?.crop ?? undefined,

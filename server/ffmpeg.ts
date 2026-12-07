@@ -2,7 +2,11 @@ import { execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { isPipSwapActive } from '../src/lib/pipSwapLayout.ts';
+import {
+  buildPipVisibilityEnableExpr,
+  isPipSwapActive,
+  sanitizePipVisibilityWindows,
+} from '../src/lib/pipSwapLayout.ts';
 import {
   computePersonCropPlan,
   createDefaultSplitScreenConfig,
@@ -99,14 +103,35 @@ function parseFfmpegTimeToSeconds(chunk: string): number | undefined {
   return latestSec;
 }
 
+export class ExportCancelledError extends Error {
+  constructor(message = 'Exportação cancelada pelo usuário.') {
+    super(message);
+    this.name = 'ExportCancelledError';
+  }
+}
+
+export function isExportCancelledError(err: unknown): boolean {
+  return (
+    err instanceof ExportCancelledError ||
+    (err instanceof Error &&
+      (err.name === 'ExportCancelledError' || err.name === 'AbortError'))
+  );
+}
+
 export async function execFfmpegWithProgress(
   args: string[],
   options?: {
     durationSec?: number;
     onProgress?: (ratio: number) => void;
     ffmpegPath?: string;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new ExportCancelledError();
+  }
+
   const bin = options?.ffmpegPath || FFMPEG_PATH;
   const durationSec =
     typeof options?.durationSec === 'number' &&
@@ -123,11 +148,41 @@ export async function execFfmpegWithProgress(
 
     let stderrTail = '';
     let lastRatio = -1;
+    let settled = false;
+    let aborted = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = undefined;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore if process already exited
+      }
+      forceKillTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore if process already exited
+        }
+      }, 600);
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
       stderrTail = (stderrTail + chunk).slice(-65536);
-      if (onProgress && durationSec) {
+      if (onProgress && durationSec && !aborted) {
         const curSec = parseFfmpegTimeToSeconds(chunk);
         if (curSec !== undefined) {
           const ratio = Math.max(0, Math.min(1, curSec / Math.max(0.1, durationSec)));
@@ -144,10 +199,20 @@ export async function execFfmpegWithProgress(
     });
 
     child.on('error', (err) => {
-      reject(err);
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(aborted || signal?.aborted ? new ExportCancelledError() : err);
     });
 
-    child.on('close', (code, signal) => {
+    child.on('close', (code, termSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (aborted || signal?.aborted) {
+        reject(new ExportCancelledError());
+        return;
+      }
       if (code === 0) {
         if (onProgress && lastRatio < 1) {
           try {
@@ -162,7 +227,7 @@ export async function execFfmpegWithProgress(
       const tail = stderrTail.slice(-1500).trim();
       reject(
         new Error(
-          `FFmpeg falhou (${signal ? `sinal ${signal}` : `código ${code ?? 'desconhecido'}`})${tail ? `: ${tail}` : '.'}`
+          `FFmpeg falhou (${termSignal ? `sinal ${termSignal}` : `código ${code ?? 'desconhecido'}`})${tail ? `: ${tail}` : '.'}`
         )
       );
     });
@@ -707,6 +772,7 @@ export interface RenderClipParams {
   srcFps?: number;
   transcriptSegments?: TranscriptSegment[];
   onProgress?: (ratio: number) => void;
+  signal?: AbortSignal;
 }
 
 function applyPipAudioMixToAudioPlan(
@@ -729,9 +795,26 @@ function applyPipAudioMixToAudioPlan(
     return;
   }
 
-  const safeDur = Math.max(0.5, pipPlan.pipDurationSec ?? 30).toFixed(3);
+  const safeDurNum = Math.max(0.5, pipPlan.pipDurationSec ?? 30);
+  const safeDur = safeDurNum.toFixed(3);
   const vol = Math.max(0, Math.min(1, pipOverlay.volume ?? 0.8)).toFixed(2);
-  const pipAudioIn = `[${pipPlan.pipAudioInputIndex}:a]atrim=duration=${safeDur},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol}`;
+  const visEnableExpr = buildPipVisibilityEnableExpr(pipOverlay, safeDurNum);
+  const cleanVisWindows = sanitizePipVisibilityWindows(pipOverlay.visibilityWindows, safeDurNum);
+  const visDelayMs =
+    pipOverlay.visibilityWindowEnabled &&
+    pipOverlay.visibilitySyncMode === 'from_window_start' &&
+    cleanVisWindows.length > 0 &&
+    cleanVisWindows[0].startSec > 0.05
+      ? Math.round(cleanVisWindows[0].startSec * 1000)
+      : 0;
+  const audioPreChain = visDelayMs > 0 ? `adelay=${visDelayMs}:all=1,` : '';
+  const audioGateChain =
+    visEnableExpr !== undefined
+      ? visEnableExpr === '0'
+        ? ',volume=0'
+        : `,volume=0:enable='not(${visEnableExpr})'`
+      : '';
+  const pipAudioIn = `[${pipPlan.pipAudioInputIndex}:a]${audioPreChain}atrim=duration=${safeDur},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol}${audioGateChain}`;
 
   if (audioPlan.audioOutputArgs[0] === '-an') {
     audioPlan.extraFilterGraph.push(`${pipAudioIn}[aout_pip]`);
@@ -1317,7 +1400,13 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     await execFfmpegWithProgress(args, {
       durationSec: effectiveDuration,
       onProgress: params.onProgress,
+      signal: params.signal,
     });
+  } catch (err) {
+    if (isExportCancelledError(err)) {
+      await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+    }
+    throw err;
   } finally {
     for (const cp of pipPlan.cleanupPaths ?? []) {
       await fs.promises.rm(cp, { force: true }).catch(() => undefined);
@@ -1343,6 +1432,10 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     enhancements,
     dubAudioPath,
   } = params;
+
+  if (params.signal?.aborted) {
+    throw new ExportCancelledError();
+  }
 
   await fs.promises.mkdir(path.dirname(outClipPath), { recursive: true });
   const sourceDuration = Math.max(0.5, endTime - startTime);
@@ -1545,7 +1638,13 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       await execFfmpegWithProgress(args, {
         durationSec: effectiveDuration,
         onProgress: params.onProgress,
+        signal: params.signal,
       });
+    } catch (err) {
+      if (isExportCancelledError(err)) {
+        await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+      }
+      throw err;
     } finally {
       for (const cp of [...dynCleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
         await fs.promises.rm(cp, { force: true }).catch(() => undefined);
@@ -1682,7 +1781,13 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         await execFfmpegWithProgress(args, {
           durationSec: effectiveDuration,
           onProgress: params.onProgress,
+          signal: params.signal,
         });
+      } catch (err) {
+        if (isExportCancelledError(err)) {
+          await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+        }
+        throw err;
       } finally {
         for (const cp of [...dynGraph.cleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
           await fs.promises.rm(cp, { force: true }).catch(() => undefined);
@@ -1814,7 +1919,13 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         await execFfmpegWithProgress(args, {
           durationSec: effectiveDuration,
           onProgress: params.onProgress,
+          signal: params.signal,
         });
+      } catch (err) {
+        if (isExportCancelledError(err)) {
+          await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+        }
+        throw err;
       } finally {
         for (const cp of pipPlan.cleanupPaths ?? []) {
           await fs.promises.rm(cp, { force: true }).catch(() => undefined);
@@ -2070,12 +2181,23 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       await execFfmpegWithProgress(args, {
         durationSec: effectiveDuration,
         onProgress: params.onProgress,
+        signal: params.signal,
       });
+    } catch (err) {
+      if (isExportCancelledError(err)) {
+        await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+      }
+      throw err;
     } finally {
       for (const cp of pipPlan.cleanupPaths ?? []) {
         await fs.promises.rm(cp, { force: true }).catch(() => undefined);
       }
     }
+  }
+
+  if (params.signal?.aborted) {
+    await fs.promises.rm(outClipPath, { force: true }).catch(() => undefined);
+    throw new ExportCancelledError();
   }
 
   if (params.autoHook?.enabled && params.autoHook.mode === 'visual_intro') {

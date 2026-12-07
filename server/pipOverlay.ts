@@ -4,10 +4,12 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import {
+  buildPipVisibilityEnableExpr,
   evaluatePipSwapFrame,
   isPipSwapActive,
   resolvePipCornerAspectNumeric,
   sanitizePipSwapBoxConfig,
+  sanitizePipVisibilityWindows,
 } from '../src/lib/pipSwapLayout.ts';
 import { computeCoverCropRect, evenInt } from '../src/lib/smartLayoutGeometry.ts';
 import { computeEvenCropPixels, sanitizeMediaCropRect } from './cropUtils.ts';
@@ -160,6 +162,13 @@ export function createDefaultPipOverlayConfig(
           pip: sanitizePipSwapBoxConfig(overrides.swapStateB.pip),
         }
       : undefined,
+    swapBorderBySize: Boolean(overrides?.swapBorderBySize),
+    visibilityWindowEnabled: Boolean(overrides?.visibilityWindowEnabled),
+    visibilityWindows: sanitizePipVisibilityWindows(overrides?.visibilityWindows),
+    visibilitySyncMode:
+      overrides?.visibilitySyncMode === 'from_window_start'
+        ? 'from_window_start'
+        : 'sync_with_main',
     flipX: Boolean(overrides?.flipX),
     flipY: Boolean(overrides?.flipY),
     crop: sanitizeMediaCropRect(overrides?.crop),
@@ -317,6 +326,23 @@ export function sanitizePipOverlayPatch(
         : base.swapEasing,
     swapStateA: sanitizeStatePatch(incoming.swapStateA, base.swapStateA),
     swapStateB: sanitizeStatePatch(incoming.swapStateB, base.swapStateB),
+    swapBorderBySize:
+      typeof incoming.swapBorderBySize === 'boolean'
+        ? incoming.swapBorderBySize
+        : Boolean(base.swapBorderBySize),
+    visibilityWindowEnabled:
+      typeof incoming.visibilityWindowEnabled === 'boolean'
+        ? incoming.visibilityWindowEnabled
+        : Boolean(base.visibilityWindowEnabled),
+    visibilityWindows:
+      incoming.visibilityWindows !== undefined
+        ? sanitizePipVisibilityWindows(incoming.visibilityWindows)
+        : sanitizePipVisibilityWindows(base.visibilityWindows),
+    visibilitySyncMode:
+      incoming.visibilitySyncMode === 'from_window_start' ||
+      incoming.visibilitySyncMode === 'sync_with_main'
+        ? incoming.visibilitySyncMode
+        : base.visibilitySyncMode ?? 'sync_with_main',
     flipX: typeof incoming.flipX === 'boolean' ? incoming.flipX : Boolean(base.flipX),
     flipY: typeof incoming.flipY === 'boolean' ? incoming.flipY : Boolean(base.flipY),
     crop:
@@ -617,6 +643,7 @@ interface SwapBoxSnap {
   oh: number;
   z: number;
   r: number;
+  isBig: boolean;
 }
 
 function snapBox(
@@ -634,7 +661,19 @@ function snapBox(
   const oh = Math.min(outH, evenInt(clamp(box.outH, 16, outH, outH), 16));
   const ox = Math.max(0, Math.min(outW - ow, Math.round(box.outX / 2) * 2));
   const oy = Math.max(0, Math.min(outH - oh, Math.round(box.outY / 2) * 2));
-  return { cw, ch, cx, cy, ox, oy, ow, oh, z: box.zIndex, r: Math.max(0, Math.round(box.borderRadius || 0)) };
+  return {
+    cw,
+    ch,
+    cx,
+    cy,
+    ox,
+    oy,
+    ow,
+    oh,
+    z: box.zIndex,
+    r: Math.max(0, Math.round(box.borderRadius || 0)),
+    isBig: Boolean(box.isBig),
+  };
 }
 
 function snapBoxesEqual(a: SwapBoxSnap, b: SwapBoxSnap): boolean {
@@ -648,7 +687,8 @@ function snapBoxesEqual(a: SwapBoxSnap, b: SwapBoxSnap): boolean {
     a.ow === b.ow &&
     a.oh === b.oh &&
     a.z === b.z &&
-    a.r === b.r
+    a.r === b.r &&
+    a.isBig === b.isBig
   );
 }
 
@@ -717,9 +757,22 @@ async function buildFfmpegPipSwapPlan(params: {
   const dt = 1 / fps;
   const numSteps = Math.max(1, Math.ceil(safeDurSec * fps));
 
+  const cleanVisWindows = sanitizePipVisibilityWindows(pip.visibilityWindows, safeDurSec);
+  const visDelaySec =
+    pip.visibilityWindowEnabled &&
+    pip.visibilitySyncMode === 'from_window_start' &&
+    cleanVisWindows.length > 0
+      ? cleanVisWindows[0].startSec
+      : 0;
+  const pipSyncTpadChain =
+    visDelaySec > 0.05
+      ? `setpts=PTS-STARTPTS,tpad=start_duration=${visDelaySec.toFixed(3)}:start_mode=clone,`
+      : '';
+
   interface SampleRow {
     t: number;
     phase: string;
+    pipHidden: boolean;
     m: SwapBoxSnap;
     p: SwapBoxSnap;
   }
@@ -745,13 +798,15 @@ async function buildFfmpegPipSwapPlan(params: {
     });
     const mSnap = snapBox(evalF.main, mSrcW, mSrcH, outWidth, outHeight);
     const pSnap = snapBox(evalF.pip, pSrcW, pSrcH, outWidth, outHeight);
+    const curHidden = Boolean(evalF.pipHidden);
     if (
       samples.length === 0 ||
       samples[samples.length - 1].phase !== evalF.state.phase ||
+      samples[samples.length - 1].pipHidden !== curHidden ||
       !snapBoxesEqual(samples[samples.length - 1].m, mSnap) ||
       !snapBoxesEqual(samples[samples.length - 1].p, pSnap)
     ) {
-      samples.push({ t, phase: evalF.state.phase, m: mSnap, p: pSnap });
+      samples.push({ t, phase: evalF.state.phase, pipHidden: curHidden, m: mSnap, p: pSnap });
     }
   }
 
@@ -773,6 +828,7 @@ async function buildFfmpegPipSwapPlan(params: {
   });
   const initM = samples[0]?.m ?? snapBox(initEval.main, mSrcW, mSrcH, outWidth, outHeight);
   const initP = samples[0]?.p ?? snapBox(initEval.pip, pSrcW, pSrcH, outWidth, outHeight);
+  const initHidden = samples[0]?.pipHidden ?? Boolean(initEval.pipHidden);
 
   const inputArgs: string[] = [];
   let nextIdx = firstInputIndex;
@@ -818,6 +874,7 @@ async function buildFfmpegPipSwapPlan(params: {
       Math.min(48, Math.round((pip.borderWidth ?? 2) * scaleFactor))
     );
 
+    const swapBorderBySize = Boolean(pip.swapBorderBySize);
     const customCornerBorderPath =
       pip.borderImageRelativePath && storage.fileExists(pip.borderImageRelativePath)
         ? storage.getFilePath(pip.borderImageRelativePath)
@@ -834,9 +891,24 @@ async function buildFfmpegPipSwapPlan(params: {
       });
     const borderPngPath = customCornerBorderPath ?? generatedCornerBorderPng;
 
+    let fullscreenColorBorderPng: string | undefined;
+    if (swapBorderBySize && cornerBorderW > 0) {
+      const { borderPngPath: fullColorBdr } = await ensurePipOverlayPngAssets({
+        cacheDir,
+        width: outWidth,
+        height: outHeight,
+        radiusPx: 0,
+        borderPx: cornerBorderW,
+        borderColor: normalizeHexColor(pip.borderColor, '#FFFFFF'),
+        opacity: 1,
+      });
+      fullscreenColorBorderPng = fullColorBdr;
+    }
+
     const useHoldCornerMask = Boolean(maskPngPath || borderPngPath);
     let maskInputIdx: number | undefined;
     let borderInputIdx: number | undefined;
+    let pipFullBorderInputIdx: number | undefined;
     const imgDurStr = (safeDurSec + 0.5).toFixed(3);
     if (useHoldCornerMask && maskPngPath) {
       maskInputIdx = nextIdx++;
@@ -845,6 +917,10 @@ async function buildFfmpegPipSwapPlan(params: {
     if (useHoldCornerMask && borderPngPath) {
       borderInputIdx = nextIdx++;
       inputArgs.push('-i', borderPngPath);
+    }
+    if (fullscreenColorBorderPng) {
+      pipFullBorderInputIdx = nextIdx++;
+      inputArgs.push('-i', fullscreenColorBorderPng);
     }
 
     const cornerCustomBdrTx = customCornerBorderPath
@@ -863,6 +939,22 @@ async function buildFfmpegPipSwapPlan(params: {
     const cmdLines: string[] = [];
 
     const getCornerControls = (row: SampleRow) => {
+      if (row.pipHidden) {
+        return {
+          underX: offscreenX,
+          mTopX: offscreenX,
+          mTopY: 0,
+          pTopX: offscreenX,
+          pTopY: 0,
+          mHoldX: offscreenX,
+          mHoldY: 0,
+          pHoldX: offscreenX,
+          pHoldY: 0,
+          cBdrX: offscreenX,
+          cBdrY: 0,
+          pFullBdrX: offscreenX,
+        };
+      }
       const isHold = row.phase === 'hold_a' || row.phase === 'hold_b';
       const underIsPip = row.p.z <= row.m.z;
       const underX = underIsPip ? 0 : offscreenX;
@@ -871,6 +963,8 @@ async function buildFfmpegPipSwapPlan(params: {
       const topMainHold = underIsPip && isHold && useHoldCornerMask;
       const topPipHold = !underIsPip && isHold && useHoldCornerMask;
       const anyCornerHold = topMainHold || topPipHold;
+      const showCustomCornerBdr = swapBorderBySize ? topPipHold : anyCornerHold;
+      const showFullPipColorBdr = swapBorderBySize && underIsPip && row.p.isBig;
       return {
         underX,
         mTopX: topMainDynamic ? row.m.ox : offscreenX,
@@ -881,8 +975,9 @@ async function buildFfmpegPipSwapPlan(params: {
         mHoldY: topMainHold ? cornerY : 0,
         pHoldX: topPipHold ? cornerX : offscreenX,
         pHoldY: topPipHold ? cornerY : 0,
-        cBdrX: anyCornerHold ? cornerX + cornerCustomBdrX : offscreenX,
-        cBdrY: anyCornerHold ? cornerY + cornerCustomBdrY : 0,
+        cBdrX: showCustomCornerBdr ? cornerX + cornerCustomBdrX : offscreenX,
+        cBdrY: showCustomCornerBdr ? cornerY + cornerCustomBdrY : 0,
+        pFullBdrX: showFullPipColorBdr ? 0 : offscreenX,
       };
     };
 
@@ -908,6 +1003,9 @@ async function buildFfmpegPipSwapPlan(params: {
       }
       if (cCtrl.underX !== pCtrl.underX) {
         parts.push(`overlay@ps_uf x ${cCtrl.underX}`);
+      }
+      if (pipFullBorderInputIdx !== undefined && cCtrl.pFullBdrX !== pCtrl.pFullBdrX) {
+        parts.push(`overlay@ps_p_fb x ${cCtrl.pFullBdrX}`);
       }
       if (cCtrl.mTopX !== pCtrl.mTopX || cCtrl.mTopY !== pCtrl.mTopY) {
         parts.push(`overlay@ps_to0 x ${cCtrl.mTopX}, overlay@ps_to0 y ${cCtrl.mTopY}`);
@@ -978,7 +1076,7 @@ async function buildFfmpegPipSwapPlan(params: {
       `${mainInputLabel}fps=${fps},setpts=PTS-STARTPTS,${mainPreScale}format=yuv420p,setsar=1${cornerHasSendCmd ? `,sendcmd=f='${escapedCmd}'` : ''},split=${mSplitCount}${mSplitTargets}`
     );
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,split=${mSplitCount}${pSplitTargets}`
+      `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,split=${mSplitCount}${pSplitTargets}`
     );
 
     filterChain.push(
@@ -998,8 +1096,16 @@ async function buildFfmpegPipSwapPlan(params: {
     filterChain.push(
       `[ps_m_full][ps_p_full]overlay@ps_uf=${initCtrl.underX}:0:eval=frame:shortest=1,format=yuv420p[ps_under]`
     );
+    let underComp = '[ps_under]';
+    if (pipFullBorderInputIdx !== undefined) {
+      filterChain.push(
+        `[${pipFullBorderInputIdx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS[ps_p_fb]`,
+        `[ps_under][ps_p_fb]overlay@ps_p_fb=${initCtrl.pFullBdrX}:0:eval=frame:format=auto:shortest=1,format=yuv420p[ps_under_bdr]`
+      );
+      underComp = '[ps_under_bdr]';
+    }
     filterChain.push(
-      `[ps_under][ps_m_top]overlay@ps_to0=${initCtrl.mTopX}:${initCtrl.mTopY}:eval=frame:shortest=1,format=yuv420p[ps_after_mtop]`
+      `${underComp}[ps_m_top]overlay@ps_to0=${initCtrl.mTopX}:${initCtrl.mTopY}:eval=frame:shortest=1,format=yuv420p[ps_after_mtop]`
     );
     let currentComp = '[ps_after_ptop]';
     filterChain.push(
@@ -1108,16 +1214,19 @@ async function buildFfmpegPipSwapPlan(params: {
   const hasCustomBgColor = mb?.type === 'color';
   const hasCustomBg = hasCustomBgImage || (hasCustomBgColor && bgHex !== '09090B');
 
-  const rawMaxRm = Math.max(...samples.map((s) => s.m.r));
-  const rawMaxRp = Math.max(...samples.map((s) => s.p.r));
-  const maxMinDimM = Math.min(...samples.map((s) => Math.min(s.m.ow, s.m.oh)));
-  const maxMinDimP = Math.min(...samples.map((s) => Math.min(s.p.ow, s.p.oh)));
+  const visibleSamples = samples.filter((s) => !s.pipHidden);
+  const statSamples = visibleSamples.length > 0 ? visibleSamples : samples;
+
+  const rawMaxRm = Math.max(...statSamples.map((s) => s.m.r));
+  const rawMaxRp = Math.max(...statSamples.map((s) => s.p.r));
+  const maxMinDimM = Math.min(...statSamples.map((s) => Math.min(s.m.ow, s.m.oh)));
+  const maxMinDimP = Math.min(...statSamples.map((s) => Math.min(s.p.ow, s.p.oh)));
   const effRm =
     rawMaxRm >= 2 ? Math.max(2, Math.min(36, rawMaxRm, Math.floor(maxMinDimM / 2) - 1)) : 0;
   const effRp =
     rawMaxRp >= 2 ? Math.max(2, Math.min(36, rawMaxRp, Math.floor(maxMinDimP / 2) - 1)) : 0;
 
-  const hasOverlap = samples.some(
+  const hasOverlap = statSamples.some(
     (s) =>
       s.m.ox < s.p.ox + s.p.ow &&
       s.m.ox + s.m.ow > s.p.ox &&
@@ -1126,9 +1235,9 @@ async function buildFfmpegPipSwapPlan(params: {
   );
   const useAlphaCorners = hasCustomBg || hasOverlap;
   const mainAlwaysOnTop =
-    !samples.some((s) => s.p.z >= s.m.z) && samples.some((s) => s.m.z > s.p.z);
+    !statSamples.some((s) => s.p.z >= s.m.z) && statSamples.some((s) => s.m.z > s.p.z);
   const needsDynamicZ =
-    hasOverlap && samples.some((s) => s.m.z > s.p.z) && samples.some((s) => s.p.z >= s.m.z);
+    hasOverlap && statSamples.some((s) => s.m.z > s.p.z) && statSamples.some((s) => s.p.z >= s.m.z);
   const offscreenX = outWidth + 128;
 
   const maxMW = Math.max(16, ...samples.map((s) => s.m.ow));
@@ -1172,12 +1281,13 @@ async function buildFfmpegPipSwapPlan(params: {
   const pipAlphaCanvasMode = useAlphaCorners && effRp > 0;
 
   const scaleFactor = Math.min(outWidth, outHeight) / 1080;
+  const swapBorderBySize = Boolean(pip.swapBorderBySize);
   const customSwapBorderPath =
     pip.borderImageRelativePath && storage.fileExists(pip.borderImageRelativePath)
       ? storage.getFilePath(pip.borderImageRelativePath)
       : undefined;
   const pipSolidBorderPx =
-    !customSwapBorderPath && (pip.borderWidth ?? 0) > 0
+    (swapBorderBySize || !customSwapBorderPath) && (pip.borderWidth ?? 0) > 0
       ? Math.max(1, Math.min(48, Math.round(clamp(Number(pip.borderWidth ?? 0), 0, 24, 0) * scaleFactor)))
       : 0;
   let solidPipBorderPath: string | undefined;
@@ -1201,9 +1311,14 @@ async function buildFfmpegPipSwapPlan(params: {
     swapBorderInputIdx = nextIdx++;
     inputArgs.push('-i', activePipBorderPath);
   }
+  let swapColorBorderInputIdx: number | undefined;
+  if (swapBorderBySize && customSwapBorderPath && solidPipBorderPath) {
+    swapColorBorderInputIdx = nextIdx++;
+    inputArgs.push('-i', solidPipBorderPath);
+  }
   const swapBorderTx = sanitizeBorderImageTransform(pip.borderImageTransform);
-  const swapBorderForRow = (box: SwapBoxSnap) =>
-    customSwapBorderPath
+  const swapBorderForRow = (box: SwapBoxSnap, visible: boolean = true) => {
+    const base = customSwapBorderPath
       ? {
           bw: evenInt(clamp(box.ow * swapBorderTx.width, 16, outWidth * 2, box.ow), 16),
           bh: evenInt(clamp(box.oh * swapBorderTx.height, 16, outHeight * 2, box.oh), 16),
@@ -1216,6 +1331,20 @@ async function buildFfmpegPipSwapPlan(params: {
           bx: box.ox,
           by: box.oy,
         };
+    const show = visible && !(swapBorderBySize && customSwapBorderPath && box.isBig);
+    return {
+      bw: base.bw,
+      bh: base.bh,
+      bx: show ? base.bx : offscreenX,
+      by: show ? base.by : 0,
+    };
+  };
+  const swapColorBorderForRow = (box: SwapBoxSnap, visible: boolean = true) => ({
+    bw: box.ow,
+    bh: box.oh,
+    bx: visible && box.isBig ? box.ox : offscreenX,
+    by: visible && box.isBig ? box.oy : 0,
+  });
 
   const customMainBorderPath =
     mainHasBorderImage && params.mainTransform?.borderImageRelativePath
@@ -1314,15 +1443,15 @@ async function buildFfmpegPipSwapPlan(params: {
         if (cC.blx !== pC.blx || cC.bly !== pC.bly) parts.push(`overlay@ps_m_bl x ${cC.blx}, overlay@ps_m_bl y ${cC.bly}`);
         if (cC.brx !== pC.brx || cC.bry !== pC.bry) parts.push(`overlay@ps_m_br x ${cC.brx}, overlay@ps_m_br y ${cC.bry}`);
       } else {
-        const pC = cornerPosForRow(prev.m, effRm, !needsDynamicZ || !prevMainHi);
-        const cC = cornerPosForRow(cur.m, effRm, !needsDynamicZ || !curMainHi);
+        const pC = cornerPosForRow(prev.m, effRm, (!needsDynamicZ || !prevMainHi) && !prev.pipHidden);
+        const cC = cornerPosForRow(cur.m, effRm, (!needsDynamicZ || !curMainHi) && !cur.pipHidden);
         if (cC.tlx !== pC.tlx || cC.tly !== pC.tly) parts.push(`overlay@ps_m_tl x ${cC.tlx}, overlay@ps_m_tl y ${cC.tly}`);
         if (cC.trx !== pC.trx || cC.try_ !== pC.try_) parts.push(`overlay@ps_m_tr x ${cC.trx}, overlay@ps_m_tr y ${cC.try_}`);
         if (cC.blx !== pC.blx || cC.bly !== pC.bly) parts.push(`overlay@ps_m_bl x ${cC.blx}, overlay@ps_m_bl y ${cC.bly}`);
         if (cC.brx !== pC.brx || cC.bry !== pC.bry) parts.push(`overlay@ps_m_br x ${cC.brx}, overlay@ps_m_br y ${cC.bry}`);
         if (needsDynamicZ) {
-          const pHc = cornerPosForRow(prev.m, effRm, prevMainHi);
-          const cHc = cornerPosForRow(cur.m, effRm, curMainHi);
+          const pHc = cornerPosForRow(prev.m, effRm, prevMainHi && !prev.pipHidden);
+          const cHc = cornerPosForRow(cur.m, effRm, curMainHi && !cur.pipHidden);
           if (cHc.tlx !== pHc.tlx || cHc.tly !== pHc.tly) parts.push(`overlay@ps_mh_tl x ${cHc.tlx}, overlay@ps_mh_tl y ${cHc.tly}`);
           if (cHc.trx !== pHc.trx || cHc.try_ !== pHc.try_) parts.push(`overlay@ps_mh_tr x ${cHc.trx}, overlay@ps_mh_tr y ${cHc.try_}`);
           if (cHc.blx !== pHc.blx || cHc.bly !== pHc.bly) parts.push(`overlay@ps_mh_bl x ${cHc.blx}, overlay@ps_mh_bl y ${cHc.bly}`);
@@ -1332,8 +1461,8 @@ async function buildFfmpegPipSwapPlan(params: {
     }
 
     if (mainBorderInputIdx !== undefined) {
-      const pMb = mainBorderForRow(prev.m, !needsDynamicZ || !prevMainHi);
-      const cMb = mainBorderForRow(cur.m, !needsDynamicZ || !curMainHi);
+      const pMb = mainBorderForRow(prev.m, (!needsDynamicZ || !prevMainHi) && !prev.pipHidden);
+      const cMb = mainBorderForRow(cur.m, (!needsDynamicZ || !curMainHi) && !cur.pipHidden);
       if (!constSizeM && (cMb.bw !== pMb.bw || cMb.bh !== pMb.bh)) {
         parts.push(`scale@ps_m_bs w ${cMb.bw}, scale@ps_m_bs h ${cMb.bh}`);
       }
@@ -1341,8 +1470,8 @@ async function buildFfmpegPipSwapPlan(params: {
         parts.push(`overlay@ps_m_bo x ${cMb.bx}, overlay@ps_m_bo y ${cMb.by}`);
       }
       if (needsDynamicZ) {
-        const pMhb = mainBorderForRow(prev.m, prevMainHi);
-        const cMhb = mainBorderForRow(cur.m, curMainHi);
+        const pMhb = mainBorderForRow(prev.m, prevMainHi && !prev.pipHidden);
+        const cMhb = mainBorderForRow(cur.m, curMainHi && !cur.pipHidden);
         if (!constSizeM && (cMhb.bw !== pMhb.bw || cMhb.bh !== pMhb.bh)) {
           parts.push(`scale@ps_mh_bs w ${cMhb.bw}, scale@ps_mh_bs h ${cMhb.bh}`);
         }
@@ -1361,29 +1490,43 @@ async function buildFfmpegPipSwapPlan(params: {
         parts.push(`scale@ps_ms1 w ${cur.p.ow}, scale@ps_ms1 h ${cur.p.oh}`);
       }
     }
-    if (cur.p.ox !== prev.p.ox || cur.p.oy !== prev.p.oy) {
-      parts.push(`overlay@ps_o1 x ${cur.p.ox}, overlay@ps_o1 y ${cur.p.oy}`);
+    const prevPipX = prev.pipHidden ? offscreenX : prev.p.ox;
+    const prevPipY = prev.pipHidden ? 0 : prev.p.oy;
+    const curPipX = cur.pipHidden ? offscreenX : cur.p.ox;
+    const curPipY = cur.pipHidden ? 0 : cur.p.oy;
+    if (curPipX !== prevPipX || curPipY !== prevPipY) {
+      parts.push(`overlay@ps_o1 x ${curPipX}, overlay@ps_o1 y ${curPipY}`);
     }
     if (effRp > 0) {
       const pCp = pipAlphaCanvasMode
         ? localCornerPosForRow(prev.p, effRp, maxPW)
-        : cornerPosForRow(prev.p, effRp, true);
+        : cornerPosForRow(prev.p, effRp, !prev.pipHidden);
       const cCp = pipAlphaCanvasMode
         ? localCornerPosForRow(cur.p, effRp, maxPW)
-        : cornerPosForRow(cur.p, effRp, true);
+        : cornerPosForRow(cur.p, effRp, !cur.pipHidden);
       if (cCp.tlx !== pCp.tlx || cCp.tly !== pCp.tly) parts.push(`overlay@ps_p_tl x ${cCp.tlx}, overlay@ps_p_tl y ${cCp.tly}`);
       if (cCp.trx !== pCp.trx || cCp.try_ !== pCp.try_) parts.push(`overlay@ps_p_tr x ${cCp.trx}, overlay@ps_p_tr y ${cCp.try_}`);
       if (cCp.blx !== pCp.blx || cCp.bly !== pCp.bly) parts.push(`overlay@ps_p_bl x ${cCp.blx}, overlay@ps_p_bl y ${cCp.bly}`);
       if (cCp.brx !== pCp.brx || cCp.bry !== pCp.bry) parts.push(`overlay@ps_p_br x ${cCp.brx}, overlay@ps_p_br y ${cCp.bry}`);
     }
     if (swapBorderInputIdx !== undefined) {
-      const prevB = swapBorderForRow(prev.p);
-      const curB = swapBorderForRow(cur.p);
+      const prevB = swapBorderForRow(prev.p, !prev.pipHidden);
+      const curB = swapBorderForRow(cur.p, !cur.pipHidden);
       if (!constSizeP && (curB.bw !== prevB.bw || curB.bh !== prevB.bh)) {
         parts.push(`scale@ps_p_bs w ${curB.bw}, scale@ps_p_bs h ${curB.bh}`);
       }
       if (curB.bx !== prevB.bx || curB.by !== prevB.by) {
         parts.push(`overlay@ps_p_bo x ${curB.bx}, overlay@ps_p_bo y ${curB.by}`);
+      }
+    }
+    if (swapColorBorderInputIdx !== undefined) {
+      const prevCb = swapColorBorderForRow(prev.p, !prev.pipHidden);
+      const curCb = swapColorBorderForRow(cur.p, !cur.pipHidden);
+      if (!constSizeP && (curCb.bw !== prevCb.bw || curCb.bh !== prevCb.bh)) {
+        parts.push(`scale@ps_p_cbs w ${curCb.bw}, scale@ps_p_cbs h ${curCb.bh}`);
+      }
+      if (curCb.bx !== prevCb.bx || curCb.by !== prevCb.by) {
+        parts.push(`overlay@ps_p_cbo x ${curCb.bx}, overlay@ps_p_cbo y ${curCb.by}`);
       }
     }
 
@@ -1515,7 +1658,7 @@ async function buildFfmpegPipSwapPlan(params: {
       ? `scale=${initP.ow}:${initP.oh}:flags=bilinear,setsar=1,format=yuva420p[ps_p_framed]`
       : `scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_raw]`;
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},${pipRawScale}`
+      `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},${pipRawScale}`
     );
     if (!constSizeP) {
       filterChain.push(
@@ -1539,12 +1682,12 @@ async function buildFfmpegPipSwapPlan(params: {
     );
   } else {
     filterChain.push(
-      `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_cell]`
+      `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}fps=${fps},${pipPreScale}format=yuv420p,setsar=1,crop@ps_c1=${initP.cw}:${initP.ch}:${initP.cx}:${initP.cy},scale@ps_s1=${initP.ow}:${initP.oh}:eval=frame:flags=bilinear,setsar=1[ps_p_cell]`
     );
   }
 
   if (swapBorderInputIdx !== undefined) {
-    const initPBdr = swapBorderForRow(initP);
+    const initPBdr = swapBorderForRow(initP, !initHidden);
     const pBdrOpacity = customSwapBorderPath
       ? clamp(Number(pip.opacity ?? 1) * (swapBorderTx.opacity ?? 1), 0.05, 1, 1)
       : 1;
@@ -1561,8 +1704,21 @@ async function buildFfmpegPipSwapPlan(params: {
     }
   }
 
+  if (swapColorBorderInputIdx !== undefined) {
+    const initPCbdr = swapColorBorderForRow(initP, !initHidden);
+    if (constSizeP) {
+      filterChain.push(
+        `[${swapColorBorderInputIdx}:v]scale=${initPCbdr.bw}:${initPCbdr.bh}:flags=lanczos,setsar=1,format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS[ps_p_cbdr]`
+      );
+    } else {
+      filterChain.push(
+        `[${swapColorBorderInputIdx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS,scale@ps_p_cbs=${initPCbdr.bw}:${initPCbdr.bh}:eval=frame:flags=lanczos,setsar=1[ps_p_cbdr]`
+      );
+    }
+  }
+
   if (mainBorderInputIdx !== undefined) {
-    const initMBdr = mainBorderForRow(initM, true);
+    const initMBdr = mainBorderForRow(initM, !initHidden);
     const mBdrOpacity = customMainBorderPath
       ? clamp(Number(mainBorderTx.opacity ?? 1), 0.05, 1, 1)
       : 1;
@@ -1609,7 +1765,7 @@ async function buildFfmpegPipSwapPlan(params: {
     );
     comp = nextComp;
     if (useSpandrels) {
-      const cPos = cornerPosForRow(initM, effRm, visible);
+      const cPos = cornerPosForRow(initM, effRm, visible && !initHidden);
       const corners: Array<{ ck: CornerKey; x: number; y: number }> = [
         { ck: 'tl', x: cPos.tlx, y: cPos.tly },
         { ck: 'tr', x: cPos.trx, y: cPos.try_ },
@@ -1626,7 +1782,7 @@ async function buildFfmpegPipSwapPlan(params: {
       });
     }
     if (hasMainBdr) {
-      const initMBdr = mainBorderForRow(initM, visible);
+      const initMBdr = mainBorderForRow(initM, visible && !initHidden);
       const bNext = isFinal ? outVideoLabel : `[ps_${stepTag}_bdr]`;
       filterChain.push(
         `${comp}[${bdrLabel}]overlay@${bdrOvTag}=${initMBdr.bx}:${initMBdr.by}:eval=frame:format=auto:shortest=1,format=yuv420p${isFinal ? ',setsar=1' : ''}${bNext}`
@@ -1638,14 +1794,18 @@ async function buildFfmpegPipSwapPlan(params: {
   const appendPipLayer = (stepTag: string, isFinal: boolean) => {
     const useSpandrels = !useAlphaCorners && effRp > 0;
     const hasSwapBdr = swapBorderInputIdx !== undefined;
-    const cellIsFinal = isFinal && !useSpandrels && !hasSwapBdr;
+    const hasSwapColorBdr = swapColorBorderInputIdx !== undefined;
+    const hasAnySwapBdr = hasSwapBdr || hasSwapColorBdr;
+    const cellIsFinal = isFinal && !useSpandrels && !hasAnySwapBdr;
     const nextComp = cellIsFinal ? outVideoLabel : `[ps_${stepTag}]`;
+    const initPipX = initHidden ? offscreenX : initP.ox;
+    const initPipY = initHidden ? 0 : initP.oy;
     filterChain.push(
-      `${comp}[ps_p_cell]overlay@ps_o1=${initP.ox}:${initP.oy}:eval=frame:shortest=1,format=yuv420p${cellIsFinal ? ',setsar=1' : ''}${nextComp}`
+      `${comp}[ps_p_cell]overlay@ps_o1=${initPipX}:${initPipY}:eval=frame:shortest=1,format=yuv420p${cellIsFinal ? ',setsar=1' : ''}${nextComp}`
     );
     comp = nextComp;
     if (useSpandrels) {
-      const cPos = cornerPosForRow(initP, effRp, true);
+      const cPos = cornerPosForRow(initP, effRp, !initHidden);
       const corners: Array<{ ck: CornerKey; x: number; y: number }> = [
         { ck: 'tl', x: cPos.tlx, y: cPos.tly },
         { ck: 'tr', x: cPos.trx, y: cPos.try_ },
@@ -1653,7 +1813,7 @@ async function buildFfmpegPipSwapPlan(params: {
         { ck: 'br', x: cPos.brx, y: cPos.bry },
       ];
       corners.forEach((c, idx) => {
-        const lastCorner = isFinal && !hasSwapBdr && idx === corners.length - 1;
+        const lastCorner = isFinal && !hasAnySwapBdr && idx === corners.length - 1;
         const cNext = lastCorner ? outVideoLabel : `[ps_${stepTag}_c_${c.ck}]`;
         filterChain.push(
           `${comp}[ps_cp_${c.ck}]overlay@ps_p_${c.ck}=${c.x}:${c.y}:eval=frame:shortest=1,format=yuv420p${lastCorner ? ',setsar=1' : ''}${cNext}`
@@ -1662,12 +1822,21 @@ async function buildFfmpegPipSwapPlan(params: {
       });
     }
     if (hasSwapBdr) {
-      const initPBdr = swapBorderForRow(initP);
-      const bNext = isFinal ? outVideoLabel : `[ps_${stepTag}_bdr]`;
+      const initPBdr = swapBorderForRow(initP, !initHidden);
+      const bIsFinal = isFinal && !hasSwapColorBdr;
+      const bNext = bIsFinal ? outVideoLabel : `[ps_${stepTag}_bdr]`;
       filterChain.push(
-        `${comp}[ps_p_bdr]overlay@ps_p_bo=${initPBdr.bx}:${initPBdr.by}:eval=frame:format=auto:shortest=1,format=yuv420p${isFinal ? ',setsar=1' : ''}${bNext}`
+        `${comp}[ps_p_bdr]overlay@ps_p_bo=${initPBdr.bx}:${initPBdr.by}:eval=frame:format=auto:shortest=1,format=yuv420p${bIsFinal ? ',setsar=1' : ''}${bNext}`
       );
       comp = bNext;
+    }
+    if (hasSwapColorBdr) {
+      const initPCbdr = swapColorBorderForRow(initP, !initHidden);
+      const cbNext = isFinal ? outVideoLabel : `[ps_${stepTag}_cbdr]`;
+      filterChain.push(
+        `${comp}[ps_p_cbdr]overlay@ps_p_cbo=${initPCbdr.bx}:${initPCbdr.by}:eval=frame:format=auto:shortest=1,format=yuv420p${isFinal ? ',setsar=1' : ''}${cbNext}`
+      );
+      comp = cbNext;
     }
   };
 
@@ -1816,7 +1985,21 @@ export async function buildFfmpegPipOverlayPlan(params: {
     inputArgs.push('-i', borderPngPath);
   }
 
-  const safeDur = Math.max(0.5, clipDurationSec).toFixed(3);
+  const safeDurNum = Math.max(0.5, clipDurationSec);
+  const safeDur = safeDurNum.toFixed(3);
+  const cleanVisWindows = sanitizePipVisibilityWindows(pip.visibilityWindows, safeDurNum);
+  const visDelaySec =
+    pip.visibilityWindowEnabled &&
+    pip.visibilitySyncMode === 'from_window_start' &&
+    cleanVisWindows.length > 0
+      ? cleanVisWindows[0].startSec
+      : 0;
+  const pipSyncTpadChain =
+    visDelaySec > 0.05
+      ? `setpts=PTS-STARTPTS,tpad=start_duration=${visDelaySec.toFixed(3)}:start_mode=clone,`
+      : '';
+  const visEnableExpr = buildPipVisibilityEnableExpr(pip, safeDurNum);
+  const visEnableArg = visEnableExpr !== undefined ? `:enable='${visEnableExpr}'` : '';
   const filterChain: string[] = [];
 
   const pipFlipFilters = [
@@ -1827,7 +2010,7 @@ export async function buildFfmpegPipOverlayPlan(params: {
 
   // Normalize PiP stream size, source crop, aspect crop, trim duration and RGBA format for compositing
   filterChain.push(
-    `[${pipVideoInputIdx}:v]trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
+    `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
   );
 
   let pipStreamLabel = '[pip_scaled]';
@@ -1866,17 +2049,17 @@ export async function buildFfmpegPipOverlayPlan(params: {
       pipBorderOpacity < 0.995 ? `,colorchannelmixer=aa=${pipBorderOpacity.toFixed(2)}` : '';
 
     filterChain.push(
-      `${inVideoLabel}${pipStreamLabel}overlay=x=${dims.xPx}:y='${yExpr}':eof_action=pass[pip_base_comp]`
+      `${inVideoLabel}${pipStreamLabel}overlay=x=${dims.xPx}:y='${yExpr}':eof_action=pass${visEnableArg}[pip_base_comp]`
     );
     filterChain.push(
       `[${borderInputIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[pip_custom_bdr]`
     );
     filterChain.push(
-      `[pip_base_comp][pip_custom_bdr]overlay=x=${bdrXPx}:y='${bdrYExpr}':repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`
+      `[pip_base_comp][pip_custom_bdr]overlay=x=${bdrXPx}:y='${bdrYExpr}':repeatlast=1:eof_action=pass${visEnableArg},format=yuv420p,setsar=1${outVideoLabel}`
     );
   } else {
     filterChain.push(
-      `${inVideoLabel}${pipStreamLabel}overlay=x=${dims.xPx}:y='${yExpr}':eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`
+      `${inVideoLabel}${pipStreamLabel}overlay=x=${dims.xPx}:y='${yExpr}':eof_action=pass${visEnableArg},format=yuv420p,setsar=1${outVideoLabel}`
     );
   }
 

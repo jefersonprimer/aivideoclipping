@@ -7,11 +7,14 @@ import path from 'path';
 import { generateDemoPortugueseSpeechWav } from './server/ai.ts';
 import {
   createDemoVideoFromAudio,
+  ExportCancelledError,
   extractFilmstrip,
   extractThumbnail,
+  isExportCancelledError,
   probeVideo,
 } from './server/ffmpeg.ts';
 import {
+  cancelInFlightClipRender,
   cancelJob,
   exportRenderedVideoVariant,
   isDefaultMasterExport,
@@ -7471,7 +7474,7 @@ async function bootstrap() {
   });
 
   type ExportPrepTaskState = {
-    status: 'pending' | 'ready' | 'error';
+    status: 'pending' | 'ready' | 'error' | 'cancelled';
     message?: string;
     progressPct?: number;
     error?: string;
@@ -7479,6 +7482,7 @@ async function bootstrap() {
   };
   const exportPrepTasks = new Map<string, ExportPrepTaskState>();
   const activeExportPromises = new Map<string, Promise<void>>();
+  const exportPrepAbortControllers = new Map<string, AbortController>();
   const exportPrepListeners = new Map<string, Set<(task: ExportPrepTaskState) => void>>();
 
   function setExportPrepTask(taskKey: string, task: ExportPrepTaskState): void {
@@ -7658,6 +7662,9 @@ async function bootstrap() {
         return;
       }
 
+      const abortController = new AbortController();
+      exportPrepAbortControllers.set(taskKey, abortController);
+
       const initialNow = Date.now();
       setExportPrepTask(taskKey, {
         status: 'pending',
@@ -7671,6 +7678,7 @@ async function bootstrap() {
       let lastEmitAt = initialNow;
 
       const emitMasterProgress = (rawPct: number, msg?: string) => {
+        if (abortController.signal.aborted) return;
         const clamped = Math.max(0, Math.min(100, rawPct));
         const mapped = isCustomFormat
           ? Math.round(18 + (clamped / 100) * (72 - 18))
@@ -7692,7 +7700,8 @@ async function bootstrap() {
         });
       };
 
-      const jobPromise = (async () => {
+      let jobPromise!: Promise<void>;
+      jobPromise = (async () => {
         try {
           let masterAbsPath = '';
           if (needsVariant && !(wantsBaseOriginalOnly && baseRenderMatchesOriginal)) {
@@ -7703,17 +7712,20 @@ async function bootstrap() {
               subtitleSource,
               audioMode,
               language: rawLang || undefined,
+              signal: abortController.signal,
               onProgress: emitMasterProgress,
             });
           } else {
             const renderedClip =
               forceRender || stale
                 ? await renderClipAsset(clip, media, transcript, {
+                    signal: abortController.signal,
                     onProgress: emitMasterProgress,
                   })
                 : clip;
             if (!renderedClip.relativeVideoPath || !storage.fileExists(renderedClip.relativeVideoPath)) {
               const rerendered = await renderClipAsset(clip, media, transcript, {
+                signal: abortController.signal,
                 onProgress: emitMasterProgress,
               });
               masterAbsPath = rerendered.relativeVideoPath
@@ -7722,6 +7734,10 @@ async function bootstrap() {
             } else {
               masterAbsPath = storage.getFilePath(renderedClip.relativeVideoPath);
             }
+          }
+
+          if (abortController.signal.aborted) {
+            throw new ExportCancelledError();
           }
 
           if (!masterAbsPath || !fs.existsSync(masterAbsPath)) {
@@ -7743,7 +7759,9 @@ async function bootstrap() {
               clip,
               sourceAbsPath: masterAbsPath,
               options: exportOpts,
+              signal: abortController.signal,
               onProgress: (rawPct, msg) => {
+                if (abortController.signal.aborted) return;
                 const pct = Math.max(lastPct, Math.min(98, Math.round(rawPct)));
                 const nextMsg = msg || transMsg;
                 const now = Date.now();
@@ -7763,6 +7781,10 @@ async function bootstrap() {
             });
           }
 
+          if (abortController.signal.aborted) {
+            throw new ExportCancelledError();
+          }
+
           setExportPrepTask(taskKey, {
             status: 'ready',
             message: 'Arquivo pronto! Iniciando download...',
@@ -7770,13 +7792,29 @@ async function bootstrap() {
             updatedAt: Date.now(),
           });
         } catch (err) {
-          setExportPrepTask(taskKey, {
-            status: 'error',
-            error: err instanceof Error ? err.message : 'Falha ao preparar vídeo para exportação.',
-            updatedAt: Date.now(),
-          });
+          if (abortController.signal.aborted || isExportCancelledError(err)) {
+            const currentTask = exportPrepTasks.get(taskKey);
+            if (!currentTask || currentTask.status !== 'cancelled') {
+              setExportPrepTask(taskKey, {
+                status: 'cancelled',
+                message: 'Exportação cancelada pelo usuário.',
+                updatedAt: Date.now(),
+              });
+            }
+          } else {
+            setExportPrepTask(taskKey, {
+              status: 'error',
+              error: err instanceof Error ? err.message : 'Falha ao preparar vídeo para exportação.',
+              updatedAt: Date.now(),
+            });
+          }
         } finally {
-          activeExportPromises.delete(taskKey);
+          if (activeExportPromises.get(taskKey) === jobPromise) {
+            activeExportPromises.delete(taskKey);
+          }
+          if (exportPrepAbortControllers.get(taskKey) === abortController) {
+            exportPrepAbortControllers.delete(taskKey);
+          }
         }
       })();
       activeExportPromises.set(taskKey, jobPromise);
@@ -7793,6 +7831,67 @@ async function bootstrap() {
         error: err instanceof Error ? err.message : 'Falha ao preparar exportação.',
       });
     }
+  });
+
+  app.post('/api/v1/clips/:id/export/cancel', (req, res) => {
+    const clip = db.get().clips.find((c) => c.id === req.params.id);
+    if (!clip) {
+      res.status(404).json({ error: 'Corte não encontrado.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { taskKey?: unknown };
+    const requestedTaskKey =
+      typeof body.taskKey === 'string' ? body.taskKey.trim() : '';
+
+    if (requestedTaskKey && !requestedTaskKey.startsWith(`${clip.id}:`)) {
+      res.status(400).json({ error: 'Chave de exportação inválida para este corte.' });
+      return;
+    }
+
+    const targetKeys = new Set<string>();
+    if (requestedTaskKey) {
+      targetKeys.add(requestedTaskKey);
+    } else {
+      const prefix = `${clip.id}:`;
+      for (const key of exportPrepAbortControllers.keys()) {
+        if (key.startsWith(prefix)) targetKeys.add(key);
+      }
+      for (const key of activeExportPromises.keys()) {
+        if (key.startsWith(prefix)) targetKeys.add(key);
+      }
+      for (const [key, task] of exportPrepTasks.entries()) {
+        if (key.startsWith(prefix) && task.status === 'pending') {
+          targetKeys.add(key);
+        }
+      }
+    }
+
+    const cancelledTaskKeys: string[] = [];
+    for (const key of targetKeys) {
+      const controller = exportPrepAbortControllers.get(key);
+      const task = exportPrepTasks.get(key);
+      const wasActive = Boolean(controller) || activeExportPromises.has(key) || task?.status === 'pending';
+      if (controller && !controller.signal.aborted) {
+        controller.abort();
+      }
+      if (wasActive || task) {
+        setExportPrepTask(key, {
+          status: 'cancelled',
+          message: 'Exportação cancelada pelo usuário.',
+          updatedAt: Date.now(),
+        });
+        cancelledTaskKeys.push(key);
+      }
+      activeExportPromises.delete(key);
+      exportPrepAbortControllers.delete(key);
+    }
+
+    const stoppedInFlightRender = cancelInFlightClipRender(clip.id);
+    res.json({
+      cancelled: cancelledTaskKeys.length > 0 || stoppedInFlightRender,
+      cancelledTaskKeys,
+    });
   });
 
   app.get('/api/v1/clips/:id/export/status', (req, res) => {
@@ -7834,7 +7933,7 @@ async function bootstrap() {
     res.flushHeaders?.();
 
     const writeEvent = (payload: {
-      status: 'pending' | 'ready' | 'error';
+      status: 'pending' | 'ready' | 'error' | 'cancelled';
       message?: string;
       progressPct?: number;
       error?: string;
