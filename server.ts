@@ -445,7 +445,7 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: 1024 * 1024 * 1024, // 1 GB local limit
+    fileSize: 2 * 1024 * 1024 * 1024, // 2 GB local limit
   },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
@@ -543,7 +543,7 @@ const pipUpload = multer({
       cb(null, `pip-${Date.now()}${safeExt}`);
     },
   }),
-  limits: { fileSize: 1024 * 1024 * 1024 }, // 1 GB local limit
+  limits: { fileSize: 2 * 1024 * 1024 * 1024 }, // 2 GB local limit
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const isVideoMime = file.mimetype.startsWith('video/');
@@ -716,7 +716,7 @@ async function bootstrap() {
     upload.single('video')(req, res, async (uploadErr) => {
       if (uploadErr) {
         if ((uploadErr as { code?: string }).code === 'LIMIT_FILE_SIZE') {
-          res.status(413).json({ error: 'Tamanho de arquivo inválido (limite máximo de 1 GB).' });
+          res.status(413).json({ error: 'Tamanho de arquivo inválido (limite máximo de 2 GB).' });
           return;
         }
         res.status(400).json({ error: uploadErr.message || 'Erro no upload do vídeo.' });
@@ -842,9 +842,9 @@ async function bootstrap() {
     }
 
     const size = Number(sizeBytes) || 0;
-    if (size <= 0 || size > 1024 * 1024 * 1024) {
+    if (size <= 0 || size > 2 * 1024 * 1024 * 1024) {
       res.status(400).json({
-        error: 'Tamanho de arquivo inválido (limite máximo de 1 GB).',
+        error: 'Tamanho de arquivo inválido (limite máximo de 2 GB).',
       });
       return;
     }
@@ -886,10 +886,10 @@ async function bootstrap() {
         return;
       }
 
-      if (session.writtenBytes + req.body.length > 1024 * 1024 * 1024) {
+      if (session.writtenBytes + req.body.length > 2 * 1024 * 1024 * 1024) {
         chunkSessions.delete(uploadId);
         fs.unlink(session.absPath, () => undefined);
-        res.status(413).json({ error: 'Arquivo excede o limite máximo de 1 GB.' });
+        res.status(413).json({ error: 'Arquivo excede o limite máximo de 2 GB.' });
         return;
       }
 
@@ -1387,9 +1387,9 @@ async function bootstrap() {
     }
 
     const size = Number(sizeBytes) || 0;
-    if (size <= 0 || size > 1024 * 1024 * 1024) {
+    if (size <= 0 || size > 2 * 1024 * 1024 * 1024) {
       res.status(400).json({
-        error: 'Tamanho de arquivo inválido para PiP (limite máximo de 1 GB).',
+        error: 'Tamanho de arquivo inválido para PiP (limite máximo de 2 GB).',
       });
       return;
     }
@@ -1432,10 +1432,10 @@ async function bootstrap() {
         return;
       }
 
-      if (session.writtenBytes + req.body.length > 1024 * 1024 * 1024) {
+      if (session.writtenBytes + req.body.length > 2 * 1024 * 1024 * 1024) {
         pipChunkSessions.delete(uploadId);
         fs.unlink(session.absPath, () => undefined);
-        res.status(413).json({ error: 'Vídeo PiP excede o limite máximo de 1 GB.' });
+        res.status(413).json({ error: 'Vídeo PiP excede o limite máximo de 2 GB.' });
         return;
       }
 
@@ -1494,7 +1494,7 @@ async function bootstrap() {
       if (uploadErr) {
         if ((uploadErr as { code?: string }).code === 'LIMIT_FILE_SIZE') {
           res.status(413).json({
-            error: 'Tamanho de arquivo inválido para PiP (limite máximo de 1 GB).',
+            error: 'Tamanho de arquivo inválido para PiP (limite máximo de 2 GB).',
           });
           return;
         }

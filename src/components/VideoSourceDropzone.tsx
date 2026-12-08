@@ -256,7 +256,7 @@ export function VideoSourceDropzone({
           Cole o link de um vídeo ou envie um arquivo
         </h2>
         <p className="text-xs text-zinc-400">
-          Links diretos (.mp4, .mov, .webm, Google Drive/Dropbox público) ou upload local de até 1 GB. Links do YouTube/TikTok/Instagram exigem execução local com yt-dlp.
+          Links diretos (.mp4, .mov, .webm, Google Drive/Dropbox público) ou upload local de até 2 GB. Links do YouTube/TikTok/Instagram exigem execução local com yt-dlp.
         </p>
       </div>
 

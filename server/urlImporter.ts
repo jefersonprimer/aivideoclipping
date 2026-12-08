@@ -8,7 +8,7 @@ import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
 const SOCIAL_HOST_PATTERNS = [
@@ -255,7 +255,7 @@ export async function downloadVideoFromUrl(
   const contentLength = Number(response.headers.get('content-length') || 0);
   if (contentLength > MAX_DOWNLOAD_BYTES) {
     await response.body?.cancel();
-    throw new Error('O vídeo ultrapassa o limite máximo de 1 GB.');
+    throw new Error('O vídeo ultrapassa o limite máximo de 2 GB.');
   }
 
   if (contentType.includes('text/html')) {
@@ -296,7 +296,7 @@ export async function downloadVideoFromUrl(
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > MAX_DOWNLOAD_BYTES) {
-        throw new Error('O vídeo ultrapassa o limite máximo de 1 GB.');
+        throw new Error('O vídeo ultrapassa o limite máximo de 2 GB.');
       }
       await new Promise<void>((resolve, reject) => {
         if (!fileStream.write(buf)) {
