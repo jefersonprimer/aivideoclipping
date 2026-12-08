@@ -105,7 +105,7 @@ export type SfxLibraryClientItem = SfxLibraryItem & { url: string };
 
 const responseCache = new Map<string, { expiresAt: number; value: unknown }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
-const MAX_CONCURRENT_REQUESTS = 4;
+const MAX_CONCURRENT_REQUESTS = 3;
 let activeRequestCount = 0;
 const requestWaiters: Array<() => void> = [];
 let rateLimitCooldownUntil = 0;
@@ -115,11 +115,11 @@ function parseRetryAfterMs(res: Response): number | null {
   if (!header) return null;
   const seconds = Number(header);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(45000, Math.max(500, seconds * 1000));
+    return Math.min(65000, Math.max(500, seconds * 1000));
   }
   const dateMs = Date.parse(header);
   if (Number.isFinite(dateMs)) {
-    return Math.min(45000, Math.max(500, dateMs - Date.now()));
+    return Math.min(65000, Math.max(500, dateMs - Date.now()));
   }
   return null;
 }
@@ -178,7 +178,13 @@ function releaseRequestSlot(): void {
 async function fetchWithRetry(
   url: string,
   init?: RequestInit,
-  maxRetries = 5
+  maxRetries = 5,
+  onRetry?: (info: {
+    attempt: number;
+    maxRetries: number;
+    waitMs: number;
+    status: number;
+  }) => void
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const retryable503 = method === 'GET' || method === 'HEAD';
@@ -192,7 +198,9 @@ async function fetchWithRetry(
       }
       const cooldownRemaining = rateLimitCooldownUntil - Date.now();
       if (cooldownRemaining > 0) {
-        await sleepMs(Math.min(30000, cooldownRemaining), signal);
+        const staggered =
+          Math.min(65000, cooldownRemaining) + Math.floor(Math.random() * 250);
+        await sleepMs(staggered, signal);
       }
 
       const res = await fetch(url, init);
@@ -205,8 +213,8 @@ async function fetchWithRetry(
 
       const retryAfter = parseRetryAfterMs(res);
       const backoff =
-        Math.min(20000, 1200 * Math.pow(2, attempt)) +
-        Math.floor(Math.random() * 400);
+        Math.min(25000, 1500 * Math.pow(2, attempt)) +
+        Math.floor(Math.random() * 500);
       const waitMs = retryAfter ?? backoff;
       if (res.status === 429) {
         rateLimitCooldownUntil = Math.max(
@@ -214,6 +222,7 @@ async function fetchWithRetry(
           Date.now() + waitMs
         );
       }
+      onRetry?.({ attempt, maxRetries, waitMs, status: res.status });
       await res.body?.cancel().catch(() => undefined);
       await sleepMs(waitMs, signal);
     }
@@ -464,11 +473,15 @@ export const api = {
       };
     },
     batchExportClips: async (projectId: string, clipIds?: string[]): Promise<void> => {
-      const res = await fetch(`/api/v1/projects/${projectId}/clips/batch-export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clipIds }),
-      });
+      const res = await fetchWithRetry(
+        `/api/v1/projects/${projectId}/clips/batch-export`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clipIds }),
+        },
+        7
+      );
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errData.error || `Erro ao exportar pacote ZIP (${res.status})`);
@@ -857,7 +870,7 @@ export const api = {
   },
 
   settings: {
-    get: () => dedupedGet<{ settings: AppSettings }>('/api/v1/settings', 10 * 1000),
+    get: () => dedupedGet<{ settings: AppSettings }>('/api/v1/settings', 60 * 1000),
     update: (payload: Partial<AppSettings>) => {
       invalidateCachePrefix('/api/v1/settings');
       return request<{ settings: AppSettings }>('/api/v1/settings', {
@@ -1782,6 +1795,9 @@ async function extractResponseErrorMessage(
       return text;
     }
   }
+  if (res.status === 429) {
+    return 'Muitas requisições em sequência no servidor (HTTP 429). Aguarde cerca de 1 minuto e tente exportar novamente.';
+  }
   return fallback;
 }
 
@@ -1957,7 +1973,16 @@ async function prepareClipExportAndWait(
         forceRender: options?.forceRender ? true : undefined,
       }),
     },
-    5
+    8,
+    ({ waitMs, status }) => {
+      if (status === 429) {
+        const secs = Math.max(1, Math.ceil(waitMs / 1000));
+        options?.onProgress?.({
+          message: `Limite temporário do servidor (429). Tentando novamente em ${secs}s...`,
+          progressPct: 12,
+        });
+      }
+    }
   );
 
   if (signal?.aborted) {
@@ -2053,6 +2078,7 @@ async function prepareClipExportAndWait(
 
     const qs = taskKey ? `?taskKey=${encodeURIComponent(taskKey)}` : '';
     let statusRes: Response;
+    await acquireRequestSlot();
     try {
       statusRes = await fetch(
         `/api/v1/clips/${encodeURIComponent(clipId)}/export/status${qs}`,
@@ -2064,6 +2090,8 @@ async function prepareClipExportAndWait(
       }
       await sleepMs(4000, signal);
       continue;
+    } finally {
+      releaseRequestSlot();
     }
 
     if (
@@ -2411,9 +2439,11 @@ export function getMediaLibraryAssetUrl(
 }
 
 export const mediaLibraryApi = {
-  list: (projectId: string) =>
-    request<{ items: MediaLibraryItem[] }>(
-      `/api/v1/projects/${projectId}/media-library`
+  list: (projectId: string, force = false) =>
+    dedupedGet<{ items: MediaLibraryItem[] }>(
+      `/api/v1/projects/${projectId}/media-library`,
+      15000,
+      force
     ),
   upload: async (
     projectId: string,
@@ -2467,12 +2497,15 @@ export const mediaLibraryApi = {
         body: JSON.stringify({ uploadId }),
       }
     );
+    invalidateCachePrefix(`/api/v1/projects/${projectId}/media-library`);
     if (onProgress) onProgress(100);
     return result;
   },
-  delete: (projectId: string, itemId: string) =>
-    request<{ deleted: boolean }>(
+  delete: (projectId: string, itemId: string) => {
+    invalidateCachePrefix(`/api/v1/projects/${projectId}/media-library`);
+    return request<{ deleted: boolean }>(
       `/api/v1/projects/${projectId}/media-library/${itemId}`,
       { method: 'DELETE' }
-    ),
+    );
+  },
 };

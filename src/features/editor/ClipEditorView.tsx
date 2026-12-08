@@ -1287,7 +1287,7 @@ export function ClipEditorView({
           }
         })
         .catch(() => undefined);
-    }, 380);
+    }, 650);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);

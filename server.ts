@@ -1135,9 +1135,24 @@ async function bootstrap() {
         filmstripTasks.set(filePrefix, task);
       }
       const filenames = await task;
-      const frames = filenames.map(
-        (name) => `/api/v1/thumbnails/${media.projectId}/${name}`
+      const thumbDir = storage.getFilePath(path.join('thumbnails', media.projectId));
+      const wantUrls = req.query.format === 'urls';
+      const frames = await Promise.all(
+        filenames.map(async (name) => {
+          if (!wantUrls) {
+            try {
+              const buf = await fs.promises.readFile(path.join(thumbDir, name));
+              if (buf.length > 0 && buf.length <= 128 * 1024) {
+                return `data:image/jpeg;base64,${buf.toString('base64')}`;
+              }
+            } catch {
+              // Fall back to URL if file read fails
+            }
+          }
+          return `/api/v1/thumbnails/${media.projectId}/${name}`;
+        })
       );
+      res.setHeader('Cache-Control', 'private, max-age=300');
       res.json({ frames });
     } catch {
       res.json({ frames: [] });
