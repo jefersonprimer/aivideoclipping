@@ -35,6 +35,7 @@ import {
   clipHasTimelineMedia,
   probeMediaLibraryAsset,
 } from './timelineMedia.ts';
+import { isPipSwapActive } from '../src/lib/pipSwapLayout.ts';
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || '/usr/bin/ffmpeg';
@@ -1473,6 +1474,65 @@ async function resolveEffectiveClipMainMedia(
   };
 }
 
+function resolveClipPipTimelinePassPlan(
+  clip: Clip,
+  pipVideoPath?: string,
+  pipOverlayCacheDir?: string
+) {
+  const validBefore = (clip.mediaSequence?.before ?? []).some((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const validAfter = (clip.mediaSequence?.after ?? []).some((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const hasSequence = validBefore || validAfter;
+  const hasOverlayMedia = (clip.mediaOverlays ?? []).some((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  const hasAudioOverlaysOrMuteZones = Boolean(
+    (clip.audioOverlays ?? []).some((item) => storage.fileExists(item.relativePath)) ||
+      (clip.audioMuteZones?.length ?? 0) > 0
+  );
+  const pipActiveNonSwap = Boolean(
+    clip.pipOverlay?.enabled &&
+      pipVideoPath &&
+      fs.existsSync(pipVideoPath) &&
+      !isPipSwapActive(clip.pipOverlay)
+  );
+  const pipAboveOverlays = Boolean(
+    pipActiveNonSwap && clip.pipOverlay?.layerOrder !== 'below_overlays'
+  );
+
+  // Case A: no sequence -> bake overlays before PiP in Pass 1 so PiP stays above chat/overlays
+  const bakeOverlaysInPass1 = Boolean(!hasSequence && pipAboveOverlays && hasOverlayMedia);
+  // Case B: has sequence -> defer PiP to Pass 2 so PiP composites after sequence + overlays
+  const deferPipToPass2 = Boolean(hasSequence && pipAboveOverlays && hasOverlayMedia);
+
+  const needsPass2 =
+    hasSequence ||
+    hasAudioOverlaysOrMuteZones ||
+    deferPipToPass2 ||
+    (hasOverlayMedia && !bakeOverlaysInPass1);
+
+  return {
+    prePipMediaOverlays: bakeOverlaysInPass1 ? clip.mediaOverlays : undefined,
+    skipPipOverlay: deferPipToPass2,
+    needsPass2,
+    skipMediaOverlaysInPass2: bakeOverlaysInPass1,
+    deferredPip:
+      deferPipToPass2 && clip.pipOverlay && pipVideoPath
+        ? {
+            pip: clip.pipOverlay,
+            pipVideoAbsPath: pipVideoPath,
+            cacheDir: pipOverlayCacheDir,
+            srcWidth: clip.pipOverlay.srcWidth,
+            srcHeight: clip.pipOverlay.srcHeight,
+            hasAudio: clip.pipOverlay.hasAudio,
+          }
+        : undefined,
+  };
+}
+
 export type RenderProgressCallback = (progressPct: number, message?: string) => void;
 
 const inFlightClipRenders = new Map<
@@ -2020,6 +2080,11 @@ export async function renderClipAsset(
         ? storage.getFilePath(clip.pipOverlay.videoRelativePath)
         : undefined;
     const pipOverlayCacheDir = storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache'));
+    const pipTimelinePlan = resolveClipPipTimelinePassPlan(
+      clip,
+      pipVideoPath,
+      pipOverlayCacheDir
+    );
 
     await renderClipVideo({
       originalPath,
@@ -2063,24 +2128,28 @@ export async function renderClipAsset(
       mainBackground: clip.mainBackground,
       pipVideoPath,
       pipOverlayCacheDir,
+      projectId: clip.projectId,
+      prePipMediaOverlays: pipTimelinePlan.prePipMediaOverlays,
+      skipPipOverlay: pipTimelinePlan.skipPipOverlay,
       srcFps: media.fps,
       transcriptSegments: activeTranscript?.segments ?? renderSegments,
       signal: internalController.signal,
       onProgress: (ratio) => {
-        const hasTimeline = clipHasTimelineMedia(clip);
-        const ceiling = hasTimeline ? 80 : 94;
+        const ceiling = pipTimelinePlan.needsPass2 ? 80 : 94;
         const pct = Math.round(20 + Math.max(0, Math.min(1, ratio)) * (ceiling - 20));
         emitProgress(pct, `Renderizando vídeo (${Math.round(ratio * 100)}%)...`);
       },
     });
 
     let finalDurationSec = scRemap.editedDuration;
-    if (clipHasTimelineMedia(clip)) {
+    if (pipTimelinePlan.needsPass2) {
       emitProgress(80, 'Aplicando camadas da timeline...');
       await applyTimelineMediaComposition({
         clip,
         mainClipAbsPath: clipAbsPath,
         outClipAbsPath: clipAbsPath,
+        skipMediaOverlays: pipTimelinePlan.skipMediaOverlaysInPass2,
+        deferredPip: pipTimelinePlan.deferredPip,
         signal: internalController.signal,
         onProgress: (ratio) => {
           const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);
@@ -2388,6 +2457,11 @@ export async function renderLocalizedClipVariant(params: {
       ? storage.getFilePath(clip.pipOverlay.videoRelativePath)
       : undefined;
   const pipOverlayCacheDir = storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache'));
+  const pipTimelinePlan = resolveClipPipTimelinePassPlan(
+    clip,
+    pipVideoPath,
+    pipOverlayCacheDir
+  );
 
   try {
     await renderClipVideo({
@@ -2434,23 +2508,27 @@ export async function renderLocalizedClipVariant(params: {
       mainBackground: clip.mainBackground,
       pipVideoPath,
       pipOverlayCacheDir,
+      projectId: clip.projectId,
+      prePipMediaOverlays: pipTimelinePlan.prePipMediaOverlays,
+      skipPipOverlay: pipTimelinePlan.skipPipOverlay,
       srcFps: media.fps,
       transcriptSegments: transcript?.segments ?? renderSegments,
       signal,
       onProgress: (ratio) => {
-        const hasTimeline = clipHasTimelineMedia(clip);
-        const ceiling = hasTimeline ? 80 : 94;
+        const ceiling = pipTimelinePlan.needsPass2 ? 80 : 94;
         const pct = Math.round(20 + Math.max(0, Math.min(1, ratio)) * (ceiling - 20));
         onProgress?.(pct, `Renderizando versão localizada (${Math.round(ratio * 100)}%)...`);
       },
     });
 
-    if (clipHasTimelineMedia(clip)) {
+    if (pipTimelinePlan.needsPass2) {
       onProgress?.(80, 'Aplicando camadas da timeline...');
       await applyTimelineMediaComposition({
         clip,
         mainClipAbsPath: outAbsPath,
         outClipAbsPath: outAbsPath,
+        skipMediaOverlays: pipTimelinePlan.skipMediaOverlaysInPass2,
+        deferredPip: pipTimelinePlan.deferredPip,
         signal,
         onProgress: (ratio) => {
           const pct = Math.round(80 + Math.max(0, Math.min(1, ratio)) * 15);

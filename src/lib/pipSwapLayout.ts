@@ -163,13 +163,15 @@ export function resolvePipPlaybackTimeSec(params: {
 
 export function buildPipVisibilityEnableExpr(
   pip: PipOverlayConfig | null | undefined,
-  clipDurationSec?: number
+  clipDurationSec?: number,
+  offsetSec: number = 0
 ): string | undefined {
   if (!pip?.visibilityWindowEnabled) return undefined;
   const windows = sanitizePipVisibilityWindows(pip.visibilityWindows, clipDurationSec);
   if (windows.length === 0) return '0';
+  const offset = Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0;
   return windows
-    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`)
+    .map((w) => `between(t,${(w.startSec + offset).toFixed(3)},${(w.endSec + offset).toFixed(3)})`)
     .join('+');
 }
 

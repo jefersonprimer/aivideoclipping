@@ -31,12 +31,16 @@ import {
   probeVideo,
   renderClipVideo,
 } from '../ffmpeg.ts';
+import { sanitizePipOverlayPatch } from '../pipOverlay.ts';
 import { storage } from '../storage.ts';
+import { applyTimelineMediaComposition } from '../timelineMedia.ts';
 import type {
+  Clip,
   DynamicLayoutAnimationConfig,
   PipOverlayConfig,
   SmartLayoutConfig,
   SplitScreenConfig,
+  TimelineMediaOverlayItem,
   TranscriptSegment,
 } from '../types.ts';
 
@@ -1902,6 +1906,334 @@ test('execFfmpegWithProgress and renderClipVideo abort mid-encode via AbortSigna
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test('pipOverlay layerOrder (above_overlays vs below_overlays): bouncing PiP stays above chat/media overlays in renderClipVideo and deferredPip sequence', async () => {
+  // 1. Unit check: sanitizePipOverlayPatch defaults to above_overlays and preserves below_overlays
+  const defaulted = sanitizePipOverlayPatch({ enabled: true });
+  assert.equal(defaulted.layerOrder, 'above_overlays');
+  const setBelow = sanitizePipOverlayPatch({ layerOrder: 'below_overlays' }, defaulted);
+  assert.equal(setBelow.layerOrder, 'below_overlays');
+  const setAbove = sanitizePipOverlayPatch({ layerOrder: 'above_overlays' }, setBelow);
+  assert.equal(setAbove.layerOrder, 'above_overlays');
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pip-layer-order-e2e-'));
+  const projId = `test-pip-layer-${Date.now()}`;
+  const relChatPng = `media_library/${projId}/chat.png`;
+  const relIntroMp4 = `media_library/${projId}/intro.mp4`;
+
+  try {
+    const mainPath = path.join(tmpDir, 'main_blue.mp4');
+    const pipPath = path.join(tmpDir, 'pip_amber.mp4');
+    const chatPngTmp = path.join(tmpDir, 'chat_green.png');
+    const introMp4Tmp = path.join(tmpDir, 'intro_purple.mp4');
+
+    // Main = blue (#2563EB), PiP = amber (#F59E0B), Chat overlay = green (#22C55E), Intro = purple (#A855F7)
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x2563EB:s=640x360:d=4.0:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', mainPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xF59E0B:s=320x320:d=4.0:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=4.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', pipPath,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x22C55E:s=320x320:d=1',
+      '-frames:v', '1',
+      chatPngTmp,
+    ]);
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xA855F7:s=640x360:d=2.0:r=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=330:duration=2.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest', introMp4Tmp,
+    ]);
+
+    await storage.saveBuffer(relChatPng, await fs.promises.readFile(chatPngTmp));
+    await storage.saveBuffer(relIntroMp4, await fs.promises.readFile(introMp4Tmp));
+
+    const bouncePip: PipOverlayConfig = {
+      ...defaulted,
+      enabled: true,
+      videoRelativePath: pipPath,
+      srcWidth: 320,
+      srcHeight: 320,
+      x: 0.58,
+      y: 0.08,
+      width: 0.36,
+      aspectRatio: '1:1',
+      borderRadius: 0,
+      borderWidth: 0,
+      opacity: 1,
+      loopVideo: true,
+      muted: false,
+      volume: 0.5,
+      animationEnabled: true,
+      animationMode: 'vertical_bounce',
+      cycleDurationSec: 4,
+      topY: 0.08,
+      bottomY: 0.65,
+      layerOrder: 'above_overlays',
+    };
+
+    const makeOverlay = (startSec: number, endSec: number): TimelineMediaOverlayItem => ({
+      id: 'chat-ov-1',
+      kind: 'image',
+      relativePath: relChatPng,
+      originalFilename: 'chat.png',
+      startSec,
+      endSec,
+      mode: 'overlay',
+      fitMode: 'cover',
+      x: 0.55,
+      y: 0.25,
+      width: 0.4,
+      aspectRatio: '1:1',
+      borderRadius: 0,
+      opacity: 1,
+      muted: true,
+      volume: 0.8,
+      loopVideo: true,
+      srcWidth: 320,
+      srcHeight: 320,
+    });
+
+    // Case A1: above_overlays -> prePipMediaOverlays baked BEFORE bouncing PiP in renderClipVideo
+    const outAbove = path.join(tmpDir, 'out_above.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: outAbove,
+      startTime: 0,
+      endTime: 4.0,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      projectId: projId,
+      prePipMediaOverlays: [makeOverlay(0, 4.0)],
+      pipOverlay: bouncePip,
+      pipVideoPath: pipPath,
+      pipSrcWidth: 320,
+      pipSrcHeight: 320,
+      pipHasAudio: true,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_a'),
+    });
+
+    const probeAbove = await probeVideo(outAbove);
+    assert.equal(probeAbove.width, 1080);
+    assert.equal(probeAbove.height, 1920);
+    assert.equal(probeAbove.hasAudio, true);
+
+    // At t=0.1s: PiP is near topY (y ~ 154..542); (780, 750) is inside chat overlay ONLY -> green
+    const rgbAboveTop = await sampleFrameRgbAtTime(outAbove, 0.1, 1080, 1920);
+    const chatOnlyAtTop = getRgbAt(rgbAboveTop, 1080, 780, 750);
+    assert.ok(
+      chatOnlyAtTop[1] > chatOnlyAtTop[0] + 60,
+      `Expected green chat overlay at (780,750) when PiP is at top, got RGB=${chatOnlyAtTop}`
+    );
+
+    // At t=1.0s: PiP is at mid bounce (y ~ 700..1088); (780, 800) overlaps chat (480..912) -> MUST be amber PiP on top!
+    const rgbAboveMid = await sampleFrameRgbAtTime(outAbove, 1.0, 1080, 1920);
+    const overlapAbove = getRgbAt(rgbAboveMid, 1080, 780, 800);
+    assert.ok(
+      overlapAbove[0] > overlapAbove[1] + 40 && overlapAbove[0] > overlapAbove[2] + 80,
+      `Expected amber PiP on top of chat overlay at t=1.0s (780,800), got RGB=${overlapAbove}`
+    );
+
+    // Case A2: below_overlays -> PiP baked in Pass 1, chat overlay composited in Pass 2 on top
+    const pass1Below = path.join(tmpDir, 'pass1_below.mp4');
+    const outBelow = path.join(tmpDir, 'out_below.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: pass1Below,
+      startTime: 0,
+      endTime: 4.0,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      projectId: projId,
+      pipOverlay: { ...bouncePip, layerOrder: 'below_overlays' },
+      pipVideoPath: pipPath,
+      pipSrcWidth: 320,
+      pipSrcHeight: 320,
+      pipHasAudio: true,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_b'),
+    });
+    const baseTestSubtitleStyle = {
+      enabled: false,
+      presetId: 'minimal-clean' as const,
+      fontFamily: 'DejaVu Sans',
+      fontSize: 48,
+      primaryColor: '#FFFFFF',
+      highlightColor: '#FACC15',
+      outlineColor: '#000000',
+      backgroundBox: false,
+      backgroundColor: '#000000',
+      position: 'bottom' as const,
+      wordHighlight: false,
+      uppercase: false,
+    };
+    const nowIso = new Date().toISOString();
+    const belowClip: Clip = {
+      id: 'clip-below',
+      projectId: projId,
+      mediaId: 'media-test',
+      title: 'Below test',
+      reason: 'test',
+      score: 90,
+      startTime: 0,
+      endTime: 4.0,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleStyle: baseTestSubtitleStyle,
+      renderStatus: 'rendering',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      mediaOverlays: [makeOverlay(0, 4.0)],
+      pipOverlay: { ...bouncePip, layerOrder: 'below_overlays' },
+    };
+    await applyTimelineMediaComposition({
+      clip: belowClip,
+      mainClipAbsPath: pass1Below,
+      outClipAbsPath: outBelow,
+    });
+
+    const rgbBelowMid = await sampleFrameRgbAtTime(outBelow, 1.0, 1080, 1920);
+    const overlapBelow = getRgbAt(rgbBelowMid, 1080, 780, 800);
+    const pipExposedBelow = getRgbAt(rgbBelowMid, 1080, 780, 980);
+    assert.ok(
+      overlapBelow[1] > overlapBelow[0] + 60,
+      `Expected green chat overlay on top of PiP when layerOrder=below_overlays, got RGB=${overlapBelow}`
+    );
+    assert.ok(
+      pipExposedBelow[0] > pipExposedBelow[1] + 40,
+      `Expected amber PiP visible below chat overlay at (780,980), got RGB=${pipExposedBelow}`
+    );
+
+    // Case B: mediaSequence.before (2s) + mediaOverlays + deferredPip (above_overlays, bouncing)
+    const pass1Seq = path.join(tmpDir, 'pass1_seq.mp4');
+    const outSeq = path.join(tmpDir, 'out_seq.mp4');
+    await renderClipVideo({
+      originalPath: mainPath,
+      outClipPath: pass1Seq,
+      startTime: 0,
+      endTime: 3.0,
+      srcWidth: 640,
+      srcHeight: 360,
+      hasAudio: true,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleEnabled: false,
+      projectId: projId,
+      skipPipOverlay: true,
+      pipOverlay: bouncePip,
+      pipVideoPath: pipPath,
+      pipSrcWidth: 320,
+      pipSrcHeight: 320,
+      pipHasAudio: true,
+      pipOverlayCacheDir: path.join(tmpDir, 'cache_seq1'),
+    });
+    const seqClip: Clip = {
+      id: 'clip-seq',
+      projectId: projId,
+      mediaId: 'media-test',
+      title: 'Seq deferred PiP test',
+      reason: 'test',
+      score: 90,
+      startTime: 0,
+      endTime: 3.0,
+      aspectRatio: '9:16',
+      framingMode: 'center',
+      cropOffsetX: 0.5,
+      subtitleStyle: baseTestSubtitleStyle,
+      renderStatus: 'rendering',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      mediaSequence: {
+        before: [
+          {
+            id: 'seq-b1',
+            kind: 'video',
+            relativePath: relIntroMp4,
+            originalFilename: 'intro.mp4',
+            durationSec: 2.0,
+            fitMode: 'cover',
+            muted: false,
+            volume: 1,
+            srcWidth: 640,
+            srcHeight: 360,
+            hasAudio: true,
+          },
+        ],
+        after: [],
+      },
+      mediaOverlays: [makeOverlay(2.0, 5.0)],
+      pipOverlay: bouncePip,
+    };
+    await applyTimelineMediaComposition({
+      clip: seqClip,
+      mainClipAbsPath: pass1Seq,
+      outClipAbsPath: outSeq,
+      deferredPip: {
+        pip: bouncePip,
+        pipVideoAbsPath: pipPath,
+        cacheDir: path.join(tmpDir, 'cache_seq2'),
+        srcWidth: 320,
+        srcHeight: 320,
+        hasAudio: true,
+      },
+    });
+
+    const probeSeq = await probeVideo(outSeq);
+    assert.equal(probeSeq.width, 1080);
+    assert.equal(probeSeq.height, 1920);
+    assert.equal(probeSeq.hasAudio, true);
+    assert.ok(Math.abs(probeSeq.durationSec - 5.0) < 0.4);
+
+    // During intro (t=0.8s): purple intro fills screen, no PiP or chat overlay
+    const rgbIntro = await sampleFrameRgbAtTime(outSeq, 0.8, 1080, 1920);
+    const introOverlapSpot = getRgbAt(rgbIntro, 1080, 780, 800);
+    assert.ok(
+      introOverlapSpot[2] > introOverlapSpot[1] + 80 && introOverlapSpot[0] > introOverlapSpot[1] + 40,
+      `Expected purple intro without PiP at t=0.8s, got RGB=${introOverlapSpot}`
+    );
+
+    // During main clip (t=3.0s -> 1.0s after 2.0s intro): PiP bounced to mid (y ~ 700..1088) ON TOP of chat overlay
+    const rgbMain = await sampleFrameRgbAtTime(outSeq, 3.0, 1080, 1920);
+    const seqChatAbovePip = getRgbAt(rgbMain, 1080, 780, 560);
+    const seqPipOverChat = getRgbAt(rgbMain, 1080, 780, 800);
+    assert.ok(
+      seqChatAbovePip[1] > seqChatAbovePip[0] + 60,
+      `Expected green chat overlay exposed above PiP at t=3.0s (780,560), got RGB=${seqChatAbovePip}`
+    );
+    assert.ok(
+      seqPipOverChat[0] > seqPipOverChat[1] + 40 && seqPipOverChat[0] > seqPipOverChat[2] + 80,
+      `Expected amber deferred bouncing PiP on top of chat overlay at t=3.0s (780,800), got RGB=${seqPipOverChat}`
+    );
+  } finally {
+    storage.deleteFile(relChatPng);
+    storage.deleteFile(relIntroMp4);
+    await fs.promises.rm(path.dirname(storage.getFilePath(relChatPng)), { recursive: true, force: true }).catch(() => undefined);
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 
 
 

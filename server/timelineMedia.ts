@@ -3,8 +3,13 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
+import {
+  buildPipVisibilityEnableExpr,
+  sanitizePipVisibilityWindows,
+} from '../src/lib/pipSwapLayout.ts';
 import { computeEvenCropPixels, sanitizeMediaCropRect } from './cropUtils.ts';
 import {
+  buildFfmpegPipOverlayPlan,
   ensurePipOverlayPngAssets,
   resolvePipRenderPixels,
   sanitizeBorderImageTransform,
@@ -16,6 +21,7 @@ import type {
   MediaCropRect,
   MediaLibraryKind,
   PipOverlayAspectRatio,
+  PipOverlayConfig,
   TimelineAudioMuteZone,
   TimelineAudioOverlayItem,
   TimelineLayerFramingMode,
@@ -956,10 +962,297 @@ export function clipHasTimelineMedia(clip: Clip): boolean {
   return overlays > 0 || audios > 0 || before > 0 || after > 0 || muteZones > 0;
 }
 
+export interface FfmpegMediaOverlaysPlan {
+  applied: boolean;
+  inputArgs: string[];
+  inputCount: number;
+  filterChain: string[];
+  outLabel: string;
+  extraAudioFilterChain: string[];
+  extraAudioLabels: string[];
+}
+
+export async function buildFfmpegMediaOverlaysPlan(params: {
+  overlayItems: TimelineMediaOverlayItem[];
+  projectId: string;
+  cacheDir?: string;
+  inVideoLabel: string;
+  outVideoLabel: string;
+  outW: number;
+  outH: number;
+  fps: number;
+  totalDur: number;
+  firstInputIndex: number;
+  labelPrefix?: string;
+}): Promise<FfmpegMediaOverlaysPlan> {
+  const validItems = (params.overlayItems ?? []).filter((item) =>
+    storage.fileExists(item.relativePath)
+  );
+  if (validItems.length === 0) {
+    return {
+      applied: false,
+      inputArgs: [],
+      inputCount: 0,
+      filterChain: [],
+      outLabel: params.inVideoLabel,
+      extraAudioFilterChain: [],
+      extraAudioLabels: [],
+    };
+  }
+
+  const {
+    projectId,
+    inVideoLabel,
+    outVideoLabel,
+    outW,
+    outH,
+    fps,
+    totalDur,
+    firstInputIndex,
+    labelPrefix = 'ov',
+  } = params;
+
+  const cacheDir =
+    params.cacheDir ??
+    storage.getFilePath(path.join('media_library', projectId || '_shared', '.cache'));
+
+  const inputArgs: string[] = [];
+  const filterChain: string[] = [];
+  const extraAudioFilterChain: string[] = [];
+  const extraAudioLabels: string[] = [];
+  let nextInputIdx = firstInputIndex;
+  let currentVLabel = inVideoLabel;
+
+  for (let i = 0; i < validItems.length; i++) {
+    const ov = validItems[i];
+    const start = clamp(ov.startSec, 0, Math.max(0.1, totalDur - 0.3), 0);
+    const end = clamp(ov.endSec, start + 0.3, totalDur, Math.min(totalDur, start + 3));
+    const dur = Math.max(0.3, end - start);
+    const abs = storage.getFilePath(ov.relativePath);
+    const probe = await probeMediaLibraryAsset(abs, ov.kind).catch(() => ({
+      width: ov.srcWidth,
+      height: ov.srcHeight,
+      durationSec: ov.durationSec,
+      hasAudio: Boolean(ov.hasAudio),
+    }));
+
+    const ovIdx = nextInputIdx++;
+    if (ov.kind === 'image') {
+      inputArgs.push('-i', abs);
+    } else {
+      let effectiveOvAbs = abs;
+      const srcDur = probe.durationSec ?? ov.durationSec ?? dur;
+      const rawSrcStart = typeof ov.sourceStartSec === 'number' ? Math.max(0, ov.sourceStartSec) : 0;
+      const rawSrcEnd =
+        typeof ov.sourceEndSec === 'number' && ov.sourceEndSec > rawSrcStart + 0.15
+          ? Math.min(srcDur, ov.sourceEndSec)
+          : srcDur;
+      const needsSubSlice = rawSrcStart > 0.05 || rawSrcEnd < srcDur - 0.15;
+      if (needsSubSlice) {
+        const subSpan = Math.max(0.3, rawSrcEnd - rawSrcStart);
+        await fs.promises.mkdir(cacheDir, { recursive: true });
+        const hash = crypto
+          .createHash('sha1')
+          .update(`${abs}|${rawSrcStart.toFixed(2)}|${subSpan.toFixed(2)}`)
+          .digest('hex')
+          .slice(0, 14);
+        const slicePath = path.join(cacheDir, `ov-slice-${hash}.mp4`);
+        const cachedOk =
+          fs.existsSync(slicePath) &&
+          (await fs.promises.stat(slicePath).then((s) => s.size > 512).catch(() => false));
+        if (!cachedOk) {
+          const tmpSlice = `${slicePath}.tmp.mp4`;
+          const sliceArgs = [
+            '-y',
+            '-ss',
+            rawSrcStart.toFixed(3),
+            '-t',
+            subSpan.toFixed(3),
+            '-i',
+            abs,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '20',
+            '-pix_fmt',
+            'yuv420p',
+            ...(probe.hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
+            tmpSlice,
+          ];
+          await execFileAsync(FFMPEG_PATH, sliceArgs, { maxBuffer: 20 * 1024 * 1024 });
+          await fs.promises.rename(tmpSlice, slicePath);
+        }
+        effectiveOvAbs = slicePath;
+      }
+      if (ov.loopVideo !== false) {
+        inputArgs.push('-stream_loop', '-1');
+      }
+      inputArgs.push('-t', dur.toFixed(3), '-i', effectiveOvAbs);
+    }
+
+    const isLast = i === validItems.length - 1;
+    const nextVLabel = isLast ? outVideoLabel : `[v_${labelPrefix}_${i}]`;
+    const rawOvW = probe.width ?? ov.srcWidth;
+    const rawOvH = probe.height ?? ov.srcHeight;
+    const ovCropPrefix = buildTimelineAssetCropFilterPrefix(ov.crop, rawOvW, rawOvH);
+    const effOvW = rawOvW && ov.crop ? Math.max(16, Math.round(rawOvW * ov.crop.width)) : rawOvW;
+    const effOvH = rawOvH && ov.crop ? Math.max(16, Math.round(rawOvH * ov.crop.height)) : rawOvH;
+
+    const ovTrimPrefix =
+      ov.kind === 'image' ? '' : `trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,`;
+    const ovImageLoop =
+      ov.kind === 'image'
+        ? `,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
+        : '';
+
+    const ovFlipList = [ov.flipX ? 'hflip' : '', ov.flipY ? 'vflip' : ''].filter(Boolean);
+    const ovFlipPrefix = ovFlipList.length ? `${ovFlipList.join(',')},` : '';
+
+    if (ov.mode === 'fullscreen') {
+      const scaledLabel = `[${labelPrefix}_fs_${i}]`;
+      if (ov.fitMode === 'contain') {
+        filterChain.push(
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}split=2[${labelPrefix}_bg_${i}][${labelPrefix}_fg_${i}]`,
+          `[${labelPrefix}_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[${labelPrefix}_bgs_${i}]`,
+          `[${labelPrefix}_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[${labelPrefix}_fgs_${i}]`,
+          `[${labelPrefix}_bgs_${i}][${labelPrefix}_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+        );
+      } else {
+        const fsCoverCrop = buildCoverCropFilter(
+          outW,
+          outH,
+          ov.framingMode,
+          ov.cropOffsetX,
+          ov.cropOffsetY
+        );
+        filterChain.push(
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
+        );
+      }
+      filterChain.push(
+        `${currentVLabel}${scaledLabel}overlay=x=0:y=0:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
+      );
+    } else {
+      const dims = resolvePipRenderPixels({
+        pip: {
+          enabled: true,
+          x: ov.x,
+          y: ov.y,
+          width: clamp(ov.width, 0.14, 0.96, 0.36),
+          aspectRatio: ov.aspectRatio,
+          borderRadius: ov.borderRadius,
+          borderWidth: 0,
+          borderColor: '#FFFFFF',
+          opacity: ov.opacity,
+          loopVideo: ov.loopVideo,
+          muted: ov.muted,
+          volume: ov.volume,
+          animationEnabled: false,
+          cycleDurationSec: 10,
+          topY: ov.y,
+          bottomY: ov.y,
+          srcWidth: effOvW,
+          srcHeight: effOvH,
+        },
+        outW,
+        outH,
+        pipSrcW: effOvW,
+        pipSrcH: effOvH,
+      });
+
+      const { maskPngPath } = await ensurePipOverlayPngAssets({
+        cacheDir,
+        width: dims.pipW,
+        height: dims.pipH,
+        radiusPx: dims.radiusPx,
+        borderPx: 0,
+        borderColor: '#FFFFFF',
+        opacity: ov.opacity,
+      });
+
+      const scaledBase = `[${labelPrefix}_win_${i}]`;
+      if (ov.fitMode === 'contain') {
+        filterChain.push(
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
+        );
+      } else {
+        const winCoverCrop = buildCoverCropFilter(
+          dims.pipW,
+          dims.pipH,
+          ov.framingMode,
+          ov.cropOffsetX,
+          ov.cropOffsetY
+        );
+        filterChain.push(
+          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
+        );
+      }
+
+      let readyOvLabel = scaledBase;
+      if (maskPngPath) {
+        const maskIdx = nextInputIdx++;
+        inputArgs.push('-i', maskPngPath);
+        const maskLbl = `[${labelPrefix}_mask_${i}]`;
+        const maskedLbl = `[${labelPrefix}_masked_${i}]`;
+        filterChain.push(`[${maskIdx}:v]format=gray${maskLbl}`);
+        filterChain.push(`${readyOvLabel}${maskLbl}alphamerge${maskedLbl}`);
+        readyOvLabel = maskedLbl;
+      }
+
+      const shiftedLbl = `[${labelPrefix}_shift_${i}]`;
+      const shiftFilters = [
+        ov.kind === 'image'
+          ? `loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
+          : '',
+        `setpts=PTS-STARTPTS+${start.toFixed(3)}/TB`,
+      ]
+        .filter(Boolean)
+        .join(',');
+      filterChain.push(`${readyOvLabel}${shiftFilters}${shiftedLbl}`);
+      filterChain.push(
+        `${currentVLabel}${shiftedLbl}overlay=x=${dims.xPx}:y=${dims.yPx}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
+      );
+    }
+
+    currentVLabel = nextVLabel;
+
+    if (ov.kind === 'video' && !ov.muted && probe.hasAudio) {
+      const vol = clamp(ov.volume, 0, 1, 0.8).toFixed(2);
+      const delayMs = Math.max(0, Math.round(start * 1000));
+      const aLbl = `[a_${labelPrefix}_${i}]`;
+      extraAudioFilterChain.push(
+        `[${ovIdx}:a]atrim=duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol},adelay=${delayMs}|${delayMs}${aLbl}`
+      );
+      extraAudioLabels.push(aLbl);
+    }
+  }
+
+  return {
+    applied: true,
+    inputArgs,
+    inputCount: nextInputIdx - firstInputIndex,
+    filterChain,
+    outLabel: currentVLabel,
+    extraAudioFilterChain,
+    extraAudioLabels,
+  };
+}
+
 export async function applyTimelineMediaComposition(params: {
   clip: Clip;
   mainClipAbsPath: string;
   outClipAbsPath: string;
+  skipMediaOverlays?: boolean;
+  deferredPip?: {
+    pip: PipOverlayConfig;
+    pipVideoAbsPath: string;
+    cacheDir?: string;
+    srcWidth?: number;
+    srcHeight?: number;
+    hasAudio?: boolean;
+  };
   onProgress?: (ratio: number) => void;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -974,16 +1267,23 @@ export async function applyTimelineMediaComposition(params: {
   const afterItems = (clip.mediaSequence?.after ?? []).filter((item) =>
     storage.fileExists(item.relativePath)
   );
-  const overlayItems = (clip.mediaOverlays ?? []).filter((item) =>
-    storage.fileExists(item.relativePath)
-  );
+  const overlayItems = params.skipMediaOverlays
+    ? []
+    : (clip.mediaOverlays ?? []).filter((item) => storage.fileExists(item.relativePath));
   const audioItems = (clip.audioOverlays ?? []).filter((item) =>
     storage.fileExists(item.relativePath)
   );
   const muteZones = sanitizeAudioMuteZones(clip.audioMuteZones);
 
+  const hasDeferredPip = Boolean(
+    params.deferredPip?.pip?.enabled && fs.existsSync(params.deferredPip.pipVideoAbsPath)
+  );
+
   const hasVideoComposition =
-    beforeItems.length > 0 || afterItems.length > 0 || overlayItems.length > 0;
+    beforeItems.length > 0 ||
+    afterItems.length > 0 ||
+    overlayItems.length > 0 ||
+    hasDeferredPip;
 
   if (!hasVideoComposition && audioItems.length === 0 && muteZones.length === 0) {
     return;
@@ -994,6 +1294,21 @@ export async function applyTimelineMediaComposition(params: {
   const outH = Math.max(240, (mainProbe.height ?? 1920) - ((mainProbe.height ?? 1920) % 2));
   const fps = Math.max(24, Math.min(60, Math.round(mainProbe.fps ?? 30)));
   const mainDur = Math.max(0.3, mainProbe.durationSec ?? 5);
+
+  const deferredPipProbe =
+    hasDeferredPip && params.deferredPip
+      ? await probeMediaLibraryAsset(params.deferredPip.pipVideoAbsPath, 'video').catch(
+          () => undefined
+        )
+      : undefined;
+  const hasDeferredPipAudio = Boolean(
+    hasDeferredPip &&
+      params.deferredPip &&
+      !params.deferredPip.pip.muted &&
+      (params.deferredPip.hasAudio ??
+        params.deferredPip.pip.hasAudio ??
+        deferredPipProbe?.hasAudio)
+  );
 
   const beforeDur = beforeItems.reduce((sum, item) => sum + item.durationSec, 0);
   const afterDur = afterItems.reduce((sum, item) => sum + item.durationSec, 0);
@@ -1010,6 +1325,7 @@ export async function applyTimelineMediaComposition(params: {
     mainProbe.hasAudio ||
     hasAnySequenceAudio ||
     hasAnyVideoOverlayAudio ||
+    hasDeferredPipAudio ||
     audioItems.some((ao) => !ao.muted);
 
   if (!hasVideoComposition && (!hasAnyAudio || (audioItems.every((ao) => ao.muted) && !mainProbe.hasAudio))) {
@@ -1174,208 +1490,87 @@ export async function applyTimelineMediaComposition(params: {
   const extraAudioLabels: string[] = [];
   const cacheDir = storage.getFilePath(path.join('media_library', clip.projectId, '.cache'));
 
-  for (let i = 0; i < overlayItems.length; i++) {
-    const ov = overlayItems[i];
-    const start = clamp(ov.startSec, 0, Math.max(0.1, totalDur - 0.3), 0);
-    const end = clamp(ov.endSec, start + 0.3, totalDur, Math.min(totalDur, start + 3));
-    const dur = Math.max(0.3, end - start);
-    const abs = storage.getFilePath(ov.relativePath);
-    const probe = await probeMediaLibraryAsset(abs, ov.kind).catch(() => ({
-      width: ov.srcWidth,
-      height: ov.srcHeight,
-      durationSec: ov.durationSec,
-      hasAudio: Boolean(ov.hasAudio),
-    }));
+  const ovPlan = await buildFfmpegMediaOverlaysPlan({
+    overlayItems,
+    projectId: clip.projectId,
+    cacheDir,
+    inVideoLabel: currentVLabel,
+    outVideoLabel: '[v_overlays_done]',
+    outW,
+    outH,
+    fps,
+    totalDur,
+    firstInputIndex: nextInputIdx,
+    labelPrefix: 'ov',
+  });
+  nextInputIdx += ovPlan.inputCount;
+  inputArgs.push(...ovPlan.inputArgs);
+  filters.push(...ovPlan.filterChain);
+  currentVLabel = ovPlan.outLabel;
+  filters.push(...ovPlan.extraAudioFilterChain);
+  extraAudioLabels.push(...ovPlan.extraAudioLabels);
 
-    const ovIdx = nextInputIdx++;
-    if (ov.kind === 'image') {
-      inputArgs.push('-i', abs);
-    } else {
-      let effectiveOvAbs = abs;
-      const srcDur = probe.durationSec ?? ov.durationSec ?? dur;
-      const rawSrcStart = typeof ov.sourceStartSec === 'number' ? Math.max(0, ov.sourceStartSec) : 0;
-      const rawSrcEnd =
-        typeof ov.sourceEndSec === 'number' && ov.sourceEndSec > rawSrcStart + 0.15
-          ? Math.min(srcDur, ov.sourceEndSec)
-          : srcDur;
-      const needsSubSlice = rawSrcStart > 0.05 || rawSrcEnd < srcDur - 0.15;
-      if (needsSubSlice) {
-        const subSpan = Math.max(0.3, rawSrcEnd - rawSrcStart);
-        await fs.promises.mkdir(cacheDir, { recursive: true });
-        const hash = crypto
-          .createHash('sha1')
-          .update(`${abs}|${rawSrcStart.toFixed(2)}|${subSpan.toFixed(2)}`)
-          .digest('hex')
-          .slice(0, 14);
-        const slicePath = path.join(cacheDir, `ov-slice-${hash}.mp4`);
-        const cachedOk =
-          fs.existsSync(slicePath) &&
-          (await fs.promises.stat(slicePath).then((s) => s.size > 512).catch(() => false));
-        if (!cachedOk) {
-          const tmpSlice = `${slicePath}.tmp.mp4`;
-          const sliceArgs = [
-            '-y',
-            '-ss',
-            rawSrcStart.toFixed(3),
-            '-t',
-            subSpan.toFixed(3),
-            '-i',
-            abs,
-            '-c:v',
-            'libx264',
-            '-preset',
-            'veryfast',
-            '-crf',
-            '20',
-            '-pix_fmt',
-            'yuv420p',
-            ...(probe.hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
-            tmpSlice,
-          ];
-          await execFileAsync(FFMPEG_PATH, sliceArgs, { maxBuffer: 20 * 1024 * 1024 });
-          await fs.promises.rename(tmpSlice, slicePath);
-        }
-        effectiveOvAbs = slicePath;
-      }
-      if (ov.loopVideo !== false) {
-        inputArgs.push('-stream_loop', '-1');
-      }
-      inputArgs.push('-t', dur.toFixed(3), '-i', effectiveOvAbs);
-    }
+  const deferredCleanupPaths: string[] = [];
+  if (hasDeferredPip && params.deferredPip) {
+    const dp = params.deferredPip;
+    const deferredPipPlan = await buildFfmpegPipOverlayPlan({
+      pip: dp.pip,
+      pipVideoAbsPath: dp.pipVideoAbsPath,
+      pipSrcWidth: dp.srcWidth ?? deferredPipProbe?.width ?? dp.pip.srcWidth,
+      pipSrcHeight: dp.srcHeight ?? deferredPipProbe?.height ?? dp.pip.srcHeight,
+      pipHasAudio: dp.hasAudio ?? deferredPipProbe?.hasAudio ?? dp.pip.hasAudio,
+      cacheDir:
+        dp.cacheDir ??
+        storage.getFilePath(path.join('pip_assets', clip.projectId, '.cache')),
+      inVideoLabel: currentVLabel,
+      outVideoLabel: '[v_deferred_pip]',
+      outWidth: outW,
+      outHeight: outH,
+      clipDurationSec: mainDur,
+      timelineOffsetSec: beforeDur,
+      constrainToMainWindow: hasSequence,
+      firstInputIndex: nextInputIdx,
+    });
+    nextInputIdx += deferredPipPlan.inputCount;
+    inputArgs.push(...deferredPipPlan.inputArgs);
+    filters.push(...deferredPipPlan.filterChain);
+    currentVLabel = deferredPipPlan.outLabel;
+    deferredCleanupPaths.push(...(deferredPipPlan.cleanupPaths ?? []));
 
-    const nextVLabel = `[v_ov_${i}]`;
-    const rawOvW = probe.width ?? ov.srcWidth;
-    const rawOvH = probe.height ?? ov.srcHeight;
-    const ovCropPrefix = buildTimelineAssetCropFilterPrefix(ov.crop, rawOvW, rawOvH);
-    const effOvW = rawOvW && ov.crop ? Math.max(16, Math.round(rawOvW * ov.crop.width)) : rawOvW;
-    const effOvH = rawOvH && ov.crop ? Math.max(16, Math.round(rawOvH * ov.crop.height)) : rawOvH;
-
-    const ovTrimPrefix =
-      ov.kind === 'image' ? '' : `trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS,`;
-    const ovImageLoop =
-      ov.kind === 'image'
-        ? `,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
-        : '';
-
-    const ovFlipList = [ov.flipX ? 'hflip' : '', ov.flipY ? 'vflip' : ''].filter(Boolean);
-    const ovFlipPrefix = ovFlipList.length ? `${ovFlipList.join(',')},` : '';
-
-    if (ov.mode === 'fullscreen') {
-      const scaledLabel = `[ov_fs_${i}]`;
-      if (ov.fitMode === 'contain') {
-        filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}split=2[ov_bg_${i}][ov_fg_${i}]`,
-          `[ov_bg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=24,eq=brightness=-0.16,setsar=1[ov_bgs_${i}]`,
-          `[ov_fg_${i}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[ov_fgs_${i}]`,
-          `[ov_bgs_${i}][ov_fgs_${i}]overlay=(W-w)/2:(H-h)/2,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
-        );
-      } else {
-        const fsCoverCrop = buildCoverCropFilter(
-          outW,
-          outH,
-          ov.framingMode,
-          ov.cropOffsetX,
-          ov.cropOffsetY
-        );
-        filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,${fsCoverCrop},setsar=1,format=rgba${ovImageLoop},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB${scaledLabel}`
-        );
-      }
+    if (
+      deferredPipPlan.applied &&
+      !dp.pip.muted &&
+      deferredPipPlan.pipHasAudio &&
+      deferredPipPlan.pipAudioInputIndex !== undefined
+    ) {
+      const vol = clamp(dp.pip.volume ?? 0.8, 0, 1, 0.8).toFixed(2);
+      const cleanVisWindows = sanitizePipVisibilityWindows(dp.pip.visibilityWindows, mainDur);
+      const visDelaySec =
+        dp.pip.visibilityWindowEnabled &&
+        dp.pip.visibilitySyncMode === 'from_window_start' &&
+        cleanVisWindows.length > 0
+          ? cleanVisWindows[0].startSec
+          : 0;
+      const syncDelayChain =
+        visDelaySec > 0.05
+          ? `adelay=${Math.round(visDelaySec * 1000)}|${Math.round(visDelaySec * 1000)},`
+          : '';
+      const seqOffsetChain =
+        beforeDur > 0.005
+          ? `,adelay=${Math.round(beforeDur * 1000)}|${Math.round(beforeDur * 1000)}`
+          : '';
+      const visEnableExpr = buildPipVisibilityEnableExpr(dp.pip, mainDur, beforeDur);
+      const audioGateChain =
+        visEnableExpr !== undefined
+          ? visEnableExpr === '0'
+            ? ',volume=0'
+            : `,volume=0:enable='not(${visEnableExpr})'`
+          : '';
+      const aPipLbl = '[a_deferred_pip]';
       filters.push(
-        `${currentVLabel}${scaledLabel}overlay=x=0:y=0:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
+        `[${deferredPipPlan.pipAudioInputIndex}:a]${syncDelayChain}atrim=duration=${mainDur.toFixed(3)},asetpts=PTS-STARTPTS${seqOffsetChain},aresample=44100,aformat=channel_layouts=stereo,volume=${vol}${audioGateChain}${aPipLbl}`
       );
-    } else {
-      const dims = resolvePipRenderPixels({
-        pip: {
-          enabled: true,
-          x: ov.x,
-          y: ov.y,
-          width: clamp(ov.width, 0.14, 0.96, 0.36),
-          aspectRatio: ov.aspectRatio,
-          borderRadius: ov.borderRadius,
-          borderWidth: 0,
-          borderColor: '#FFFFFF',
-          opacity: ov.opacity,
-          loopVideo: ov.loopVideo,
-          muted: ov.muted,
-          volume: ov.volume,
-          animationEnabled: false,
-          cycleDurationSec: 10,
-          topY: ov.y,
-          bottomY: ov.y,
-          srcWidth: effOvW,
-          srcHeight: effOvH,
-        },
-        outW,
-        outH,
-        pipSrcW: effOvW,
-        pipSrcH: effOvH,
-      });
-
-      const { maskPngPath } = await ensurePipOverlayPngAssets({
-        cacheDir,
-        width: dims.pipW,
-        height: dims.pipH,
-        radiusPx: dims.radiusPx,
-        borderPx: 0,
-        borderColor: '#FFFFFF',
-        opacity: ov.opacity,
-      });
-
-      const scaledBase = `[ov_win_${i}]`;
-      if (ov.fitMode === 'contain') {
-        filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${dims.pipW}:${dims.pipH}:(ow-iw)/2:(oh-ih)/2:black@0,setsar=1,format=rgba${scaledBase}`
-        );
-      } else {
-        const winCoverCrop = buildCoverCropFilter(
-          dims.pipW,
-          dims.pipH,
-          ov.framingMode,
-          ov.cropOffsetX,
-          ov.cropOffsetY
-        );
-        filters.push(
-          `[${ovIdx}:v]${ovTrimPrefix}${ovCropPrefix}${ovFlipPrefix}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,${winCoverCrop},setsar=1,format=rgba${scaledBase}`
-        );
-      }
-
-      let readyOvLabel = scaledBase;
-      if (maskPngPath) {
-        const maskIdx = nextInputIdx++;
-        inputArgs.push('-i', maskPngPath);
-        const maskLbl = `[ov_mask_${i}]`;
-        const maskedLbl = `[ov_masked_${i}]`;
-        filters.push(`[${maskIdx}:v]format=gray${maskLbl}`);
-        filters.push(`${readyOvLabel}${maskLbl}alphamerge${maskedLbl}`);
-        readyOvLabel = maskedLbl;
-      }
-
-      const shiftedLbl = `[ov_shift_${i}]`;
-      const shiftFilters = [
-        ov.kind === 'image'
-          ? `loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${dur.toFixed(3)}`
-          : '',
-        `setpts=PTS-STARTPTS+${start.toFixed(3)}/TB`,
-      ]
-        .filter(Boolean)
-        .join(',');
-      filters.push(`${readyOvLabel}${shiftFilters}${shiftedLbl}`);
-      filters.push(
-        `${currentVLabel}${shiftedLbl}overlay=x=${dims.xPx}:y=${dims.yPx}:enable='between(t,${start.toFixed(3)},${end.toFixed(3)})':eof_action=pass,format=yuv420p,setsar=1${nextVLabel}`
-      );
-    }
-
-    currentVLabel = nextVLabel;
-
-    if (ov.kind === 'video' && !ov.muted && probe.hasAudio) {
-      const vol = clamp(ov.volume, 0, 1, 0.8).toFixed(2);
-      const delayMs = Math.max(0, Math.round(start * 1000));
-      const aLbl = `[a_ov_${i}]`;
-      filters.push(
-        `[${ovIdx}:a]atrim=duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS,aresample=44100,aformat=channel_layouts=stereo,volume=${vol},adelay=${delayMs}|${delayMs}${aLbl}`
-      );
-      extraAudioLabels.push(aLbl);
+      extraAudioLabels.push(aPipLbl);
     }
   }
 
@@ -1461,5 +1656,8 @@ export async function applyTimelineMediaComposition(params: {
     await fs.promises.rename(tmpOutPath, outClipAbsPath);
   } finally {
     await fs.promises.unlink(tmpOutPath).catch(() => undefined);
+    for (const cp of deferredCleanupPaths) {
+      await fs.promises.rm(cp, { force: true }).catch(() => undefined);
+    }
   }
 }

@@ -115,6 +115,8 @@ export function createDefaultClientPipOverlay(
       overrides?.visibilitySyncMode === 'from_window_start'
         ? 'from_window_start'
         : 'sync_with_main',
+    layerOrder:
+      overrides?.layerOrder === 'below_overlays' ? 'below_overlays' : 'above_overlays',
     flipX: Boolean(overrides?.flipX),
     flipY: Boolean(overrides?.flipY),
     crop: overrides?.crop ?? undefined,

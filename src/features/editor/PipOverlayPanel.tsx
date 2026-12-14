@@ -2455,6 +2455,45 @@ export function PipOverlayPanel({
               className="w-full accent-indigo-500 disabled:cursor-not-allowed"
             />
           </div>
+
+          {!(value.animationEnabled && value.animationMode === 'swap_focus') && (
+            <div className="space-y-1.5 border-t border-white/[0.06] pt-2.5">
+              <span className="block text-[11px] font-medium text-zinc-300">
+                Ordem da camada (PiP vs Mídia / Chat)
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => patch({ layerOrder: 'above_overlays' })}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                    (value.layerOrder ?? 'above_overlays') !== 'below_overlays'
+                      ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                      : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <ArrowUp className="h-3 w-3 shrink-0" />
+                  <span>Por cima</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => patch({ layerOrder: 'below_overlays' })}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                    value.layerOrder === 'below_overlays'
+                      ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                      : 'border-zinc-800 bg-[#121216] text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <ArrowDown className="h-3 w-3 shrink-0" />
+                  <span>Por baixo</span>
+                </button>
+              </div>
+              <p className="text-[10px] leading-snug text-zinc-500">
+                {(value.layerOrder ?? 'above_overlays') !== 'below_overlays'
+                  ? 'Na prévia e no vídeo final, o PiP fica por cima de overlays como o chat.'
+                  : 'Na prévia e no vídeo final, overlays como o chat ficam por cima do PiP.'}
+              </p>
+            </div>
+          )}
         </div>
       )}
 

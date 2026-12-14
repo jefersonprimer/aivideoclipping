@@ -10939,6 +10939,7 @@ export function ClipEditorView({
                             pipSwapEval.pip.widthPct < 99.5 ||
                             pipSwapEval.pip.heightPct < 99.5))
                   );
+                  const pipAboveOverlays = pipOverlay.layerOrder !== 'below_overlays';
                   return (
                   <>
                     {!isPipHiddenNow &&
@@ -10946,7 +10947,9 @@ export function ClipEditorView({
                       pipOverlay.animationEnabled &&
                       pipOverlay.animationMode !== 'swap_focus' && (
                       <div
-                        className="pointer-events-none absolute z-[17]"
+                        className={`pointer-events-none absolute ${
+                          pipAboveOverlays ? 'z-[17]' : 'z-[13]'
+                        }`}
                         style={{
                           left: `${pipBoxLayout.leftPct + pipBoxLayout.widthPct / 2}%`,
                           top: `${pipBoxLayout.topBoundPct}%`,
@@ -11080,7 +11083,9 @@ export function ClipEditorView({
                               : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
                                 ? 8
                                 : 4
-                            : 18,
+                            : pipAboveOverlays
+                              ? 18
+                              : 14,
                         borderRadius: pipSwapEval
                           ? pipSwapEval.pip.borderRadius > 0
                             ? `${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outW)) * 100}% / ${(pipSwapEval.pip.borderRadius / Math.max(1, pipSwapEval.pip.outH)) * 100}%`
@@ -11495,7 +11500,9 @@ export function ClipEditorView({
                                 : pipSwapEval.pip.zIndex >= pipSwapEval.main.zIndex
                                   ? 8
                                   : 4
-                              : 18) + 1
+                              : pipAboveOverlays
+                                ? 18
+                                : 14) + 1
                           }
                           baseOpacity={
                             pipSwapEval ? pipSwapEval.pip.opacity : pipOverlay.opacity

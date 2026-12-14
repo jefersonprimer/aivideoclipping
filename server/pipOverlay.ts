@@ -169,6 +169,8 @@ export function createDefaultPipOverlayConfig(
       overrides?.visibilitySyncMode === 'from_window_start'
         ? 'from_window_start'
         : 'sync_with_main',
+    layerOrder:
+      overrides?.layerOrder === 'below_overlays' ? 'below_overlays' : 'above_overlays',
     flipX: Boolean(overrides?.flipX),
     flipY: Boolean(overrides?.flipY),
     crop: sanitizeMediaCropRect(overrides?.crop),
@@ -343,6 +345,10 @@ export function sanitizePipOverlayPatch(
       incoming.visibilitySyncMode === 'sync_with_main'
         ? incoming.visibilitySyncMode
         : base.visibilitySyncMode ?? 'sync_with_main',
+    layerOrder:
+      incoming.layerOrder === 'below_overlays' || incoming.layerOrder === 'above_overlays'
+        ? incoming.layerOrder
+        : base.layerOrder ?? 'above_overlays',
     flipX: typeof incoming.flipX === 'boolean' ? incoming.flipX : Boolean(base.flipX),
     flipY: typeof incoming.flipY === 'boolean' ? incoming.flipY : Boolean(base.flipY),
     crop:
@@ -628,6 +634,7 @@ export interface PipFfmpegOverlayPlan {
   pipHasAudio?: boolean;
   pipLoopVideo?: boolean;
   pipDurationSec?: number;
+  pipTimelineOffsetSec?: number;
   cleanupPaths?: string[];
   handledMainDirectly?: boolean;
 }
@@ -1889,6 +1896,8 @@ export async function buildFfmpegPipOverlayPlan(params: {
   mainTransform?: TimelineMainTransformConfig | null;
   mainBackground?: TimelineMainBackgroundConfig | null;
   fps?: number;
+  timelineOffsetSec?: number;
+  constrainToMainWindow?: boolean;
 }): Promise<PipFfmpegOverlayPlan> {
   const {
     pip,
@@ -1987,6 +1996,10 @@ export async function buildFfmpegPipOverlayPlan(params: {
 
   const safeDurNum = Math.max(0.5, clipDurationSec);
   const safeDur = safeDurNum.toFixed(3);
+  const timelineOffsetSec = Math.max(0, Number(params.timelineOffsetSec ?? 0) || 0);
+  const constrainToMainWindow = Boolean(
+    params.constrainToMainWindow || timelineOffsetSec > 0.005
+  );
   const cleanVisWindows = sanitizePipVisibilityWindows(pip.visibilityWindows, safeDurNum);
   const visDelaySec =
     pip.visibilityWindowEnabled &&
@@ -1998,7 +2011,13 @@ export async function buildFfmpegPipOverlayPlan(params: {
     visDelaySec > 0.05
       ? `setpts=PTS-STARTPTS,tpad=start_duration=${visDelaySec.toFixed(3)}:start_mode=clone,`
       : '';
-  const visEnableExpr = buildPipVisibilityEnableExpr(pip, safeDurNum);
+  const baseVisEnableExpr = buildPipVisibilityEnableExpr(pip, safeDurNum, timelineOffsetSec);
+  const visEnableExpr =
+    baseVisEnableExpr !== undefined
+      ? baseVisEnableExpr
+      : constrainToMainWindow
+        ? `between(t,${timelineOffsetSec.toFixed(3)},${(timelineOffsetSec + safeDurNum).toFixed(3)})`
+        : undefined;
   const visEnableArg = visEnableExpr !== undefined ? `:enable='${visEnableExpr}'` : '';
   const filterChain: string[] = [];
 
@@ -2008,9 +2027,14 @@ export async function buildFfmpegPipOverlayPlan(params: {
   ].filter(Boolean);
   const pipFlipChain = pipFlipFilters.length > 0 ? `${pipFlipFilters.join(',')},` : '';
 
+  const pipPtsExpr =
+    timelineOffsetSec > 0.005
+      ? `PTS-STARTPTS+${timelineOffsetSec.toFixed(3)}/TB`
+      : 'PTS-STARTPTS';
+
   // Normalize PiP stream size, source crop, aspect crop, trim duration and RGBA format for compositing
   filterChain.push(
-    `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=PTS-STARTPTS,${pipSourceCrop.cropFilter}${pipFlipChain}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
+    `[${pipVideoInputIdx}:v]${pipSyncTpadChain}trim=duration=${safeDur},setpts=${pipPtsExpr},${pipSourceCrop.cropFilter}${pipFlipChain}scale=${dims.pipW}:${dims.pipH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${dims.pipW}:${dims.pipH},setsar=1,format=rgba[pip_scaled]`
   );
 
   let pipStreamLabel = '[pip_scaled]';
@@ -2026,8 +2050,10 @@ export async function buildFfmpegPipOverlayPlan(params: {
   }
 
   const cycleStr = Math.max(1, pip.cycleDurationSec).toFixed(2);
+  const timeVar =
+    timelineOffsetSec > 0.005 ? `max(0,t-${timelineOffsetSec.toFixed(3)})` : 'max(0,t)';
   const yExpr = pip.animationEnabled
-    ? `${dims.topYPx}+(${dims.bottomYPx}-${dims.topYPx})*(1-abs(1-2*mod(max(0,t)/${cycleStr},1)))`
+    ? `${dims.topYPx}+(${dims.bottomYPx}-${dims.topYPx})*(1-abs(1-2*mod(${timeVar}/${cycleStr},1)))`
     : String(dims.yPx);
 
   if (borderInputIdx !== undefined && customBorderPngPath) {
@@ -2074,5 +2100,6 @@ export async function buildFfmpegPipOverlayPlan(params: {
     pipHasAudio: Boolean(params.pipHasAudio ?? pip.hasAudio),
     pipLoopVideo: pip.loopVideo !== false,
     pipDurationSec: clipDurationSec,
+    pipTimelineOffsetSec: timelineOffsetSec,
   };
 }

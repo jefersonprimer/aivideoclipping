@@ -1904,6 +1904,8 @@ export interface PipVisibilityWindow {
 
 export type PipVisibilitySyncMode = 'sync_with_main' | 'from_window_start';
 
+export type PipLayerOrder = 'above_overlays' | 'below_overlays';
+
 export interface PipOverlayConfig {
   enabled: boolean;
   videoRelativePath?: string;
@@ -1943,6 +1945,7 @@ export interface PipOverlayConfig {
   visibilityWindowEnabled?: boolean;
   visibilityWindows?: PipVisibilityWindow[];
   visibilitySyncMode?: PipVisibilitySyncMode;
+  layerOrder?: PipLayerOrder;
   flipX?: boolean;
   flipY?: boolean;
   crop?: MediaCropRect | null;
