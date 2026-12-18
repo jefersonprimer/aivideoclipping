@@ -4,6 +4,11 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import {
+  resolveMainTransformAtTime,
+  sanitizeMainTimeSegments,
+} from '../src/lib/mainTransformTimeline.ts';
+import { evenInt } from '../src/lib/smartLayoutGeometry.ts';
+import {
   buildPipVisibilityEnableExpr,
   sanitizePipVisibilityWindows,
 } from '../src/lib/pipSwapLayout.ts';
@@ -14,6 +19,11 @@ import {
   resolvePipRenderPixels,
   sanitizeBorderImageTransform,
 } from './pipOverlay.ts';
+import {
+  ensureAlphaCornerMaskPngSync,
+  escapeSendcmdFilterPath,
+  type CornerKey,
+} from './smartlayout/DynamicAnimationFfmpeg.ts';
 import { execFfmpegWithProgress, ExportCancelledError } from './ffmpeg.ts';
 import { storage } from './storage.ts';
 import type {
@@ -231,7 +241,17 @@ export function sanitizeMainTransform(
 ): TimelineMainTransformConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Partial<TimelineMainTransformConfig>;
-  const scale = Number(clamp(Number(obj.scale ?? 1), 0.2, 1, 1).toFixed(3));
+  const scale = Number(clamp(Number(obj.scale ?? 1), 0.15, 1, 1).toFixed(3));
+  const hasWidth = typeof obj.width === 'number' && Number.isFinite(obj.width);
+  const hasHeight = typeof obj.height === 'number' && Number.isFinite(obj.height);
+  const width = hasWidth
+    ? Number(clamp(obj.width as number, 0.15, 1, scale).toFixed(3))
+    : undefined;
+  const height = hasHeight
+    ? Number(clamp(obj.height as number, 0.15, 1, scale).toFixed(3))
+    : undefined;
+  const effW = width ?? scale;
+  const effH = height ?? scale;
   const fitMode: TimelineMediaOverlayFit =
     obj.fitMode === 'contain' ? 'contain' : 'cover';
   const borderRadius = Math.round(
@@ -241,8 +261,8 @@ export function sanitizeMainTransform(
     clamp(Number(obj.borderWidth ?? 0), 0, 24, 0)
   );
   const borderColor = sanitizeHexColor(obj.borderColor, '#FFFFFF');
-  const rawX = Number(obj.x ?? (1 - scale) / 2);
-  const rawY = Number(obj.y ?? (1 - scale) / 2);
+  const rawX = Number(obj.x ?? (1 - effW) / 2);
+  const rawY = Number(obj.y ?? (1 - effH) / 2);
   const x = Number(clamp(rawX, 0, 0.85, 0).toFixed(3));
   const y = Number(clamp(rawY, 0, 0.85, 0).toFixed(3));
 
@@ -269,20 +289,26 @@ export function sanitizeMainTransform(
       ? sanitizeBorderImageTransform(obj.borderImageTransform)
       : undefined;
 
+  const timeSegments = sanitizeMainTimeSegments(obj.timeSegments);
+
   if (
-    scale >= 0.995 &&
+    effW >= 0.995 &&
+    effH >= 0.995 &&
     fitMode === 'cover' &&
     borderRadius === 0 &&
     borderWidth === 0 &&
     !flipX &&
     !flipY &&
-    !borderImageRelativePath
+    !borderImageRelativePath &&
+    timeSegments.length === 0
   ) {
     return undefined;
   }
 
   return {
-    scale,
+    scale: Number(Math.max(scale, effW, effH).toFixed(3)),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
     x,
     y,
     fitMode,
@@ -297,6 +323,7 @@ export function sanitizeMainTransform(
           ...(borderImageTransform ? { borderImageTransform } : {}),
         }
       : {}),
+    ...(timeSegments.length > 0 ? { timeSegments } : {}),
   };
 }
 
@@ -354,6 +381,52 @@ export interface MainCanvasTransformPlan {
   inputCount: number;
   filterChain: string[];
   outLabel: string;
+  cleanupPaths?: string[];
+}
+
+interface MainBoxStepSnap {
+  t: number;
+  cw: number;
+  ch: number;
+  cx: number;
+  cy: number;
+  ow: number;
+  oh: number;
+  ox: number;
+  oy: number;
+  r: number;
+  fitMode: TimelineMediaOverlayFit;
+}
+
+function computeMainCoverCropPixels(
+  srcW: number,
+  srcH: number,
+  targetW: number,
+  targetH: number,
+  cropOffsetX: number
+): { cw: number; ch: number; cx: number; cy: number } {
+  const safeSrcW = Math.max(16, evenInt(srcW, 16));
+  const safeSrcH = Math.max(16, evenInt(srcH, 16));
+  const targetRatio = targetW / Math.max(1, targetH);
+  const srcRatio = safeSrcW / Math.max(1, safeSrcH);
+  const ox = clamp(cropOffsetX, 0, 1, 0.5);
+
+  let cw: number;
+  let ch: number;
+  let cx: number;
+  let cy: number;
+  if (srcRatio > targetRatio) {
+    ch = safeSrcH;
+    cw = Math.min(safeSrcW, Math.max(16, Math.floor((ch * targetRatio) / 2) * 2));
+    cx = Math.max(0, Math.min(safeSrcW - cw, Math.round((safeSrcW - cw) * ox)));
+    cy = Math.max(0, Math.round((safeSrcH - ch) / 2));
+  } else {
+    cw = safeSrcW;
+    ch = Math.min(safeSrcH, Math.max(16, Math.floor(cw / targetRatio / 2) * 2));
+    cx = Math.max(0, Math.round((safeSrcW - cw) / 2));
+    cy = Math.max(0, Math.round((safeSrcH - ch) / 2));
+  }
+  return { cw, ch, cx, cy };
 }
 
 export async function buildMainCanvasTransformAndBackgroundPlan(params: {
@@ -364,9 +437,14 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
   durationSec: number;
   mainTransform?: TimelineMainTransformConfig | null;
   mainBackground?: TimelineMainBackgroundConfig | null;
+  manualCrop?: MediaCropRect | null;
   cacheDir: string;
   firstInputIndex: number;
   mediaAspectRatio?: number;
+  inVideoWidth?: number;
+  inVideoHeight?: number;
+  cropOffsetX?: number;
+  fps?: number;
 }): Promise<MainCanvasTransformPlan> {
   const {
     inVideoLabel,
@@ -376,17 +454,35 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     durationSec,
     mainTransform,
     mainBackground,
+    manualCrop = null,
     cacheDir,
     firstInputIndex,
     mediaAspectRatio,
+    inVideoWidth,
+    inVideoHeight,
+    cropOffsetX = 0.5,
   } = params;
 
-  const scale = clamp(Number(mainTransform?.scale ?? 1), 0.2, 1, 1);
-  const fitMode: TimelineMediaOverlayFit =
-    mainTransform?.fitMode === 'contain' ? 'contain' : 'cover';
-  const borderRadius = Math.round(
-    clamp(Number(mainTransform?.borderRadius ?? 0), 0, 48, 0)
+  const safeDurNum = Math.max(0.5, durationSec);
+  const safeDur = safeDurNum.toFixed(3);
+  const fps = Math.max(24, Math.min(60, Math.round(params.fps ?? 30)));
+  const hasExplicitInputDims = Boolean(
+    typeof inVideoWidth === 'number' &&
+      Number.isFinite(inVideoWidth) &&
+      inVideoWidth >= 16 &&
+      typeof inVideoHeight === 'number' &&
+      Number.isFinite(inVideoHeight) &&
+      inVideoHeight >= 16
   );
+  const rawSrcW = hasExplicitInputDims ? evenInt(inVideoWidth as number, 16) : outW;
+  const rawSrcH = hasExplicitInputDims ? evenInt(inVideoHeight as number, 16) : outH;
+  const sourceNeedsCropToCanvas =
+    hasExplicitInputDims && (rawSrcW !== outW || rawSrcH !== outH);
+  const mainPreScale =
+    hasExplicitInputDims && (inVideoWidth !== rawSrcW || inVideoHeight !== rawSrcH)
+      ? `scale=${rawSrcW}:${rawSrcH}:flags=bilinear,`
+      : '';
+
   const borderWidth = Math.round(
     clamp(Number(mainTransform?.borderWidth ?? 0), 0, 24, 0)
   );
@@ -411,143 +507,566 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
       ? Math.max(1, Math.min(48, Math.round(borderWidth * (Math.min(outW, outH) / 1080))))
       : 0;
 
-  const isIdentity =
-    scale >= 0.995 &&
-    fitMode === 'cover' &&
-    borderRadius === 0 &&
-    scaledBorderPx === 0 &&
-    !flipX &&
-    !flipY &&
-    !hasCustomBg &&
-    !hasBorderImage;
+  const canvasRatio = outW / Math.max(1, outH);
+  const resolveBoxStepAtTransform = (
+    tSec: number,
+    tx: TimelineMainTransformConfig | null | undefined,
+    effectiveCrop?: MediaCropRect | null,
+    isSegmentCrop = false
+  ): MainBoxStepSnap => {
+    const sc = clamp(Number(tx?.scale ?? 1), 0.15, 1, 1);
+    const boxWCap =
+      typeof tx?.width === 'number' && Number.isFinite(tx.width)
+        ? clamp(tx.width, 0.15, 1, sc)
+        : sc;
+    const boxHCap =
+      typeof tx?.height === 'number' && Number.isFinite(tx.height)
+        ? clamp(tx.height, 0.15, 1, sc)
+        : sc;
+    const fit: TimelineMediaOverlayFit = tx?.fitMode === 'contain' ? 'contain' : 'cover';
 
-  if (isIdentity) {
+    const roi = effectiveCrop
+      ? computeEvenCropPixels(effectiveCrop, rawSrcW, rawSrcH)
+      : null;
+
+    let widthNorm = boxWCap;
+    let heightNorm = boxHCap;
+    const effMediaRatio = roi
+      ? roi.cropW / Math.max(1, roi.cropH)
+      : hasExplicitInputDims && rawSrcH > 0
+        ? rawSrcW / rawSrcH
+        : typeof mediaAspectRatio === 'number' &&
+            Number.isFinite(mediaAspectRatio) &&
+            mediaAspectRatio > 0.1
+          ? mediaAspectRatio
+          : canvasRatio;
+
+    if (fit === 'contain' && effMediaRatio > 0.1) {
+      if ((boxWCap * canvasRatio) / effMediaRatio <= boxHCap) {
+        widthNorm = boxWCap;
+        heightNorm = Math.min(
+          boxHCap,
+          Math.max(0.05, boxWCap * (canvasRatio / effMediaRatio))
+        );
+      } else {
+        heightNorm = boxHCap;
+        widthNorm = Math.min(
+          boxWCap,
+          Math.max(0.05, boxHCap * (effMediaRatio / canvasRatio))
+        );
+      }
+    }
+
+    const maxX = Math.max(0, 1 - widthNorm);
+    const maxY = Math.max(0, 1 - heightNorm);
+    const normX = clamp(Number(tx?.x ?? maxX / 2), 0, maxX, maxX / 2);
+    const normY = clamp(Number(tx?.y ?? maxY / 2), 0, maxY, maxY / 2);
+
+    const boxOw = Math.max(16, Math.min(outW, Math.round((outW * widthNorm) / 2) * 2));
+    const boxOh = Math.max(16, Math.min(outH, Math.round((outH * heightNorm) / 2) * 2));
+    const boxOx = Math.max(0, Math.min(outW - boxOw, Math.round(outW * normX)));
+    const boxOy = Math.max(0, Math.min(outH - boxOh, Math.round(outH * normY)));
+
+    let ow = boxOw;
+    let oh = boxOh;
+    let ox = boxOx;
+    let oy = boxOy;
+
+    let cropRect: { cw: number; ch: number; cx: number; cy: number };
+    if (roi) {
+      const roiFitMode =
+        effectiveCrop?.fitMode ?? (isSegmentCrop ? 'cover' : 'contain');
+      if (fit === 'contain') {
+        cropRect = {
+          cw: roi.cropW,
+          ch: roi.cropH,
+          cx: roi.cropX,
+          cy: roi.cropY,
+        };
+      } else if (roiFitMode === 'contain') {
+        cropRect = {
+          cw: roi.cropW,
+          ch: roi.cropH,
+          cx: roi.cropX,
+          cy: roi.cropY,
+        };
+        const boxAspectPx = boxOw / Math.max(1, boxOh);
+        const roiAspectPx = roi.cropW / Math.max(1, roi.cropH);
+        if (Math.abs(roiAspectPx - boxAspectPx) > 0.01) {
+          if (roiAspectPx > boxAspectPx) {
+            oh = Math.max(16, evenInt(boxOw / roiAspectPx, 16));
+            oy = boxOy + Math.max(0, Math.round((boxOh - oh) / 2));
+          } else {
+            ow = Math.max(16, evenInt(boxOh * roiAspectPx, 16));
+            ox = boxOx + Math.max(0, Math.round((boxOw - ow) / 2));
+          }
+        }
+      } else {
+        const subCrop = computeMainCoverCropPixels(roi.cropW, roi.cropH, ow, oh, 0.5);
+        cropRect = {
+          cw: subCrop.cw,
+          ch: subCrop.ch,
+          cx: roi.cropX + subCrop.cx,
+          cy: roi.cropY + subCrop.cy,
+        };
+      }
+    } else {
+      cropRect =
+        fit === 'contain'
+          ? { cw: rawSrcW, ch: rawSrcH, cx: 0, cy: 0 }
+          : computeMainCoverCropPixels(rawSrcW, rawSrcH, ow, oh, cropOffsetX);
+    }
+
+    const bRadius = Math.round(clamp(Number(tx?.borderRadius ?? 0), 0, 48, 0));
+    const maxRadius = Math.floor(Math.min(ow, oh) / 2);
+    const r = Math.min(maxRadius, Math.round(bRadius * (Math.min(outW, outH) / 640)));
+
     return {
-      applied: false,
-      inputArgs: [],
-      inputCount: 0,
-      filterChain: [],
-      outLabel: inVideoLabel,
+      t: tSec,
+      cw: cropRect.cw,
+      ch: cropRect.ch,
+      cx: cropRect.cx,
+      cy: cropRect.cy,
+      ow,
+      oh,
+      ox,
+      oy,
+      r,
+      fitMode: fit,
     };
+  };
+
+  const cleanSegments = sanitizeMainTimeSegments(mainTransform?.timeSegments, safeDurNum);
+  const rawBreakpoints = [0, safeDurNum];
+  for (const seg of cleanSegments) {
+    const s = clamp(seg.startSec, 0, safeDurNum, 0);
+    const e = clamp(seg.endSec, 0, safeDurNum, 0);
+    if (e > s + 0.03) {
+      rawBreakpoints.push(s, e);
+    }
+  }
+  rawBreakpoints.sort((a, b) => a - b);
+  const breakpoints: number[] = [];
+  for (const bp of rawBreakpoints) {
+    if (breakpoints.length === 0 || bp - breakpoints[breakpoints.length - 1] >= 0.02) {
+      breakpoints.push(bp);
+    }
+  }
+  if (breakpoints.length < 2) {
+    breakpoints.splice(0, breakpoints.length, 0, safeDurNum);
   }
 
-  // Fast path: full-frame mirroring without scaling, rounded corners, border, or custom background
-  if (
-    scale >= 0.995 &&
-    fitMode === 'cover' &&
-    borderRadius === 0 &&
-    scaledBorderPx === 0 &&
-    !hasCustomBg &&
-    !hasBorderImage &&
-    flipFilters
-  ) {
-    return {
-      applied: true,
-      inputArgs: [],
-      inputCount: 0,
-      filterChain: [`${inVideoLabel}${flipFilters},setsar=1${outVideoLabel}`],
-      outLabel: outVideoLabel,
-    };
+  const normalizedTxForResolve: TimelineMainTransformConfig | null = mainTransform
+    ? { ...mainTransform, timeSegments: cleanSegments }
+    : null;
+  const rawSteps: MainBoxStepSnap[] = [];
+  for (let i = 0; i < breakpoints.length - 1; i++) {
+    const tStart = breakpoints[i];
+    const tEnd = breakpoints[i + 1];
+    if (tEnd - tStart < 0.01) continue;
+    const midT = (tStart + tEnd) * 0.5;
+    const resolved = resolveMainTransformAtTime(
+      normalizedTxForResolve,
+      midT,
+      safeDurNum
+    );
+    const effectiveCrop = resolved.activeSegmentCrop ?? manualCrop ?? null;
+    rawSteps.push(
+      resolveBoxStepAtTransform(
+        tStart,
+        resolved.transform,
+        effectiveCrop,
+        Boolean(resolved.activeSegmentCrop)
+      )
+    );
+  }
+  if (rawSteps.length === 0) {
+    rawSteps.push(resolveBoxStepAtTransform(0, normalizedTxForResolve, manualCrop ?? null, false));
   }
 
-  // Fast path: full-frame video with custom PNG border overlay (no background canvas needed)
-  if (
-    scale >= 0.995 &&
-    fitMode === 'cover' &&
-    borderRadius === 0 &&
-    !hasCustomBg &&
-    hasBorderImage &&
-    mainTransform?.borderImageRelativePath
-  ) {
-    const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
-    const fgPrefix = flipFilters ? `${flipFilters},` : '';
-    const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
-    const bdrW = Math.max(16, Math.min(outW * 2, Math.round((outW * bTx.width) / 2) * 2));
-    const bdrH = Math.max(16, Math.min(outH * 2, Math.round((outH * bTx.height) / 2) * 2));
-    const bdrX = Math.round(bTx.x * outW);
-    const bdrY = Math.round(bTx.y * outH);
-    const opacityFilter =
-      (bTx.opacity ?? 1) < 0.995
-        ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
-        : '';
-    return {
-      applied: true,
-      inputArgs: ['-i', borderAbs],
-      inputCount: 1,
-      filterChain: [
-        `${inVideoLabel}${fgPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba[vmain_fg_s]`,
-        `[${firstInputIndex}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[vmain_bdr]`,
-        `[vmain_fg_s][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`,
-      ],
-      outLabel: outVideoLabel,
-    };
+  const steps: MainBoxStepSnap[] = [];
+  for (const s of rawSteps) {
+    const prev = steps[steps.length - 1];
+    if (
+      prev &&
+      prev.cw === s.cw &&
+      prev.ch === s.ch &&
+      prev.cx === s.cx &&
+      prev.cy === s.cy &&
+      prev.ow === s.ow &&
+      prev.oh === s.oh &&
+      prev.ox === s.ox &&
+      prev.oy === s.oy &&
+      prev.r === s.r &&
+      prev.fitMode === s.fitMode
+    ) {
+      continue;
+    }
+    steps.push(s);
   }
 
-  // Fast path: full-frame video with solid colored border (no background canvas needed)
-  if (
-    scale >= 0.995 &&
-    fitMode === 'cover' &&
-    borderRadius === 0 &&
-    !hasCustomBg &&
-    !hasBorderImage &&
-    scaledBorderPx > 0
-  ) {
-    const { borderPngPath } = await ensurePipOverlayPngAssets({
-      cacheDir,
-      width: outW,
-      height: outH,
-      radiusPx: 0,
-      borderPx: scaledBorderPx,
-      borderColor,
-      opacity: 1,
-    });
-    if (borderPngPath) {
-      const fgPrefix = flipFilters ? `${flipFilters},` : '';
+  // Static fast/standard path when the entire clip resolves to a single box configuration
+  if (steps.length === 1) {
+    const only = steps[0];
+    const fullFrame = only.ow >= outW && only.oh >= outH;
+    const cropPrefix =
+      sourceNeedsCropToCanvas ||
+      only.cw !== rawSrcW ||
+      only.ch !== rawSrcH ||
+      only.cx !== 0 ||
+      only.cy !== 0
+        ? `${mainPreScale}crop=${only.cw}:${only.ch}:${only.cx}:${only.cy},`
+        : mainPreScale;
+    const fgScaleCrop = `${cropPrefix}scale=${only.ow}:${only.oh}:flags=lanczos,${flipFilters ? `${flipFilters},` : ''}setsar=1`;
+
+    if (
+      fullFrame &&
+      only.fitMode === 'cover' &&
+      only.r === 0 &&
+      scaledBorderPx === 0 &&
+      !hasCustomBg &&
+      !hasBorderImage
+    ) {
+      if (
+        !flipFilters &&
+        !sourceNeedsCropToCanvas &&
+        only.cw === rawSrcW &&
+        only.ch === rawSrcH &&
+        only.cx === 0 &&
+        only.cy === 0
+      ) {
+        return {
+          applied: false,
+          inputArgs: [],
+          inputCount: 0,
+          filterChain: [],
+          outLabel: inVideoLabel,
+        };
+      }
       return {
         applied: true,
-        inputArgs: ['-i', borderPngPath],
+        inputArgs: [],
+        inputCount: 0,
+        filterChain: [`${inVideoLabel}${fgScaleCrop}${outVideoLabel}`],
+        outLabel: outVideoLabel,
+      };
+    }
+
+    if (
+      fullFrame &&
+      only.fitMode === 'cover' &&
+      only.r === 0 &&
+      !hasCustomBg &&
+      hasBorderImage &&
+      mainTransform?.borderImageRelativePath
+    ) {
+      const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
+      const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
+      const bdrW = Math.max(16, Math.min(outW * 2, Math.round((outW * bTx.width) / 2) * 2));
+      const bdrH = Math.max(16, Math.min(outH * 2, Math.round((outH * bTx.height) / 2) * 2));
+      const bdrX = Math.round(bTx.x * outW);
+      const bdrY = Math.round(bTx.y * outH);
+      const opacityFilter =
+        (bTx.opacity ?? 1) < 0.995
+          ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
+          : '';
+      return {
+        applied: true,
+        inputArgs: ['-i', borderAbs],
         inputCount: 1,
         filterChain: [
-          `${inVideoLabel}${fgPrefix}scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1,format=rgba[vmain_fg_s]`,
-          `[vmain_fg_s][${firstInputIndex}:v]overlay=0:0:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`,
+          `${inVideoLabel}${fgScaleCrop},format=rgba[vmain_fg_s]`,
+          `[${firstInputIndex}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter},loop=loop=-1:size=1:start=0,fps=${fps},setpts=PTS-STARTPTS[vmain_bdr]`,
+          `[vmain_fg_s][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`,
         ],
         outLabel: outVideoLabel,
       };
     }
-  }
 
-  const canvasRatio = outW / Math.max(1, outH);
-  let widthNorm = scale;
-  let heightNorm = scale;
-  if (
-    fitMode === 'contain' &&
-    typeof mediaAspectRatio === 'number' &&
-    Number.isFinite(mediaAspectRatio) &&
-    mediaAspectRatio > 0.1
-  ) {
-    if (mediaAspectRatio >= canvasRatio) {
-      widthNorm = scale;
-      heightNorm = Math.min(scale, Math.max(0.05, scale * (canvasRatio / mediaAspectRatio)));
-    } else {
-      heightNorm = scale;
-      widthNorm = Math.min(scale, Math.max(0.05, scale * (mediaAspectRatio / canvasRatio)));
+    if (
+      fullFrame &&
+      only.fitMode === 'cover' &&
+      only.r === 0 &&
+      !hasCustomBg &&
+      !hasBorderImage &&
+      scaledBorderPx > 0
+    ) {
+      const { borderPngPath } = await ensurePipOverlayPngAssets({
+        cacheDir,
+        width: outW,
+        height: outH,
+        radiusPx: 0,
+        borderPx: scaledBorderPx,
+        borderColor,
+        opacity: 1,
+      });
+      if (borderPngPath) {
+        return {
+          applied: true,
+          inputArgs: ['-i', borderPngPath],
+          inputCount: 1,
+          filterChain: [
+            `${inVideoLabel}${fgScaleCrop},format=rgba[vmain_fg_s]`,
+            `[${firstInputIndex}:v]format=rgba,loop=loop=-1:size=1:start=0,fps=${fps},setpts=PTS-STARTPTS[vmain_solid_bdr]`,
+            `[vmain_fg_s][vmain_solid_bdr]overlay=0:0:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`,
+          ],
+          outLabel: outVideoLabel,
+        };
+      }
     }
+
+    const inputArgs: string[] = [];
+    const filterChain: string[] = [];
+    let curIdx = firstInputIndex;
+
+    if (
+      mainBackground?.type === 'image' &&
+      mainBackground.imageRelativePath &&
+      storage.fileExists(mainBackground.imageRelativePath)
+    ) {
+      const bgAbs = storage.getFilePath(mainBackground.imageRelativePath);
+      const bgIdx = curIdx++;
+      inputArgs.push('-i', bgAbs);
+      const blur = Math.round(clamp(Number(mainBackground.blur ?? 0), 0, 20, 0));
+      const blurStr = blur > 0 ? `,gblur=sigma=${blur}` : '';
+      const bgLoopTail = `format=yuv420p,loop=loop=-1:size=1:start=0,fps=30,trim=duration=${safeDur},setpts=PTS-STARTPTS[vmain_bg]`;
+      if (mainBackground.fitMode === 'contain') {
+        filterChain.push(
+          `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1${blurStr},${bgLoopTail}`
+        );
+      } else {
+        filterChain.push(
+          `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${blurStr},${bgLoopTail}`
+        );
+      }
+    } else {
+      const cleanHex = sanitizeHexColor(
+        mainBackground?.type === 'color' ? mainBackground.color : '#000000',
+        '#000000'
+      ).slice(1);
+      const bgIdx = curIdx++;
+      inputArgs.push(
+        '-f',
+        'lavfi',
+        '-i',
+        `color=c=0x${cleanHex}:s=${outW}x${outH}:r=30:d=${safeDur}`
+      );
+      filterChain.push(`[${bgIdx}:v]setsar=1,format=yuv420p[vmain_bg]`);
+    }
+
+    const fgScaleLabel = '[vmain_fg_s]';
+    const boxFgFilter =
+      only.fitMode === 'contain'
+        ? `${cropPrefix}scale=${only.ow}:${only.oh}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${only.ow}:${only.oh}:(ow-iw)/2:(oh-ih)/2:color=black@0,${flipFilters ? `${flipFilters},` : ''}setsar=1,format=rgba`
+        : `${cropPrefix}scale=${only.ow}:${only.oh}:force_original_aspect_ratio=increase:flags=lanczos,crop=${only.ow}:${only.oh},${flipFilters ? `${flipFilters},` : ''}setsar=1,format=rgba`;
+    filterChain.push(`${inVideoLabel}${boxFgFilter}${fgScaleLabel}`);
+
+    let readyFgLabel = fgScaleLabel;
+    if (only.r > 0 || scaledBorderPx > 0) {
+      const { maskPngPath, borderPngPath } = await ensurePipOverlayPngAssets({
+        cacheDir,
+        width: only.ow,
+        height: only.oh,
+        radiusPx: only.r,
+        borderPx: !hasBorderImage ? scaledBorderPx : 0,
+        borderColor,
+        opacity: 1,
+      });
+      if (maskPngPath) {
+        const maskIdx = curIdx++;
+        inputArgs.push('-i', maskPngPath);
+        filterChain.push(`[${maskIdx}:v]format=gray[vmain_mask]`);
+        filterChain.push(`${readyFgLabel}[vmain_mask]alphamerge[vmain_masked]`);
+        readyFgLabel = '[vmain_masked]';
+      }
+      if (borderPngPath && !hasBorderImage) {
+        const solidBdrIdx = curIdx++;
+        inputArgs.push('-i', borderPngPath);
+        filterChain.push(
+          `[${solidBdrIdx}:v]format=rgba,loop=loop=-1:size=1:start=0,fps=${fps},setpts=PTS-STARTPTS[vmain_sbdr_loop]`,
+          `${readyFgLabel}[vmain_sbdr_loop]overlay=0:0:shortest=1[vmain_solid_bdr]`
+        );
+        readyFgLabel = '[vmain_solid_bdr]';
+      }
+    }
+
+    if (hasBorderImage && mainTransform?.borderImageRelativePath) {
+      const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
+      const borderIdx = curIdx++;
+      inputArgs.push('-i', borderAbs);
+      const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
+      const bdrW = Math.max(16, Math.min(outW * 2, Math.round((only.ow * bTx.width) / 2) * 2));
+      const bdrH = Math.max(16, Math.min(outH * 2, Math.round((only.oh * bTx.height) / 2) * 2));
+      const bdrX = Math.round(only.ox + bTx.x * only.ow);
+      const bdrY = Math.round(only.oy + bTx.y * only.oh);
+      const opacityFilter =
+        (bTx.opacity ?? 1) < 0.995
+          ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
+          : '';
+      filterChain.push(
+        `[vmain_bg]${readyFgLabel}overlay=x=${only.ox}:y=${only.oy}:shortest=1[vmain_with_fg]`
+      );
+      filterChain.push(
+        `[${borderIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter},loop=loop=-1:size=1:start=0,fps=${fps},setpts=PTS-STARTPTS[vmain_bdr]`
+      );
+      filterChain.push(
+        `[vmain_with_fg][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+      );
+    } else {
+      filterChain.push(
+        `[vmain_bg]${readyFgLabel}overlay=x=${only.ox}:y=${only.oy}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+      );
+    }
+
+    return {
+      applied: true,
+      inputArgs,
+      inputCount: curIdx - firstInputIndex,
+      filterChain,
+      outLabel: outVideoLabel,
+    };
   }
 
-  const maxX = Math.max(0, 1 - widthNorm);
-  const maxY = Math.max(0, 1 - heightNorm);
-  const normX = clamp(Number(mainTransform?.x ?? maxX / 2), 0, maxX, maxX / 2);
-  const normY = clamp(Number(mainTransform?.y ?? maxY / 2), 0, maxY, maxY / 2);
+  // Dynamic multi-segment timeline using FFmpeg sendcmd (per-segment size, position, & rounded corners)
+  await fs.promises.mkdir(cacheDir, { recursive: true });
+  const init = steps[0];
+  const maxW = Math.max(16, ...steps.map((s) => s.ow));
+  const maxH = Math.max(16, ...steps.map((s) => s.oh));
+  const constSize = steps.every((s) => s.ow === init.ow && s.oh === init.oh);
+  const rawMaxR = Math.max(...steps.map((s) => s.r));
+  const minDim = Math.min(...steps.map((s) => Math.min(s.ow, s.oh)));
+  const effR =
+    rawMaxR >= 2 ? Math.max(2, Math.min(36, rawMaxR, Math.floor(minDim / 2) - 1)) : 0;
+  const imgDurStr = (safeDurNum + 0.5).toFixed(3);
+  const offscreenX = outW + 128;
 
-  const boxW = Math.max(16, Math.min(outW, Math.round((outW * widthNorm) / 2) * 2));
-  const boxH = Math.max(16, Math.min(outH, Math.round((outH * heightNorm) / 2) * 2));
-  const xPx = Math.max(0, Math.min(outW - boxW, Math.round(outW * normX)));
-  const yPx = Math.max(0, Math.min(outH - boxH, Math.round(outH * normY)));
-
-  const safeDur = Math.max(0.5, durationSec).toFixed(3);
   const inputArgs: string[] = [];
   const filterChain: string[] = [];
   let curIdx = firstInputIndex;
+
+  const localCornerPosForRow = (box: MainBoxStepSnap) => {
+    const show = effR > 0 && box.r >= 2;
+    const offX = maxW + 32;
+    return {
+      tlx: show ? 0 : offX,
+      tly: 0,
+      trx: show ? box.ow - effR : offX,
+      try_: 0,
+      blx: show ? 0 : offX,
+      bly: show ? box.oh - effR : 0,
+      brx: show ? box.ow - effR : offX,
+      bry: show ? box.oh - effR : 0,
+    };
+  };
+
+  let solidBorderPath: string | undefined;
+  if (!hasBorderImage && scaledBorderPx > 0) {
+    const bdrW = constSize ? init.ow : maxW;
+    const bdrH = constSize ? init.oh : maxH;
+    const { borderPngPath } = await ensurePipOverlayPngAssets({
+      cacheDir,
+      width: bdrW,
+      height: bdrH,
+      radiusPx: effR,
+      borderPx: scaledBorderPx,
+      borderColor,
+      opacity: 1,
+    });
+    solidBorderPath = borderPngPath;
+  }
+
+  const customBorderPath =
+    hasBorderImage && mainTransform?.borderImageRelativePath
+      ? storage.getFilePath(mainTransform.borderImageRelativePath)
+      : undefined;
+  const activeBorderPath = customBorderPath ?? solidBorderPath;
+  let borderIdx: number | undefined;
+  if (activeBorderPath) {
+    borderIdx = curIdx++;
+    inputArgs.push('-i', activeBorderPath);
+  }
+  const bTx = sanitizeBorderImageTransform(mainTransform?.borderImageTransform);
+  const borderForRow = (box: MainBoxStepSnap) => {
+    if (customBorderPath) {
+      return {
+        bw: evenInt(clamp(box.ow * bTx.width, 16, outW * 2, box.ow), 16),
+        bh: evenInt(clamp(box.oh * bTx.height, 16, outH * 2, box.oh), 16),
+        bx: Math.round(box.ox + bTx.x * box.ow),
+        by: Math.round(box.oy + bTx.y * box.oh),
+      };
+    }
+    return {
+      bw: box.ow,
+      bh: box.oh,
+      bx: box.ox,
+      by: box.oy,
+    };
+  };
+  void offscreenX;
+
+  const cmdLines: string[] = [];
+  for (let i = 1; i < steps.length; i++) {
+    const prev = steps[i - 1];
+    const cur = steps[i];
+    const parts: string[] = [];
+
+    if (cur.cw !== prev.cw || cur.ch !== prev.ch || cur.cx !== prev.cx || cur.cy !== prev.cy) {
+      parts.push(
+        `crop@mt_c x 0, crop@mt_c y 0, crop@mt_c w ${cur.cw}, crop@mt_c h ${cur.ch}, crop@mt_c x ${cur.cx}, crop@mt_c y ${cur.cy}`
+      );
+    }
+    if (cur.ow !== prev.ow || cur.oh !== prev.oh) {
+      parts.push(`scale@mt_s w ${cur.ow}, scale@mt_s h ${cur.oh}`);
+      if (effR > 0 && !constSize) {
+        parts.push(`scale@mt_ms w ${cur.ow}, scale@mt_ms h ${cur.oh}`);
+      }
+    }
+    if (cur.ox !== prev.ox || cur.oy !== prev.oy) {
+      parts.push(`overlay@mt_o x ${cur.ox}, overlay@mt_o y ${cur.oy}`);
+    }
+    if (effR > 0) {
+      const pC = localCornerPosForRow(prev);
+      const cC = localCornerPosForRow(cur);
+      if (cC.tlx !== pC.tlx || cC.tly !== pC.tly) {
+        parts.push(`overlay@mt_c_tl x ${cC.tlx}, overlay@mt_c_tl y ${cC.tly}`);
+      }
+      if (cC.trx !== pC.trx || cC.try_ !== pC.try_) {
+        parts.push(`overlay@mt_c_tr x ${cC.trx}, overlay@mt_c_tr y ${cC.try_}`);
+      }
+      if (cC.blx !== pC.blx || cC.bly !== pC.bly) {
+        parts.push(`overlay@mt_c_bl x ${cC.blx}, overlay@mt_c_bl y ${cC.bly}`);
+      }
+      if (cC.brx !== pC.brx || cC.bry !== pC.bry) {
+        parts.push(`overlay@mt_c_br x ${cC.brx}, overlay@mt_c_br y ${cC.bry}`);
+      }
+    }
+    if (borderIdx !== undefined) {
+      const pB = borderForRow(prev);
+      const cB = borderForRow(cur);
+      if (!constSize && (cB.bw !== pB.bw || cB.bh !== pB.bh)) {
+        parts.push(`scale@mt_bdr_s w ${cB.bw}, scale@mt_bdr_s h ${cB.bh}`);
+      }
+      if (cB.bx !== pB.bx || cB.by !== pB.by) {
+        parts.push(`overlay@mt_bdr_o x ${cB.bx}, overlay@mt_bdr_o y ${cB.by}`);
+      }
+    }
+    if (parts.length > 0) {
+      cmdLines.push(`${cur.t.toFixed(4)} ${parts.join(', ')};`);
+    }
+  }
+
+  const cleanupPaths: string[] = [];
+  const hasSendCmd = cmdLines.length > 0;
+  let sendCmdSuffix = '';
+  if (hasSendCmd) {
+    const cmdFilePath = path.join(
+      cacheDir,
+      `main-transform-${crypto.randomUUID().slice(0, 10)}.sendcmd`
+    );
+    fs.writeFileSync(cmdFilePath, cmdLines.join('\n') + '\n', 'utf-8');
+    cleanupPaths.push(cmdFilePath);
+    sendCmdSuffix = `,sendcmd=f='${escapeSendcmdFilterPath(cmdFilePath)}'`;
+  }
 
   if (
     mainBackground?.type === 'image' &&
@@ -559,7 +1078,7 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     inputArgs.push('-i', bgAbs);
     const blur = Math.round(clamp(Number(mainBackground.blur ?? 0), 0, 20, 0));
     const blurStr = blur > 0 ? `,gblur=sigma=${blur}` : '';
-    const bgLoopTail = `format=yuv420p,loop=loop=-1:size=1:start=0,fps=30,trim=duration=${safeDur},setpts=PTS-STARTPTS[vmain_bg]`;
+    const bgLoopTail = `format=yuv420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${safeDur},setpts=PTS-STARTPTS${sendCmdSuffix}[vmain_bg]`;
     if (mainBackground.fitMode === 'contain') {
       filterChain.push(
         `[${bgIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1${blurStr},${bgLoopTail}`
@@ -574,80 +1093,87 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
       mainBackground?.type === 'color' ? mainBackground.color : '#000000',
       '#000000'
     ).slice(1);
-    const bgIdx = curIdx++;
-    inputArgs.push(
-      '-f',
-      'lavfi',
-      '-i',
-      `color=c=0x${cleanHex}:s=${outW}x${outH}:r=30:d=${safeDur}`
+    filterChain.push(
+      `color=c=0x${cleanHex}:s=${outW}x${outH}:r=${fps}:d=${safeDur},format=yuv420p,setsar=1${sendCmdSuffix}[vmain_bg]`
     );
-    filterChain.push(`[${bgIdx}:v]setsar=1,format=yuv420p[vmain_bg]`);
   }
 
-  const fgScaleLabel = '[vmain_fg_s]';
-  const fgFlipPrefix = flipFilters ? `${flipFilters},` : '';
-  filterChain.push(
-    `${inVideoLabel}${fgFlipPrefix}scale=${boxW}:${boxH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${boxW}:${boxH},setsar=1,format=rgba${fgScaleLabel}`
-  );
+  const flipTail = flipFilters ? `${flipFilters},` : '';
+  let readyFgLabel = '[vmain_fg_cell]';
 
-  let readyFgLabel = fgScaleLabel;
-  const maxRadius = Math.floor(Math.min(boxW, boxH) / 2);
-  const scaledRadiusPx = Math.min(
-    maxRadius,
-    Math.round(borderRadius * (Math.min(outW, outH) / 640))
-  );
-  if (scaledRadiusPx > 0 || scaledBorderPx > 0) {
-    const { maskPngPath, borderPngPath } = await ensurePipOverlayPngAssets({
-      cacheDir,
-      width: boxW,
-      height: boxH,
-      radiusPx: scaledRadiusPx,
-      borderPx: !hasBorderImage ? scaledBorderPx : 0,
-      borderColor,
-      opacity: 1,
-    });
-    if (maskPngPath) {
-      const maskIdx = curIdx++;
-      inputArgs.push('-i', maskPngPath);
-      filterChain.push(`[${maskIdx}:v]format=gray[vmain_mask]`);
-      filterChain.push(`${readyFgLabel}[vmain_mask]alphamerge[vmain_masked]`);
-      readyFgLabel = '[vmain_masked]';
-    }
-    if (borderPngPath && !hasBorderImage) {
-      const solidBdrIdx = curIdx++;
-      inputArgs.push('-i', borderPngPath);
+  if (effR > 0) {
+    const cornerLabels: Record<CornerKey, string> = {
+      tl: '[mt_cm_tl]',
+      tr: '[mt_cm_tr]',
+      bl: '[mt_cm_bl]',
+      br: '[mt_cm_br]',
+    };
+    (['tl', 'tr', 'bl', 'br'] as CornerKey[]).forEach((ck) => {
+      const pngPath = ensureAlphaCornerMaskPngSync(cacheDir, ck, effR);
+      const cIdx = curIdx++;
+      inputArgs.push('-i', pngPath);
       filterChain.push(
-        `${readyFgLabel}[${solidBdrIdx}:v]overlay=0:0:repeatlast=1[vmain_solid_bdr]`
+        `[${cIdx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS${cornerLabels[ck]}`
       );
-      readyFgLabel = '[vmain_solid_bdr]';
-    }
-  }
+    });
 
-  if (hasBorderImage && mainTransform?.borderImageRelativePath) {
-    const borderAbs = storage.getFilePath(mainTransform.borderImageRelativePath);
-    const borderIdx = curIdx++;
-    inputArgs.push('-i', borderAbs);
-    const bTx = sanitizeBorderImageTransform(mainTransform.borderImageTransform);
-    const bdrW = Math.max(16, Math.min(outW * 2, Math.round((boxW * bTx.width) / 2) * 2));
-    const bdrH = Math.max(16, Math.min(outH * 2, Math.round((boxH * bTx.height) / 2) * 2));
-    const bdrX = Math.round(xPx + bTx.x * boxW);
-    const bdrY = Math.round(yPx + bTx.y * boxH);
-    const opacityFilter =
-      (bTx.opacity ?? 1) < 0.995
-        ? `,colorchannelmixer=aa=${clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1).toFixed(2)}`
-        : '';
+    const maskLutExpr = 'clip((val-16)*255/219,0,255)';
+    const initC = localCornerPosForRow(init);
+    const fgScaleOut = constSize
+      ? `scale@mt_s=${init.ow}:${init.oh}:eval=frame:flags=bilinear,${flipTail}setsar=1,format=yuva420p[vmain_fg_framed]`
+      : `scale@mt_s=${init.ow}:${init.oh}:eval=frame:flags=bilinear,${flipTail}setsar=1[vmain_fg_raw]`;
     filterChain.push(
-      `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1[vmain_with_fg]`
+      `${inVideoLabel}fps=${fps},setpts=PTS-STARTPTS,${mainPreScale}format=yuv420p,setsar=1,crop@mt_c=${init.cw}:${init.ch}:${init.cx}:${init.cy},${fgScaleOut}`
     );
+    if (!constSize) {
+      filterChain.push(
+        `color=c=0x00000000:s=${maxW}x${maxH}:r=${fps}:d=${imgDurStr},format=yuva420p[vmain_tbg]`,
+        `[vmain_tbg][vmain_fg_raw]overlay=0:0:format=auto:shortest=1[vmain_fg_framed]`,
+        `color=c=black:s=${maxW}x${maxH}:r=${fps}:d=${imgDurStr},format=yuv420p[vmain_k0]`,
+        `color=c=white:s=16x16:r=${fps}:d=${imgDurStr},format=yuv420p,scale@mt_ms=${init.ow}:${init.oh}:eval=frame:flags=neighbor[vmain_wbox]`,
+        `[vmain_k0][vmain_wbox]overlay=0:0:shortest=1[vmain_m0]`
+      );
+    } else {
+      filterChain.push(
+        `color=c=white:s=${maxW}x${maxH}:r=${fps}:d=${imgDurStr},format=yuv420p[vmain_m0]`
+      );
+    }
     filterChain.push(
-      `[${borderIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[vmain_bdr]`
-    );
-    filterChain.push(
-      `[vmain_with_fg][vmain_bdr]overlay=x=${bdrX}:y=${bdrY}:repeatlast=1:eof_action=pass,format=yuv420p,setsar=1${outVideoLabel}`
+      `[vmain_m0]${cornerLabels.tl}overlay@mt_c_tl=${initC.tlx}:${initC.tly}:eval=frame:shortest=1[vmain_m1]`,
+      `[vmain_m1]${cornerLabels.tr}overlay@mt_c_tr=${initC.trx}:${initC.try_}:eval=frame:shortest=1[vmain_m2]`,
+      `[vmain_m2]${cornerLabels.bl}overlay@mt_c_bl=${initC.blx}:${initC.bly}:eval=frame:shortest=1[vmain_m3]`,
+      `[vmain_m3]${cornerLabels.br}overlay@mt_c_br=${initC.brx}:${initC.bry}:eval=frame:shortest=1,format=gray,lut=y='${maskLutExpr}'[vmain_mask]`,
+      `[vmain_fg_framed][vmain_mask]alphamerge${readyFgLabel}`
     );
   } else {
     filterChain.push(
-      `[vmain_bg]${readyFgLabel}overlay=x=${xPx}:y=${yPx}:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+      `${inVideoLabel}fps=${fps},setpts=PTS-STARTPTS,${mainPreScale}format=yuv420p,setsar=1,crop@mt_c=${init.cw}:${init.ch}:${init.cx}:${init.cy},scale@mt_s=${init.ow}:${init.oh}:eval=frame:flags=bilinear,${flipTail}setsar=1${readyFgLabel}`
+    );
+  }
+
+  if (borderIdx !== undefined) {
+    const initB = borderForRow(init);
+    const bOpacity = customBorderPath
+      ? clamp(Number(bTx.opacity ?? 1), 0.1, 1, 1)
+      : 1;
+    const opacityFilter =
+      bOpacity < 0.995 ? `,colorchannelmixer=aa=${bOpacity.toFixed(2)}` : '';
+    if (constSize) {
+      filterChain.push(
+        `[${borderIdx}:v]scale=${initB.bw}:${initB.bh}:flags=lanczos,setsar=1,format=yuva420p${opacityFilter},loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS[vmain_bdr]`
+      );
+    } else {
+      filterChain.push(
+        `[${borderIdx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,fps=${fps},trim=duration=${imgDurStr},setpts=PTS-STARTPTS,scale@mt_bdr_s=${initB.bw}:${initB.bh}:eval=frame:flags=lanczos,setsar=1${opacityFilter}[vmain_bdr]`
+      );
+    }
+    filterChain.push(
+      `[vmain_bg]${readyFgLabel}overlay@mt_o=${init.ox}:${init.oy}:eval=frame:shortest=1[vmain_with_fg]`,
+      `[vmain_with_fg][vmain_bdr]overlay@mt_bdr_o=${initB.bx}:${initB.by}:eval=frame:format=auto:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
+    );
+  } else {
+    filterChain.push(
+      `[vmain_bg]${readyFgLabel}overlay@mt_o=${init.ox}:${init.oy}:eval=frame:shortest=1,format=yuv420p,setsar=1${outVideoLabel}`
     );
   }
 
@@ -657,6 +1183,7 @@ export async function buildMainCanvasTransformAndBackgroundPlan(params: {
     inputCount: curIdx - firstInputIndex,
     filterChain,
     outLabel: outVideoLabel,
+    cleanupPaths,
   };
 }
 
@@ -1530,6 +2057,7 @@ export async function applyTimelineMediaComposition(params: {
       timelineOffsetSec: beforeDur,
       constrainToMainWindow: hasSequence,
       firstInputIndex: nextInputIdx,
+      fps,
     });
     nextInputIdx += deferredPipPlan.inputCount;
     inputArgs.push(...deferredPipPlan.inputArgs);

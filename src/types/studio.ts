@@ -2047,8 +2047,24 @@ export interface BorderImageTransform {
   opacity?: number;
 }
 
+export interface TimelineMainTransformSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  scale: number;
+  width?: number;
+  height?: number;
+  x: number;
+  y: number;
+  fitMode?: TimelineMediaOverlayFit;
+  borderRadius?: number;
+  crop?: MediaCropRect;
+}
+
 export interface TimelineMainTransformConfig {
   scale: number;
+  width?: number;
+  height?: number;
   x: number;
   y: number;
   fitMode?: TimelineMediaOverlayFit;
@@ -2060,6 +2076,7 @@ export interface TimelineMainTransformConfig {
   borderImageRelativePath?: string;
   borderImageFilename?: string;
   borderImageTransform?: BorderImageTransform;
+  timeSegments?: TimelineMainTransformSegment[];
 }
 
 export type TimelineMainBackgroundType = 'none' | 'color' | 'image';

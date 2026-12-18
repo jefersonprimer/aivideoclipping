@@ -37,6 +37,7 @@ export interface StorageDriver {
   fileExists(relativePath: string): boolean;
   deleteFile(relativePath: string): void;
   deleteProjectFiles(projectId: string): void;
+  deleteProjectFilesAsync(projectId: string): Promise<void>;
   getPublicUrl(relativePath: string): string;
 }
 
@@ -122,13 +123,41 @@ export class LocalStorageDriver implements StorageDriver {
   }
 
   public deleteProjectFiles(projectId: string): void {
-    const safeId = this.sanitizeId(projectId);
+    let safeId: string;
+    try {
+      safeId = this.sanitizeId(projectId);
+    } catch {
+      return;
+    }
     for (const cat of STORAGE_CATEGORIES) {
-      const dirPath = this.resolveSafePath(path.join(cat, safeId));
-      if (fs.existsSync(dirPath)) {
-        fs.rmSync(dirPath, { recursive: true, force: true });
+      try {
+        const dirPath = this.resolveSafePath(path.join(cat, safeId));
+        if (fs.existsSync(dirPath)) {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore locked or already-removed project files during cleanup
       }
     }
+  }
+
+  public async deleteProjectFilesAsync(projectId: string): Promise<void> {
+    let safeId: string;
+    try {
+      safeId = this.sanitizeId(projectId);
+    } catch {
+      return;
+    }
+    await Promise.allSettled(
+      STORAGE_CATEGORIES.map(async (cat) => {
+        try {
+          const dirPath = this.resolveSafePath(path.join(cat, safeId));
+          await fs.promises.rm(dirPath, { recursive: true, force: true });
+        } catch {
+          // Ignore locked or already-removed project files during cleanup
+        }
+      })
+    );
   }
 
   public getPublicUrl(relativePath: string): string {

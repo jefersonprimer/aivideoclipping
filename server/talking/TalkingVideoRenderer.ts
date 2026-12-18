@@ -153,7 +153,7 @@ function buildFramingBaseFilter(params: {
   manualCrop?: MediaCropRect | null;
   mainTransform?: TimelineMainTransformConfig | null;
   mainBackground?: TimelineMainBackgroundConfig | null;
-}): { filters: string[]; mediaAspectRatio: number } {
+}): { filters: string[]; mediaAspectRatio: number; outWidth: number; outHeight: number; effOffsetX: number } {
   const {
     inLabel,
     outLabel,
@@ -176,11 +176,22 @@ function buildFramingBaseFilter(params: {
     mainBackground &&
       (mainBackground.type === 'color' || mainBackground.type === 'image')
   );
+  const hasSegmentCrops = Boolean(
+    mainTransform?.timeSegments?.some((seg) => Boolean(seg.crop))
+  );
   const hasMainTransform = Boolean(
     mainTransform &&
       (mainTransform.scale < 0.995 ||
+        (mainTransform.width ?? 1) < 0.995 ||
+        (mainTransform.height ?? 1) < 0.995 ||
+        Boolean(mainTransform.timeSegments?.length) ||
         mainTransform.fitMode === 'contain' ||
-        (mainTransform.borderRadius ?? 0) > 0)
+        (mainTransform.borderRadius ?? 0) > 0 ||
+        (mainTransform.borderWidth ?? 0) > 0 ||
+        Boolean(mainTransform.flipX) ||
+        Boolean(mainTransform.flipY) ||
+        Boolean(mainTransform.borderImageRelativePath) ||
+        hasSegmentCrops)
   );
   const wantsContain = mainTransform?.fitMode === 'contain';
 
@@ -193,6 +204,9 @@ function buildFramingBaseFilter(params: {
     const halfH = Math.round(outH / 2 / 2) * 2;
     return {
       mediaAspectRatio: targetRatio,
+      outWidth: outW,
+      outHeight: outH,
+      effOffsetX: 0.5,
       filters: [
         `${inLabel}split=2[ts_top][ts_bot]`,
         `[ts_top]crop=w=${topPlan.cropW}:h=${topPlan.cropH}:x='${topPlan.xExpr}':y='${topPlan.yExpr}',scale=${outW}:${halfH}:flags=lanczos,setsar=1[vtop]`,
@@ -202,19 +216,39 @@ function buildFramingBaseFilter(params: {
     };
   }
 
+  if (hasSegmentCrops && framingMode !== 'smart_layout') {
+    return {
+      mediaAspectRatio: srcWidth / Math.max(1, srcHeight),
+      outWidth: srcWidth,
+      outHeight: srcHeight,
+      effOffsetX: cropOffsetX,
+      filters: [`${inLabel}setsar=1${outLabel}`],
+    };
+  }
+
   if (manualCrop && framingMode !== 'smart_layout') {
     const { cropW, cropH, cropX, cropY } = computeEvenCropPixels(manualCrop, srcWidth, srcHeight);
     const mcRatio = cropW / Math.max(1, cropH);
     const ratioMatches = Math.abs(mcRatio - targetRatio) < 0.025;
-    if (wantsContain || (manualCrop.fitMode !== 'cover' && !ratioMatches && (hasCustomMainBg || hasMainTransform))) {
+    if (
+      wantsContain ||
+      ((hasCustomMainBg || hasMainTransform) &&
+        (manualCrop.fitMode !== 'cover' ? !ratioMatches : true))
+    ) {
       return {
         mediaAspectRatio: mcRatio,
+        outWidth: cropW,
+        outHeight: cropH,
+        effOffsetX: 0.5,
         filters: [`${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},setsar=1${outLabel}`],
       };
     }
     if (manualCrop.fitMode === 'cover') {
       return {
         mediaAspectRatio: targetRatio,
+        outWidth: outW,
+        outHeight: outH,
+        effOffsetX: 0.5,
         filters: [
           `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1${outLabel}`,
         ],
@@ -223,6 +257,9 @@ function buildFramingBaseFilter(params: {
     if (ratioMatches) {
       return {
         mediaAspectRatio: targetRatio,
+        outWidth: outW,
+        outHeight: outH,
+        effOffsetX: 0.5,
         filters: [
           `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
         ],
@@ -230,6 +267,9 @@ function buildFramingBaseFilter(params: {
     }
     return {
       mediaAspectRatio: targetRatio,
+      outWidth: outW,
+      outHeight: outH,
+      effOffsetX: 0.5,
       filters: [
         `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},split=2[tcrop_bg_src][tcrop_fg_src]`,
         `[tcrop_bg_src]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},gblur=sigma=28,eq=brightness=-0.2,setsar=1[tcrop_bg]`,
@@ -242,6 +282,9 @@ function buildFramingBaseFilter(params: {
   if (wantsContain) {
     return {
       mediaAspectRatio: srcWidth / Math.max(1, srcHeight),
+      outWidth: srcWidth,
+      outHeight: srcHeight,
+      effOffsetX: 0.5,
       filters: [`${inLabel}setsar=1${outLabel}`],
     };
   }
@@ -252,6 +295,16 @@ function buildFramingBaseFilter(params: {
     if (typeof focusX === 'number' && Number.isFinite(focusX)) {
       effectiveOffsetX = focusX;
     }
+  }
+
+  if (hasMainTransform || hasCustomMainBg) {
+    return {
+      mediaAspectRatio: targetRatio,
+      outWidth: srcWidth,
+      outHeight: srcHeight,
+      effOffsetX: effectiveOffsetX,
+      filters: [`${inLabel}setsar=1${outLabel}`],
+    };
   }
 
   const srcRatio = srcWidth / Math.max(1, srcHeight);
@@ -283,6 +336,9 @@ function buildFramingBaseFilter(params: {
 
   return {
     mediaAspectRatio: targetRatio,
+    outWidth: outW,
+    outHeight: outH,
+    effOffsetX: 0.5,
     filters: [
       `${inLabel}crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${outW}:${outH}:flags=lanczos,setsar=1${outLabel}`,
     ],
@@ -477,6 +533,9 @@ export async function renderTalkingEditVideo(
   // 2. Smart Layout / Aspect Ratio framing -> [vframed]
   let mainContentAspectRatio = outW / Math.max(1, outH);
   const mainCacheDir = path.join(path.dirname(outClipPath), '.main_cache');
+  let baseFramedW = outW;
+  let baseFramedH = outH;
+  let baseCropOffsetX = 0.5;
   const dynCleanupPaths: string[] = [];
   if (framingMode === 'smart_layout' && smartLayout?.enabled !== false && smartLayout?.intervals?.length) {
     const graph = buildSmartLayoutFilterGraph({
@@ -557,10 +616,16 @@ export async function renderTalkingEditVideo(
     });
     filters.push(...basePlan.filters);
     mainContentAspectRatio = basePlan.mediaAspectRatio;
+    baseFramedW = basePlan.outWidth;
+    baseFramedH = basePlan.outHeight;
+    baseCropOffsetX = basePlan.effOffsetX;
   }
 
   // 2b. Optional Main Resize + Background composition
   let currentVLabel = '[vframed]';
+  const hasSegmentCrops = Boolean(
+    params.mainTransform?.timeSegments?.some((seg) => Boolean(seg.crop))
+  );
   const mainCanvasPlan = await buildMainCanvasTransformAndBackgroundPlan({
     inVideoLabel: '[vframed]',
     outVideoLabel: '[vframed_main]',
@@ -569,15 +634,23 @@ export async function renderTalkingEditVideo(
     durationSec: editedDuration,
     mainTransform: params.mainTransform,
     mainBackground: params.mainBackground,
+    manualCrop: hasSegmentCrops ? params.manualCrop : null,
     cacheDir: mainCacheDir,
     firstInputIndex: nextInputIdx,
     mediaAspectRatio: mainContentAspectRatio,
+    inVideoWidth: baseFramedW,
+    inVideoHeight: baseFramedH,
+    cropOffsetX: baseCropOffsetX,
+    fps: Math.max(24, Math.min(60, Math.round(params.srcFps ?? 30))),
   });
   if (mainCanvasPlan.applied) {
     inputArgs.push(...mainCanvasPlan.inputArgs);
     filters.push(...mainCanvasPlan.filterChain);
     nextInputIdx += mainCanvasPlan.inputCount;
     currentVLabel = mainCanvasPlan.outLabel;
+    if (mainCanvasPlan.cleanupPaths?.length) {
+      dynCleanupPaths.push(...mainCanvasPlan.cleanupPaths);
+    }
   }
 
   // 3. Auto Zoom (or legacy Talking Smart Zoom) centered around detected face/speaker -> [vzoom]

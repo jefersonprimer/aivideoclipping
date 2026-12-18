@@ -90,6 +90,7 @@ export function ProjectsView({
   const [sortOrder, setSortOrder] = useState<SortOrder>('recent');
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('grid');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
 
   const runningCount = useMemo(
@@ -141,8 +142,15 @@ export function ProjectsView({
   const handleDelete = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     setDeletingId(id);
+    setDeleteError(null);
     try {
       await onDeleteProject(id);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível excluir o projeto. Tente novamente.'
+      );
     } finally {
       setDeletingId(null);
     }
@@ -194,6 +202,25 @@ export function ProjectsView({
           Novo Projeto
         </button>
       </div>
+
+      {deleteError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-950/40 px-4 py-2.5 text-sm text-red-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+            <span className="truncate">{deleteError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteError(null)}
+            className="text-xs font-medium text-red-300 hover:text-white shrink-0 cursor-pointer"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* Controls Bar */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">

@@ -21,6 +21,7 @@ import {
   normalizePipHexColor,
   sanitizeClientBorderImageTransform,
 } from './pipOverlayUtils';
+import { sanitizeMainTimeSegments } from '../../lib/mainTransformTimeline';
 
 export const MEDIA_DND_MIME = 'application/x-clipper-media';
 
@@ -390,7 +391,15 @@ export function computeMainStageBoxLayout(params: {
   } = params;
 
   const canvasRatio = getCanvasAspectNumeric(aspectRatio);
-  const scale = clamp(Number(transform?.scale ?? 1), 0.2, 1, 1);
+  const scale = clamp(Number(transform?.scale ?? 1), 0.15, 1, 1);
+  const boxWCap =
+    typeof transform?.width === 'number' && Number.isFinite(transform.width)
+      ? clamp(transform.width, 0.15, 1, scale)
+      : scale;
+  const boxHCap =
+    typeof transform?.height === 'number' && Number.isFinite(transform.height)
+      ? clamp(transform.height, 0.15, 1, scale)
+      : scale;
   const fitMode: TimelineMediaOverlayFit =
     transform?.fitMode === 'contain' ||
     (!transform?.fitMode && fallbackFitMode === 'contain')
@@ -414,8 +423,8 @@ export function computeMainStageBoxLayout(params: {
       ? sanitizeClientBorderImageTransform(transform.borderImageTransform)
       : undefined;
 
-  let widthNorm = scale;
-  let heightNorm = scale;
+  let widthNorm = boxWCap;
+  let heightNorm = boxHCap;
   if (fitMode === 'contain') {
     let effMediaAspect = canvasRatio;
     if (framingMode === 'split_screen' || framingMode === 'smart_layout') {
@@ -428,17 +437,17 @@ export function computeMainStageBoxLayout(params: {
       effMediaAspect = Math.max(0.15, safeW / safeH);
     }
 
-    if (effMediaAspect >= canvasRatio) {
-      widthNorm = scale;
+    if ((boxWCap * canvasRatio) / effMediaAspect <= boxHCap) {
+      widthNorm = boxWCap;
       heightNorm = Math.min(
-        scale,
-        Math.max(0.05, scale * (canvasRatio / effMediaAspect))
+        boxHCap,
+        Math.max(0.05, boxWCap * (canvasRatio / effMediaAspect))
       );
     } else {
-      heightNorm = scale;
+      heightNorm = boxHCap;
       widthNorm = Math.min(
-        scale,
-        Math.max(0.05, scale * (effMediaAspect / canvasRatio))
+        boxWCap,
+        Math.max(0.05, boxHCap * (effMediaAspect / canvasRatio))
       );
     }
   }
@@ -476,7 +485,8 @@ export function computeMainStageBoxLayout(params: {
     borderImageFilename,
     borderImageTransform,
     isIdentity:
-      scale >= 0.995 &&
+      boxWCap >= 0.995 &&
+      boxHCap >= 0.995 &&
       fitMode === 'cover' &&
       borderRadius === 0 &&
       borderWidth === 0 &&
@@ -490,7 +500,17 @@ export function sanitizeClientMainTransform(
   raw?: Partial<TimelineMainTransformConfig> | null
 ): TimelineMainTransformConfig | null {
   if (!raw) return null;
-  const scale = Number(clamp(Number(raw.scale ?? 1), 0.2, 1, 1).toFixed(3));
+  const scale = Number(clamp(Number(raw.scale ?? 1), 0.15, 1, 1).toFixed(3));
+  const hasWidth = typeof raw.width === 'number' && Number.isFinite(raw.width);
+  const hasHeight = typeof raw.height === 'number' && Number.isFinite(raw.height);
+  const width = hasWidth
+    ? Number(clamp(raw.width as number, 0.15, 1, scale).toFixed(3))
+    : undefined;
+  const height = hasHeight
+    ? Number(clamp(raw.height as number, 0.15, 1, scale).toFixed(3))
+    : undefined;
+  const effW = width ?? scale;
+  const effH = height ?? scale;
   const fitMode: TimelineMediaOverlayFit =
     raw.fitMode === 'contain' ? 'contain' : 'cover';
   const borderRadius = Math.round(
@@ -516,21 +536,26 @@ export function sanitizeClientMainTransform(
     borderImageRelativePath && raw.borderImageTransform
       ? sanitizeClientBorderImageTransform(raw.borderImageTransform)
       : undefined;
+  const timeSegments = sanitizeMainTimeSegments(raw.timeSegments);
   if (
-    scale >= 0.995 &&
+    effW >= 0.995 &&
+    effH >= 0.995 &&
     fitMode === 'cover' &&
     borderRadius === 0 &&
     borderWidth === 0 &&
     !flipX &&
     !flipY &&
-    !borderImageRelativePath
+    !borderImageRelativePath &&
+    timeSegments.length === 0
   ) {
     return null;
   }
   return {
-    scale,
-    x: Number(clamp(Number(raw.x ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
-    y: Number(clamp(Number(raw.y ?? (1 - scale) / 2), 0, 0.85, 0).toFixed(3)),
+    scale: Number(Math.max(scale, effW, effH).toFixed(3)),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    x: Number(clamp(Number(raw.x ?? (1 - effW) / 2), 0, 0.85, 0).toFixed(3)),
+    y: Number(clamp(Number(raw.y ?? (1 - effH) / 2), 0, 0.85, 0).toFixed(3)),
     fitMode,
     borderRadius,
     ...(borderWidth > 0 ? { borderWidth, borderColor } : {}),
@@ -543,6 +568,7 @@ export function sanitizeClientMainTransform(
           ...(borderImageTransform ? { borderImageTransform } : {}),
         }
       : {}),
+    ...(timeSegments.length > 0 ? { timeSegments } : {}),
   };
 }
 

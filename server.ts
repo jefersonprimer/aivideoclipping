@@ -587,9 +587,6 @@ const sfxUpload = multer({
 });
 
 async function bootstrap() {
-  await ensureBuiltinSfxLibrary().catch((err) => {
-    console.warn('Falha ao inicializar biblioteca Auto SFX padrão:', err);
-  });
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
@@ -686,23 +683,41 @@ async function bootstrap() {
     res.json({ project });
   });
 
-  app.delete('/api/v1/projects/:id', (req, res) => {
-    const state = db.get();
-    const idx = state.projects.findIndex((p) => p.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Projeto não encontrado.' });
-      return;
-    }
-    const [removed] = state.projects.splice(idx, 1);
-    state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== removed.id);
-    state.mediaLibrary = (state.mediaLibrary ?? []).filter((m) => m.projectId !== removed.id);
-    state.transcripts = state.transcripts.filter((t) => t.projectId !== removed.id);
-    state.clips = state.clips.filter((c) => c.projectId !== removed.id);
-    state.jobs = state.jobs.filter((j) => j.projectId !== removed.id);
-    db.commit();
+  app.delete('/api/v1/projects/:id', async (req, res) => {
+    try {
+      const state = db.get();
+      const idx = state.projects.findIndex((p) => p.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Projeto não encontrado.' });
+        return;
+      }
 
-    storage.deleteProjectFiles(removed.id);
-    res.json({ deleted: true });
+      const projectId = state.projects[idx].id;
+      for (const job of state.jobs) {
+        if (job.projectId === projectId) {
+          cancelJob(job.id);
+        }
+      }
+      for (const clip of state.clips) {
+        if (clip.projectId === projectId) {
+          cancelInFlightClipRender(clip.id);
+        }
+      }
+
+      const [removed] = state.projects.splice(idx, 1);
+      state.mediaFiles = state.mediaFiles.filter((m) => m.projectId !== removed.id);
+      state.mediaLibrary = (state.mediaLibrary ?? []).filter((m) => m.projectId !== removed.id);
+      state.transcripts = state.transcripts.filter((t) => t.projectId !== removed.id);
+      state.clips = state.clips.filter((c) => c.projectId !== removed.id);
+      state.jobs = state.jobs.filter((j) => j.projectId !== removed.id);
+      db.commit();
+
+      await storage.deleteProjectFilesAsync(removed.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao excluir projeto.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // Upload video file to local storage + run FFprobe + thumbnail
@@ -8241,6 +8256,26 @@ async function bootstrap() {
     res.json({ settings: state.settings });
   });
 
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (req.path.startsWith('/api/')) {
+        const msg = err instanceof Error ? err.message : 'Erro interno do servidor.';
+        res.status(500).json({ error: msg });
+        return;
+      }
+      next(err);
+    }
+  );
+
   // Frontend serving: Vite dev middleware in development, static dist/ in production
   const distDir = path.resolve(process.cwd(), 'dist');
   if (process.env.NODE_ENV === 'production' && fs.existsSync(distDir)) {
@@ -8259,6 +8294,9 @@ async function bootstrap() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`AI Video Clipper ativo em http://0.0.0.0:${PORT}`);
+    void ensureBuiltinSfxLibrary().catch((err) => {
+      console.warn('Falha ao inicializar biblioteca Auto SFX padrão:', err);
+    });
   });
 }
 

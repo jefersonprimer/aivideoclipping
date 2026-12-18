@@ -263,28 +263,31 @@ function updateJob(
 ): ProcessingJob {
   Object.assign(job, patch);
   job.etaSeconds = computeJobEtaSeconds(job);
+  const projectStillExists = db.get().projects.some((p) => p.id === job.projectId);
   db.commit();
   const snapshot = { ...job };
   jobEmitter.emit(`job:${job.id}`, snapshot);
   jobEmitter.emit('job:any', snapshot);
-  const cpRel = path.join('job_checkpoints', job.projectId, `${job.id}.json`);
-  void storage
-    .saveBuffer(
-      cpRel,
-      Buffer.from(
-        JSON.stringify({
-          jobId: job.id,
-          projectId: job.projectId,
-          status: job.status,
-          progress: job.progress,
-          message: job.message,
-          etaSeconds: job.etaSeconds,
-          updatedAt: new Date().toISOString(),
-        }),
-        'utf-8'
+  if (projectStillExists) {
+    const cpRel = path.join('job_checkpoints', job.projectId, `${job.id}.json`);
+    void storage
+      .saveBuffer(
+        cpRel,
+        Buffer.from(
+          JSON.stringify({
+            jobId: job.id,
+            projectId: job.projectId,
+            status: job.status,
+            progress: job.progress,
+            message: job.message,
+            etaSeconds: job.etaSeconds,
+            updatedAt: new Date().toISOString(),
+          }),
+          'utf-8'
+        )
       )
-    )
-    .catch(() => undefined);
+      .catch(() => undefined);
+  }
   return job;
 }
 

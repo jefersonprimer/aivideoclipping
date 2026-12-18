@@ -1996,6 +1996,7 @@ export async function buildFfmpegPipOverlayPlan(params: {
 
   const safeDurNum = Math.max(0.5, clipDurationSec);
   const safeDur = safeDurNum.toFixed(3);
+  const resolvedFps = Math.max(24, Math.min(60, Math.round(params.fps ?? 30)));
   const timelineOffsetSec = Math.max(0, Number(params.timelineOffsetSec ?? 0) || 0);
   const constrainToMainWindow = Boolean(
     params.constrainToMainWindow || timelineOffsetSec > 0.005
@@ -2045,7 +2046,10 @@ export async function buildFfmpegPipOverlayPlan(params: {
   }
 
   if (borderInputIdx !== undefined && !customBorderPngPath) {
-    filterChain.push(`${pipStreamLabel}[${borderInputIdx}:v]overlay=0:0:repeatlast=1[pip_bordered]`);
+    filterChain.push(
+      `[${borderInputIdx}:v]format=rgba,loop=loop=-1:size=1:start=0,fps=${resolvedFps},setpts=PTS-STARTPTS[pip_solid_bdr]`
+    );
+    filterChain.push(`${pipStreamLabel}[pip_solid_bdr]overlay=0:0:shortest=1[pip_bordered]`);
     pipStreamLabel = '[pip_bordered]';
   }
 
@@ -2062,8 +2066,9 @@ export async function buildFfmpegPipOverlayPlan(params: {
     const bdrH = Math.max(16, Math.min(outHeight * 2, Math.round((dims.pipH * bTx.height) / 2) * 2));
     const bdrXPx = Math.round(dims.xPx + bTx.x * dims.pipW);
     const bdrYOffsetPx = Math.round(bTx.y * dims.pipH);
+    const bdrYOffsetStr = bdrYOffsetPx >= 0 ? `+${bdrYOffsetPx}` : `${bdrYOffsetPx}`;
     const bdrYExpr = pip.animationEnabled
-      ? `(${yExpr})+${bdrYOffsetPx}`
+      ? `(${yExpr})${bdrYOffsetStr}`
       : String(dims.yPx + bdrYOffsetPx);
     const pipBorderOpacity = clamp(
       Number(pip.opacity ?? 1) * (bTx.opacity ?? 1),
@@ -2078,10 +2083,10 @@ export async function buildFfmpegPipOverlayPlan(params: {
       `${inVideoLabel}${pipStreamLabel}overlay=x=${dims.xPx}:y='${yExpr}':eof_action=pass${visEnableArg}[pip_base_comp]`
     );
     filterChain.push(
-      `[${borderInputIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter}[pip_custom_bdr]`
+      `[${borderInputIdx}:v]scale=${bdrW}:${bdrH}:flags=lanczos,setsar=1,format=rgba${opacityFilter},loop=loop=-1:size=1:start=0,fps=${resolvedFps},setpts=PTS-STARTPTS[pip_custom_bdr]`
     );
     filterChain.push(
-      `[pip_base_comp][pip_custom_bdr]overlay=x=${bdrXPx}:y='${bdrYExpr}':repeatlast=1:eof_action=pass${visEnableArg},format=yuv420p,setsar=1${outVideoLabel}`
+      `[pip_base_comp][pip_custom_bdr]overlay=x=${bdrXPx}:y='${bdrYExpr}':shortest=1${visEnableArg},format=yuv420p,setsar=1${outVideoLabel}`
     );
   } else {
     filterChain.push(

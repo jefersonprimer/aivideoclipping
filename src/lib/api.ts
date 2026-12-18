@@ -187,7 +187,8 @@ async function fetchWithRetry(
   }) => void
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
-  const retryable503 = method === 'GET' || method === 'HEAD';
+  const retryableRead = method === 'GET' || method === 'HEAD';
+  const retryableGateway = retryableRead || method === 'DELETE';
   const signal = init?.signal ?? undefined;
 
   await acquireRequestSlot();
@@ -203,18 +204,34 @@ async function fetchWithRetry(
         await sleepMs(staggered, signal);
       }
 
-      const res = await fetch(url, init);
+      let res: Response;
+      try {
+        res = await fetch(url, init);
+      } catch (err) {
+        if (attempt < maxRetries && retryableRead && !(err instanceof ExportCancelledError)) {
+          const waitMs = Math.min(8000, 800 * Math.pow(2, attempt));
+          await sleepMs(waitMs, signal);
+          continue;
+        }
+        throw err;
+      }
+
+      const isGatewayTransient = res.status === 502 || res.status === 503 || res.status === 504;
       const shouldRetry =
         attempt < maxRetries &&
-        (res.status === 429 || (retryable503 && res.status === 503));
+        (res.status === 429 ||
+          (retryableRead && isGatewayTransient) ||
+          (retryableGateway && res.status === 502 && attempt < 2));
       if (!shouldRetry) {
         return res;
       }
 
       const retryAfter = parseRetryAfterMs(res);
       const backoff =
-        Math.min(25000, 1500 * Math.pow(2, attempt)) +
-        Math.floor(Math.random() * 500);
+        res.status === 502
+          ? 900 * (attempt + 1)
+          : Math.min(25000, 1500 * Math.pow(2, attempt)) +
+            Math.floor(Math.random() * 500);
       const waitMs = retryAfter ?? backoff;
       if (res.status === 429) {
         rateLimitCooldownUntil = Math.max(
@@ -312,11 +329,29 @@ export const api = {
         body: JSON.stringify(payload),
       });
     },
-    delete: (id: string) => {
+    delete: async (id: string) => {
       invalidateCachePrefix('/api/v1/projects');
-      return request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
-        method: 'DELETE',
-      });
+      try {
+        return await request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
+          method: 'DELETE',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        // If a transient gateway error interrupted an already-completed deletion, confirm via list/get or retry once
+        if (msg.includes('(502)') || msg.includes('(503)') || msg.includes('(504)')) {
+          await sleepMs(900);
+          const check = await fetchWithRetry(`/api/v1/projects/${id}`, undefined, 1).catch(
+            () => null
+          );
+          if (check && check.status === 404) {
+            return { deleted: true };
+          }
+          return request<{ deleted: boolean }>(`/api/v1/projects/${id}`, {
+            method: 'DELETE',
+          });
+        }
+        throw err;
+      }
     },
     uploadVideo: async (
       projectId: string,

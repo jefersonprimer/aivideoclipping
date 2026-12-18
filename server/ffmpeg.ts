@@ -1380,6 +1380,9 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     cacheDir: mainCacheDir,
     firstInputIndex: 1 + audioPlan.extraInputCount,
     mediaAspectRatio: 1080 / 1920,
+    inVideoWidth: 1080,
+    inVideoHeight: 1920,
+    fps: Math.max(24, Math.min(60, Math.round(params.srcFps ?? 30))),
   });
   filters.push(...mainCanvasPlan.filterChain);
 
@@ -1491,7 +1494,7 @@ async function renderAdaptiveSpeakerVideo(params: RenderClipParams & { adaptiveF
     }
     throw err;
   } finally {
-    for (const cp of pipPlan.cleanupPaths ?? []) {
+    for (const cp of [...(mainCanvasPlan.cleanupPaths ?? []), ...(pipPlan.cleanupPaths ?? [])]) {
       await fs.promises.rm(cp, { force: true }).catch(() => undefined);
     }
   }
@@ -1662,6 +1665,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       cacheDir: pipCacheDir,
       firstInputIndex: 1 + audioPlan.extraInputCount + dynInputCount,
       mediaAspectRatio: renderedOutW / Math.max(1, renderedOutH),
+      inVideoWidth: renderedOutW,
+      inVideoHeight: renderedOutH,
+      fps: resolvedSrcFps,
     });
     filters.push(...mainCanvasPlan.filterChain);
 
@@ -1766,7 +1772,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       }
       throw err;
     } finally {
-      for (const cp of [...dynCleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
+      for (const cp of [...dynCleanupPaths, ...(mainCanvasPlan.cleanupPaths ?? []), ...(pipPlan.cleanupPaths ?? [])]) {
         await fs.promises.rm(cp, { force: true }).catch(() => undefined);
       }
     }
@@ -1816,6 +1822,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         cacheDir: pipCacheDir,
         firstInputIndex: 1 + audioPlan.extraInputCount + dynGraph.extraInputCount,
         mediaAspectRatio: 1080 / 1920,
+        inVideoWidth: 1080,
+        inVideoHeight: 1920,
+        fps: resolvedSrcFps,
       });
       const prePipOvPlan = await buildFfmpegMediaOverlaysPlan({
         overlayItems: params.prePipMediaOverlays ?? [],
@@ -1937,7 +1946,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         }
         throw err;
       } finally {
-        for (const cp of [...dynGraph.cleanupPaths, ...(pipPlan.cleanupPaths ?? [])]) {
+        for (const cp of [...dynGraph.cleanupPaths, ...(mainCanvasPlan.cleanupPaths ?? []), ...(pipPlan.cleanupPaths ?? [])]) {
           await fs.promises.rm(cp, { force: true }).catch(() => undefined);
         }
       }
@@ -1985,6 +1994,9 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         cacheDir: pipCacheDir,
         firstInputIndex: 1 + audioPlan.extraInputCount,
         mediaAspectRatio: 1080 / 1920,
+        inVideoWidth: 1080,
+        inVideoHeight: 1920,
+        fps: resolvedSrcFps,
       });
       const prePipOvPlan = await buildFfmpegMediaOverlaysPlan({
         overlayItems: params.prePipMediaOverlays ?? [],
@@ -2103,7 +2115,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         }
         throw err;
       } finally {
-        for (const cp of pipPlan.cleanupPaths ?? []) {
+        for (const cp of [...(mainCanvasPlan.cleanupPaths ?? []), ...(pipPlan.cleanupPaths ?? [])]) {
           await fs.promises.rm(cp, { force: true }).catch(() => undefined);
         }
       }
@@ -2118,13 +2130,22 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       params.mainBackground &&
         (params.mainBackground.type === 'color' || params.mainBackground.type === 'image')
     );
+    const hasSegmentCrops = Boolean(
+      params.mainTransform?.timeSegments?.some((seg) => Boolean(seg.crop))
+    );
     const hasMainTransform = Boolean(
       params.mainTransform &&
         (params.mainTransform.scale < 0.995 ||
+          (params.mainTransform.width ?? 1) < 0.995 ||
+          (params.mainTransform.height ?? 1) < 0.995 ||
+          Boolean(params.mainTransform.timeSegments?.length) ||
           params.mainTransform.fitMode === 'contain' ||
           (params.mainTransform.borderRadius ?? 0) > 0 ||
           (params.mainTransform.borderWidth ?? 0) > 0 ||
-          Boolean(params.mainTransform.borderImageRelativePath))
+          Boolean(params.mainTransform.flipX) ||
+          Boolean(params.mainTransform.flipY) ||
+          Boolean(params.mainTransform.borderImageRelativePath) ||
+          hasSegmentCrops)
     );
     const wantsContainMain = params.mainTransform?.fitMode === 'contain';
 
@@ -2152,7 +2173,16 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
 
     let baseFilters: string[];
     let mainContentAspectRatio = targetRatio;
-    if (params.manualCrop) {
+    let baseInWidth = outW;
+    let baseInHeight = outH;
+    let baseCropOffsetX = 0.5;
+    if (hasSegmentCrops) {
+      baseFilters = [`${vSourceLabel}setsar=1[vbase]`];
+      mainContentAspectRatio = srcRatio;
+      baseInWidth = srcWidth;
+      baseInHeight = srcHeight;
+      baseCropOffsetX = cropOffsetX;
+    } else if (params.manualCrop) {
       const { cropW: mcW, cropH: mcH, cropX: mcX, cropY: mcY } = computeEvenCropPixels(
         params.manualCrop,
         srcWidth,
@@ -2160,11 +2190,17 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       );
       const mcRatio = mcW / Math.max(1, mcH);
       const ratioMatches = Math.abs(mcRatio - targetRatio) < 0.025;
-      if (wantsContainMain || (params.manualCrop.fitMode !== 'cover' && !ratioMatches && (hasCustomMainBg || hasMainTransform))) {
+      if (
+        wantsContainMain ||
+        (hasCustomMainBg || (hasMainTransform && !pipSwapNonCornerForExport)) &&
+          (params.manualCrop.fitMode !== 'cover' ? !ratioMatches : true)
+      ) {
         baseFilters = [
           `${vSourceLabel}crop=${mcW}:${mcH}:${mcX}:${mcY},setsar=1[vbase]`,
         ];
         mainContentAspectRatio = mcRatio;
+        baseInWidth = mcW;
+        baseInHeight = mcH;
       } else if (params.manualCrop.fitMode === 'cover') {
         baseFilters = [
           `${vSourceLabel}crop=${mcW}:${mcH}:${mcX}:${mcY},scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1[vbase]`,
@@ -2192,6 +2228,8 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           ? innerRatioMap[params.fitCropRatio]
           : null;
       let innerCropPrefix = '';
+      let fitCroppedW = srcWidth;
+      let fitCroppedH = srcHeight;
       if (innerTargetRatio) {
         let inW = srcWidth - (srcWidth % 2);
         let inH = srcHeight - (srcHeight % 2);
@@ -2210,12 +2248,16 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         const inX = Math.max(0, Math.round((srcWidth - inW) * clampedOffset));
         const inY = Math.max(0, Math.round((srcHeight - inH) / 2));
         innerCropPrefix = `crop=${inW}:${inH}:${inX}:${inY},`;
+        fitCroppedW = inW;
+        fitCroppedH = inH;
       }
       if (hasCustomMainBg || hasMainTransform) {
         baseFilters = [
           `${vSourceLabel}${innerCropPrefix}setsar=1[vbase]`,
         ];
         mainContentAspectRatio = innerTargetRatio ?? srcRatio;
+        baseInWidth = fitCroppedW;
+        baseInHeight = fitCroppedH;
       } else {
         baseFilters = [
           `${vSourceLabel}split=2[vfit_bg_src][vfit_fg_src]`,
@@ -2229,6 +2271,15 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
         `${vSourceLabel}setsar=1[vbase]`,
       ];
       mainContentAspectRatio = srcRatio;
+      baseInWidth = srcWidth;
+      baseInHeight = srcHeight;
+    } else if ((hasMainTransform && !pipSwapNonCornerForExport) || hasCustomMainBg) {
+      baseFilters = [
+        `${vSourceLabel}setsar=1[vbase]`,
+      ];
+      baseInWidth = srcWidth;
+      baseInHeight = srcHeight;
+      baseCropOffsetX = cropOffsetX;
     } else {
       baseFilters = [
         `${vSourceLabel}crop=${cropW}:${cropH}:${Math.max(0, cropX)}:${Math.max(0, cropY)},scale=${outW}:${outH}:flags=lanczos,setsar=1[vbase]`,
@@ -2239,6 +2290,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
     const hasPrePipOverlays = Boolean(params.prePipMediaOverlays?.length);
     const bypassBaseForPipSwap = Boolean(
       !hasPrePipOverlays &&
+        !hasSegmentCrops &&
         pipSwapActiveForExport &&
         !params.manualCrop &&
         params.selectedAiLayout !== 'fit' &&
@@ -2265,7 +2317,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       }
     );
     const mainCanvasPlan = bypassBaseForPipSwap
-      ? { inputArgs: [], inputCount: 0, filterChain: [], outLabel: vSourceLabel }
+      ? { inputArgs: [], inputCount: 0, filterChain: [], outLabel: vSourceLabel, cleanupPaths: [] }
       : await buildMainCanvasTransformAndBackgroundPlan({
           inVideoLabel: '[vbase]',
           outVideoLabel: '[vbase_main]',
@@ -2274,9 +2326,14 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
           durationSec: effectiveDuration,
           mainTransform: mainTransformForCanvasPlan,
           mainBackground: pipSwapActiveForExport ? null : params.mainBackground,
+          manualCrop: hasSegmentCrops ? params.manualCrop : null,
           cacheDir: pipCacheDir,
           firstInputIndex: 1 + audioPlan.extraInputCount,
           mediaAspectRatio: mainContentAspectRatio,
+          inVideoWidth: baseInWidth,
+          inVideoHeight: baseInHeight,
+          cropOffsetX: baseCropOffsetX,
+          fps: resolvedSrcFps,
         });
     const prePipOvPlan = await buildFfmpegMediaOverlaysPlan({
       overlayItems: params.prePipMediaOverlays ?? [],
@@ -2394,7 +2451,7 @@ export async function renderClipVideo(params: RenderClipParams): Promise<void> {
       }
       throw err;
     } finally {
-      for (const cp of pipPlan.cleanupPaths ?? []) {
+      for (const cp of [...(mainCanvasPlan.cleanupPaths ?? []), ...(pipPlan.cleanupPaths ?? [])]) {
         await fs.promises.rm(cp, { force: true }).catch(() => undefined);
       }
     }

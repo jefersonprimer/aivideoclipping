@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
   Coins,
   Copy,
   Crop,
@@ -123,6 +124,10 @@ import {
   sanitizeClientMainTransform,
   sanitizeClientMediaSequence,
 } from './timelineMediaUtils';
+import {
+  resolveMainTransformAtTime,
+  sanitizeMainTimeSegments,
+} from '../../lib/mainTransformTimeline';
 import { DynamicLayoutAnimationPanel } from './DynamicLayoutAnimationPanel';
 import { AudioMuteZonesPanel } from './AudioMuteZonesPanel';
 import {
@@ -725,6 +730,7 @@ export function ClipEditorView({
   const [manualCrop, setManualCrop] = useState<MediaCropRect | null>(null);
   const [cropEditorTarget, setCropEditorTarget] = useState<
     | { kind: 'main' }
+    | { kind: 'main_segment'; id: string }
     | { kind: 'pip' }
     | { kind: 'overlay'; id: string }
     | { kind: 'sequence'; edge: 'before' | 'after'; id: string }
@@ -1164,24 +1170,54 @@ export function ClipEditorView({
 
   const effectiveMainDurationSec = Math.max(0.5, effectiveMainMedia.durationSec);
 
+  const hasMainTimeSegments = Boolean(mainTransform?.timeSegments?.length);
+  const mainClipDurSec = Math.max(1, endTime - startTime);
+  const mainRelPlayheadSec = useMemo(() => {
+    const raw =
+      isPlaying &&
+      (hasMainTimeSegments ||
+        (pipOverlay.enabled &&
+          (pipOverlay.animationEnabled || pipOverlay.visibilityWindowEnabled)))
+        ? pipAnimTimeSec
+        : Math.max(0, currentTime - startTime);
+    return Math.max(0, raw);
+  }, [
+    isPlaying,
+    hasMainTimeSegments,
+    pipOverlay.enabled,
+    pipOverlay.animationEnabled,
+    pipOverlay.visibilityWindowEnabled,
+    pipAnimTimeSec,
+    currentTime,
+    startTime,
+  ]);
+
+  const resolvedMainAtPlayhead = useMemo(
+    () =>
+      resolveMainTransformAtTime(mainTransform, mainRelPlayheadSec, mainClipDurSec),
+    [mainTransform, mainRelPlayheadSec, mainClipDurSec]
+  );
+  const activeMainTimeSegment = resolvedMainAtPlayhead.activeSegment;
+  const effectiveMainCrop = resolvedMainAtPlayhead.activeSegmentCrop ?? manualCrop;
+
   const mainStageBoxLayout = useMemo(
     () =>
       computeMainStageBoxLayout({
-        transform: mainTransform,
+        transform: resolvedMainAtPlayhead.transform,
         aspectRatio,
         mediaWidth: effectiveMainMedia.width,
         mediaHeight: effectiveMainMedia.height,
-        manualCrop,
+        manualCrop: effectiveMainCrop,
         framingMode,
         fallbackFitMode: effectiveMainMedia.fitMode,
       }),
     [
-      mainTransform,
+      resolvedMainAtPlayhead.transform,
       aspectRatio,
       effectiveMainMedia.width,
       effectiveMainMedia.height,
       effectiveMainMedia.fitMode,
-      manualCrop,
+      effectiveMainCrop,
       framingMode,
     ]
   );
@@ -4851,7 +4887,10 @@ export function ClipEditorView({
     () =>
       isPipVisibleAtTime(
         pipOverlay,
-        pipOverlay.animationEnabled && isPlaying ? pipAnimTimeSec : relPlayheadSec,
+        (pipOverlay.animationEnabled || pipOverlay.visibilityWindowEnabled) &&
+          isPlaying
+          ? pipAnimTimeSec
+          : relPlayheadSec,
         clipDuration
       ),
     [pipOverlay, isPlaying, pipAnimTimeSec, relPlayheadSec, clipDuration]
@@ -4875,14 +4914,15 @@ export function ClipEditorView({
 
   latestRelPlayheadRef.current = relPlayheadSec;
 
-  // 60fps continuous constant-speed up/down loop clock during playback
+  // 60fps continuous clock during playback for PiP animations, visibility windows & main time segments
   useEffect(() => {
     const active =
       previewMode === 'live' &&
       compareView === 'after' &&
-      pipOverlay.enabled &&
-      pipOverlay.animationEnabled &&
-      Boolean(pipStreamUrl);
+      (hasMainTimeSegments ||
+        (pipOverlay.enabled &&
+          (pipOverlay.animationEnabled || pipOverlay.visibilityWindowEnabled) &&
+          Boolean(pipStreamUrl)));
 
     if (!active || !isPlaying) {
       pipAnimClockRef.current = relPlayheadSec;
@@ -4915,8 +4955,10 @@ export function ClipEditorView({
     isPlaying,
     previewMode,
     compareView,
+    hasMainTimeSegments,
     pipOverlay.enabled,
     pipOverlay.animationEnabled,
+    pipOverlay.visibilityWindowEnabled,
     pipStreamUrl,
   ]);
 
@@ -5983,6 +6025,25 @@ export function ClipEditorView({
     ) => {
       const resolvedPatch =
         typeof patch === 'function' ? patch(mainStageBoxLayout) : patch;
+      const hasBoxGeoPatch =
+        'scale' in resolvedPatch ||
+        'width' in resolvedPatch ||
+        'height' in resolvedPatch ||
+        'x' in resolvedPatch ||
+        'y' in resolvedPatch ||
+        'fitMode' in resolvedPatch ||
+        'borderRadius' in resolvedPatch;
+
+      const curSourceBox = activeMainTimeSegment ?? mainTransform;
+      const curWidth =
+        'width' in resolvedPatch
+          ? resolvedPatch.width
+          : curSourceBox?.width;
+      const curHeight =
+        'height' in resolvedPatch
+          ? resolvedPatch.height
+          : curSourceBox?.height;
+
       const nextBorderImageRelativePath =
         resolvedPatch.borderImageRelativePath !== undefined
           ? resolvedPatch.borderImageRelativePath || undefined
@@ -6003,8 +6064,11 @@ export function ClipEditorView({
             : nextBorderImageRelativePath
               ? mainTransform?.borderImageTransform
               : undefined;
+
       const nextRaw: TimelineMainTransformConfig = {
         scale: resolvedPatch.scale ?? mainStageBoxLayout.scale,
+        ...(curWidth !== undefined ? { width: curWidth } : {}),
+        ...(curHeight !== undefined ? { height: curHeight } : {}),
         x: resolvedPatch.x ?? mainStageBoxLayout.clampedX,
         y: resolvedPatch.y ?? mainStageBoxLayout.clampedY,
         fitMode: resolvedPatch.fitMode ?? mainStageBoxLayout.fitMode,
@@ -6022,46 +6086,90 @@ export function ClipEditorView({
         aspectRatio,
         mediaWidth: effectiveMainMedia.width,
         mediaHeight: effectiveMainMedia.height,
-        manualCrop,
+        manualCrop: effectiveMainCrop,
         framingMode,
         fallbackFitMode: nextRaw.fitMode,
       });
-      const sanitized = sanitizeClientMainTransform({
-        scale: nextLayout.scale,
-        x: nextLayout.clampedX,
-        y: nextLayout.clampedY,
-        fitMode: nextLayout.fitMode,
-        borderRadius: nextLayout.borderRadius,
-        borderWidth: nextLayout.borderWidth,
-        borderColor: nextLayout.borderColor,
-        flipX: nextLayout.flipX,
-        flipY: nextLayout.flipY,
-        borderImageRelativePath: nextLayout.borderImageRelativePath,
-        borderImageFilename: nextLayout.borderImageFilename,
-        borderImageTransform: nextLayout.borderImageTransform,
-      });
-      setMainTransform(sanitized);
-      if (
-        resolvedPatch.fitMode !== undefined &&
-        mainSource &&
-        mainSource.fitMode !== nextLayout.fitMode
-      ) {
-        setMainSource((prev) =>
-          prev ? { ...prev, fitMode: nextLayout.fitMode } : prev
+
+      if (activeMainTimeSegment && hasBoxGeoPatch && mainTransform?.timeSegments?.length) {
+        const effW = Number(nextLayout.widthNorm.toFixed(3));
+        const effH = Number(nextLayout.heightNorm.toFixed(3));
+        const nextSegments = sanitizeMainTimeSegments(
+          mainTransform.timeSegments.map((seg) =>
+            seg.id === activeMainTimeSegment.id
+              ? {
+                  ...seg,
+                  scale: Number(Math.max(nextLayout.scale, effW, effH).toFixed(3)),
+                  width: curWidth !== undefined ? effW : undefined,
+                  height: curHeight !== undefined ? effH : undefined,
+                  x: Number(nextLayout.clampedX.toFixed(3)),
+                  y: Number(nextLayout.clampedY.toFixed(3)),
+                  fitMode: nextLayout.fitMode,
+                  borderRadius: nextLayout.borderRadius,
+                }
+              : seg
+          ),
+          clipDuration
         );
+        const sanitized = sanitizeClientMainTransform({
+          scale: mainTransform.scale ?? 1,
+          ...(mainTransform.width !== undefined ? { width: mainTransform.width } : {}),
+          ...(mainTransform.height !== undefined ? { height: mainTransform.height } : {}),
+          x: mainTransform.x ?? 0,
+          y: mainTransform.y ?? 0,
+          fitMode: mainTransform.fitMode ?? 'cover',
+          borderRadius: mainTransform.borderRadius ?? 0,
+          borderWidth: nextLayout.borderWidth,
+          borderColor: nextLayout.borderColor,
+          flipX: nextLayout.flipX,
+          flipY: nextLayout.flipY,
+          borderImageRelativePath: nextLayout.borderImageRelativePath,
+          borderImageFilename: nextLayout.borderImageFilename,
+          borderImageTransform: nextLayout.borderImageTransform,
+          timeSegments: nextSegments,
+        });
+        setMainTransform(sanitized);
+      } else {
+        const sanitized = sanitizeClientMainTransform({
+          scale: nextLayout.scale,
+          ...(curWidth !== undefined ? { width: Number(nextLayout.widthNorm.toFixed(3)) } : {}),
+          ...(curHeight !== undefined ? { height: Number(nextLayout.heightNorm.toFixed(3)) } : {}),
+          x: nextLayout.clampedX,
+          y: nextLayout.clampedY,
+          fitMode: nextLayout.fitMode,
+          borderRadius: nextLayout.borderRadius,
+          borderWidth: nextLayout.borderWidth,
+          borderColor: nextLayout.borderColor,
+          flipX: nextLayout.flipX,
+          flipY: nextLayout.flipY,
+          borderImageRelativePath: nextLayout.borderImageRelativePath,
+          borderImageFilename: nextLayout.borderImageFilename,
+          borderImageTransform: nextLayout.borderImageTransform,
+          timeSegments: mainTransform?.timeSegments,
+        });
+        setMainTransform(sanitized);
+        if (
+          resolvedPatch.fitMode !== undefined &&
+          mainSource &&
+          mainSource.fitMode !== nextLayout.fitMode
+        ) {
+          setMainSource((prev) =>
+            prev ? { ...prev, fitMode: nextLayout.fitMode } : prev
+          );
+        }
       }
       setPreviewMode('live');
       setCompareView('after');
     },
     [
       mainStageBoxLayout,
-      mainTransform?.borderImageRelativePath,
-      mainTransform?.borderImageFilename,
-      mainTransform?.borderImageTransform,
+      activeMainTimeSegment,
+      mainTransform,
+      clipDuration,
       aspectRatio,
       effectiveMainMedia.width,
       effectiveMainMedia.height,
-      manualCrop,
+      effectiveMainCrop,
       framingMode,
       mainSource,
     ]
@@ -6233,10 +6341,13 @@ export function ClipEditorView({
     const startX = e.clientX;
     const startY = e.clientY;
     const initialScale = mainStageBoxLayout.scale;
+    const initialW = mainStageBoxLayout.widthNorm;
+    const initialH = mainStageBoxLayout.heightNorm;
     const initialX = mainStageBoxLayout.clampedX;
     const initialY = mainStageBoxLayout.clampedY;
-    const initialRight = initialX + mainStageBoxLayout.widthNorm;
-    const initialBottom = initialY + mainStageBoxLayout.heightNorm;
+    const initialRight = initialX + initialW;
+    const initialBottom = initialY + initialH;
+    const fitModeCur = mainStageBoxLayout.fitMode;
     let didPushUndo = false;
 
     const onMove = (moveEvt: PointerEvent) => {
@@ -6246,6 +6357,39 @@ export function ClipEditorView({
       }
       const dxNorm = (moveEvt.clientX - startX) / Math.max(1, rect.width);
       const dyNorm = (moveEvt.clientY - startY) / Math.max(1, rect.height);
+
+      if (fitModeCur === 'cover' && !moveEvt.shiftKey) {
+        const rawW =
+          corner === 'ne' || corner === 'se' ? initialW + dxNorm : initialW - dxNorm;
+        const rawH =
+          corner === 'sw' || corner === 'se' ? initialH + dyNorm : initialH - dyNorm;
+        const maxAllowedW =
+          corner === 'nw' || corner === 'sw' ? initialRight : Math.max(0.15, 1 - initialX);
+        const maxAllowedH =
+          corner === 'nw' || corner === 'ne' ? initialBottom : Math.max(0.15, 1 - initialY);
+        const nextW = Number(Math.max(0.15, Math.min(maxAllowedW, rawW)).toFixed(3));
+        const nextH = Number(Math.max(0.15, Math.min(maxAllowedH, rawH)).toFixed(3));
+        const rawNextX =
+          corner === 'nw' || corner === 'sw' ? initialRight - nextW : initialX;
+        const rawNextY =
+          corner === 'nw' || corner === 'ne' ? initialBottom - nextH : initialY;
+        const clampedNextX = Number(
+          Math.max(0, Math.min(Math.max(0, 1 - nextW), rawNextX)).toFixed(3)
+        );
+        const clampedNextY = Number(
+          Math.max(0, Math.min(Math.max(0, 1 - nextH), rawNextY)).toFixed(3)
+        );
+
+        handleUpdateMainTransform({
+          scale: Number(Math.max(nextW, nextH).toFixed(3)),
+          width: nextW,
+          height: nextH,
+          x: clampedNextX,
+          y: clampedNextY,
+        });
+        return;
+      }
+
       const signedDelta =
         corner === 'se'
           ? Math.abs(dxNorm) >= Math.abs(dyNorm)
@@ -6263,15 +6407,24 @@ export function ClipEditorView({
                 ? -dxNorm
                 : dyNorm;
 
-      const nextScale = Number(
-        Math.max(0.2, Math.min(1, initialScale + signedDelta)).toFixed(3)
+      const factor = Math.max(
+        0.15 / Math.max(0.15, Math.min(initialW, initialH)),
+        Math.min(1 / Math.max(0.15, Math.max(initialW, initialH)), 1 + signedDelta)
       );
+      const nextW = Number(Math.max(0.15, Math.min(1, initialW * factor)).toFixed(3));
+      const nextH = Number(Math.max(0.15, Math.min(1, initialH * factor)).toFixed(3));
+      const nextScale = Number(
+        Math.max(0.15, Math.min(1, initialScale + signedDelta)).toFixed(3)
+      );
+      const useCustomDims =
+        fitModeCur === 'cover' && Math.abs(initialW - initialH) > 0.01;
       const nextBox = computeMainStageBoxLayout({
         transform: {
-          scale: nextScale,
+          scale: useCustomDims ? Math.max(nextW, nextH) : nextScale,
+          ...(useCustomDims ? { width: nextW, height: nextH } : {}),
           x: initialX,
           y: initialY,
-          fitMode: mainStageBoxLayout.fitMode,
+          fitMode: fitModeCur,
           borderRadius: mainStageBoxLayout.borderRadius,
           flipX: mainStageBoxLayout.flipX,
           flipY: mainStageBoxLayout.flipY,
@@ -6279,7 +6432,7 @@ export function ClipEditorView({
         aspectRatio,
         mediaWidth: effectiveMainMedia.width,
         mediaHeight: effectiveMainMedia.height,
-        manualCrop,
+        manualCrop: effectiveMainCrop,
         framingMode,
         fallbackFitMode: effectiveMainMedia.fitMode,
       });
@@ -6301,9 +6454,91 @@ export function ClipEditorView({
       );
 
       handleUpdateMainTransform({
-        scale: nextScale,
+        scale: useCustomDims ? Number(Math.max(nextW, nextH).toFixed(3)) : nextScale,
+        width: useCustomDims ? nextW : undefined,
+        height: useCustomDims ? nextH : undefined,
         x: clampedNextX,
         y: clampedNextY,
+      });
+    };
+
+    const onUp = (upEvt: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        if (handleEl.hasPointerCapture(upEvt.pointerId)) {
+          handleEl.releasePointerCapture(upEvt.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const startMainEdgeResize = (
+    edge: 'n' | 's' | 'w' | 'e',
+    ev: React.PointerEvent<HTMLDivElement>
+  ) => {
+    ev.stopPropagation();
+    const parentEl = pipPreviewContainerRef.current;
+    if (!parentEl) return;
+    const handleEl = ev.currentTarget;
+    handleEl.setPointerCapture?.(ev.pointerId);
+    const rect = parentEl.getBoundingClientRect();
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const initialW = mainStageBoxLayout.widthNorm;
+    const initialH = mainStageBoxLayout.heightNorm;
+    const initialX = mainStageBoxLayout.clampedX;
+    const initialY = mainStageBoxLayout.clampedY;
+    const initialRight = initialX + initialW;
+    const initialBottom = initialY + initialH;
+    let didPushUndo = false;
+
+    const onMove = (moveEvt: PointerEvent) => {
+      if (!didPushUndo) {
+        pushEditorSnapshot();
+        didPushUndo = true;
+      }
+      const dxNorm = (moveEvt.clientX - startX) / Math.max(1, rect.width);
+      const dyNorm = (moveEvt.clientY - startY) / Math.max(1, rect.height);
+
+      let nextW = initialW;
+      let nextH = initialH;
+      let nextX = initialX;
+      let nextY = initialY;
+
+      if (edge === 'e') {
+        nextW = Number(
+          Math.max(0.15, Math.min(1 - initialX, initialW + dxNorm)).toFixed(3)
+        );
+      } else if (edge === 'w') {
+        nextW = Number(
+          Math.max(0.15, Math.min(initialRight, initialW - dxNorm)).toFixed(3)
+        );
+        nextX = Number(Math.max(0, initialRight - nextW).toFixed(3));
+      } else if (edge === 's') {
+        nextH = Number(
+          Math.max(0.15, Math.min(1 - initialY, initialH + dyNorm)).toFixed(3)
+        );
+      } else if (edge === 'n') {
+        nextH = Number(
+          Math.max(0.15, Math.min(initialBottom, initialH - dyNorm)).toFixed(3)
+        );
+        nextY = Number(Math.max(0, initialBottom - nextH).toFixed(3));
+      }
+
+      handleUpdateMainTransform({
+        scale: Number(Math.max(nextW, nextH).toFixed(3)),
+        width: nextW,
+        height: nextH,
+        x: nextX,
+        y: nextY,
       });
     };
 
@@ -7896,7 +8131,7 @@ export function ClipEditorView({
       ? 'Tela Dividida'
       : framingMode === 'smart_layout'
         ? 'Smart Layout'
-        : manualCrop
+        : effectiveMainCrop
           ? 'Crop Manual'
           : framingMode === 'manual'
             ? 'Manual'
@@ -7927,7 +8162,7 @@ export function ClipEditorView({
         ? Boolean(activeLayoutTarget.item.crop)
         : isPipCropFocus
           ? Boolean(pipOverlay.crop)
-          : Boolean(manualCrop);
+          : Boolean(effectiveMainCrop);
 
   const railTools: Array<{
     id: typeof inspectorTab;
@@ -8547,6 +8782,13 @@ export function ClipEditorView({
                   setCropEditorTarget({ kind: 'pip' });
                   return;
                 }
+                if (activeMainTimeSegment) {
+                  setCropEditorTarget({
+                    kind: 'main_segment',
+                    id: activeMainTimeSegment.id,
+                  });
+                  return;
+                }
                 setCropEditorTarget({ kind: 'main' });
               }}
               title={
@@ -8558,7 +8800,9 @@ export function ClipEditorView({
                       ? `Recortar ${activeLayoutTarget.edge === 'before' ? 'abertura' : 'encerramento'} (Crop)`
                       : isPipCropFocus
                         ? 'Recortar vídeo PiP (Crop)'
-                        : 'Recortar área do vídeo (Crop)'
+                        : activeMainTimeSegment
+                          ? `Recortar vídeo neste trecho (${activeMainTimeSegment.startSec.toFixed(1)}s–${activeMainTimeSegment.endSec.toFixed(1)}s)`
+                          : 'Recortar área do vídeo (Crop)'
               }
               aria-label="Recortar área (Crop)"
               className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
@@ -8737,6 +8981,85 @@ export function ClipEditorView({
                     onCancel={() => setCropEditorTarget(null)}
                   />
                 );
+              } else if (cropEditorTarget.kind === 'main_segment') {
+                const targetSeg = mainTransform?.timeSegments?.find(
+                  (s) => s.id === cropEditorTarget.id
+                );
+                if (targetSeg) {
+                  const clipDur = Math.max(0.5, endTime - startTime);
+                  const segMidAbs =
+                    startTime +
+                    Math.min(
+                      clipDur,
+                      Math.max(0, (targetSeg.startSec + targetSeg.endSec) / 2)
+                    );
+                  const relCur = Math.max(0, currentTime - startTime);
+                  const openTimeSec =
+                    relCur >= targetSeg.startSec && relCur <= targetSeg.endSec
+                      ? currentTime
+                      : segMidAbs;
+                  return (
+                    <CropStageOverlay
+                      title={`Recortar só webcam · Trecho ${targetSeg.startSec.toFixed(1)}s–${targetSeg.endSec.toFixed(1)}s`}
+                      srcUrl={effectiveMainMedia.streamUrl}
+                      kind={effectiveMainMedia.kind}
+                      srcWidth={effectiveMainMedia.width}
+                      srcHeight={effectiveMainMedia.height}
+                      initialCrop={targetSeg.crop ?? manualCrop}
+                      canvasAspectRatio={aspectRatio}
+                      allowFitModeToggle={true}
+                      defaultFitMode="cover"
+                      initialTimeSec={openTimeSec}
+                      clipStartTime={startTime}
+                      clipEndTime={endTime}
+                      onApply={(nextCrop) => {
+                        pushEditorSnapshot();
+                        const dur = Math.max(0.5, endTime - startTime);
+                        const nextSegments = sanitizeMainTimeSegments(
+                          (mainTransform?.timeSegments ?? []).map((s) =>
+                            s.id === targetSeg.id
+                              ? { ...s, crop: nextCrop ?? undefined }
+                              : s
+                          ),
+                          dur
+                        );
+                        setMainTransform(
+                          sanitizeClientMainTransform({
+                            scale: mainTransform?.scale ?? 1,
+                            ...(mainTransform?.width !== undefined
+                              ? { width: mainTransform.width }
+                              : {}),
+                            ...(mainTransform?.height !== undefined
+                              ? { height: mainTransform.height }
+                              : {}),
+                            x: mainTransform?.x ?? 0,
+                            y: mainTransform?.y ?? 0,
+                            fitMode: mainTransform?.fitMode ?? 'cover',
+                            borderRadius: mainTransform?.borderRadius ?? 0,
+                            borderWidth: mainTransform?.borderWidth,
+                            borderColor: mainTransform?.borderColor,
+                            flipX: mainTransform?.flipX,
+                            flipY: mainTransform?.flipY,
+                            borderImageRelativePath:
+                              mainTransform?.borderImageRelativePath,
+                            borderImageFilename:
+                              mainTransform?.borderImageFilename,
+                            borderImageTransform:
+                              mainTransform?.borderImageTransform,
+                            timeSegments: nextSegments,
+                          })
+                        );
+                        if (relCur < targetSeg.startSec || relCur > targetSeg.endSec) {
+                          seekToAbsolute(segMidAbs);
+                        }
+                        setPreviewMode('live');
+                        setCompareView('after');
+                        setCropEditorTarget(null);
+                      }}
+                      onCancel={() => setCropEditorTarget(null)}
+                    />
+                  );
+                }
               }
 
               return (
@@ -9403,26 +9726,35 @@ export function ClipEditorView({
                           />
                         </div>
                       </div>
-                    ) : manualCrop ? (
+                    ) : (
                       (() => {
                         const boxAspect =
                           (mainStageBoxLayout.widthNorm *
                             getCanvasAspectNumeric(aspectRatio)) /
                           Math.max(0.05, mainStageBoxLayout.heightNorm);
-                        const croppedAspect = getCroppedMediaAspect(
-                          effectiveMainMedia.width,
-                          effectiveMainMedia.height,
-                          manualCrop
-                        );
-                        const viewportStyle = computeCroppedViewportBoxStyle({
-                          containerAspect: boxAspect,
-                          croppedSourceAspect: croppedAspect,
-                          fitMode:
-                            mainStageBoxLayout.fitMode === 'contain'
-                              ? 'contain'
-                              : manualCrop.fitMode ?? 'contain',
-                        });
-                        const innerVideoStyle = computeCroppedInnerElementStyle(manualCrop);
+                        const croppedAspect = effectiveMainCrop
+                          ? getCroppedMediaAspect(
+                              effectiveMainMedia.width,
+                              effectiveMainMedia.height,
+                              effectiveMainCrop
+                            )
+                          : 1;
+                        const viewportStyle = effectiveMainCrop
+                          ? computeCroppedViewportBoxStyle({
+                              containerAspect: boxAspect,
+                              croppedSourceAspect: croppedAspect,
+                              fitMode:
+                                mainStageBoxLayout.fitMode === 'contain'
+                                  ? 'contain'
+                                  : effectiveMainCrop.fitMode ??
+                                    (activeMainTimeSegment?.crop
+                                      ? 'cover'
+                                      : 'contain'),
+                            })
+                          : { width: '100%', height: '100%' };
+                        const innerCropStyle = effectiveMainCrop
+                          ? computeCroppedInnerElementStyle(effectiveMainCrop)
+                          : undefined;
                         return (
                           <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
                             <div
@@ -9438,10 +9770,22 @@ export function ClipEditorView({
                                   alt={effectiveMainMedia.originalFilename}
                                   draggable={false}
                                   referrerPolicy="no-referrer"
-                                  style={{
-                                    ...innerVideoStyle,
-                                    filter: liveVideoCssFilter,
-                                  }}
+                                  className={
+                                    innerCropStyle
+                                      ? undefined
+                                      : `relative h-full w-full ${
+                                          mainStageBoxLayout.fitMode === 'contain'
+                                            ? 'object-contain'
+                                            : 'object-cover'
+                                        }`
+                                  }
+                                  style={
+                                    innerCropStyle
+                                      ? innerCropStyle
+                                      : {
+                                          objectPosition: `${cropOffsetX * 100}% 50%`,
+                                        }
+                                  }
                                 />
                               ) : (
                                 <video
@@ -9518,117 +9862,31 @@ export function ClipEditorView({
                                       'o vídeo para reprodução'
                                     )
                                   }
-                                  style={{
-                                    ...innerVideoStyle,
-                                    filter: liveVideoCssFilter,
-                                  }}
+                                  className={
+                                    innerCropStyle
+                                      ? undefined
+                                      : `h-full w-full ${
+                                          mainStageBoxLayout.fitMode === 'contain'
+                                            ? 'object-contain'
+                                            : 'object-cover'
+                                        }`
+                                  }
+                                  style={
+                                    innerCropStyle
+                                      ? innerCropStyle
+                                      : {
+                                          objectPosition:
+                                            mainStageBoxLayout.fitMode === 'contain'
+                                              ? '50% 50%'
+                                              : `${cropOffsetX * 100}% 50%`,
+                                        }
+                                  }
                                 />
                               )}
                             </div>
                           </div>
                         );
                       })()
-                    ) : effectiveMainMedia.kind === 'image' ? (
-                      <div
-                        className="relative flex h-full w-full items-center justify-center overflow-hidden"
-                        style={composedLiveTransformStyle}
-                      >
-                        <img
-                          src={effectiveMainMedia.streamUrl}
-                          alt={effectiveMainMedia.originalFilename}
-                          draggable={false}
-                          referrerPolicy="no-referrer"
-                          style={{
-                            objectPosition: `${cropOffsetX * 100}% 50%`,
-                          }}
-                          className={`relative h-full w-full ${
-                            mainStageBoxLayout.fitMode === 'contain'
-                              ? 'object-contain'
-                              : 'object-cover'
-                          }`}
-                        />
-                      </div>
-                    ) : (
-                      <video
-                        ref={videoRef}
-                        playsInline
-                        preload="auto"
-                        muted={
-                          effectiveMainMedia.muted ||
-                          usingDubbedAudioTrack ||
-                          usingEnhancedAudioTrack ||
-                          sfxMixTrackActive
-                        }
-                        src={effectiveMainMedia.streamUrl}
-                        onLoadedMetadata={(event) => {
-                          event.currentTarget.volume = Math.max(
-                            0,
-                            Math.min(1, effectiveMainMedia.volume)
-                          );
-                          event.currentTarget.currentTime = Math.max(
-                            startTime,
-                            Math.min(endTime, currentTime || startTime)
-                          );
-                        }}
-                        onPlay={() => {
-                          setIsPlaying(true);
-                          if (
-                            usingDubbedAudioTrack &&
-                            dubAudioRef.current &&
-                            videoRef.current
-                          ) {
-                            dubAudioRef.current.currentTime = Math.max(
-                              0,
-                              videoRef.current.currentTime - startTime
-                            );
-                            void dubAudioRef.current.play().catch(() => undefined);
-                          }
-                          if (
-                            usingEnhancedAudioTrack &&
-                            enhancedAudioRef.current &&
-                            videoRef.current
-                          ) {
-                            enhancedAudioRef.current.currentTime = Math.max(
-                              0,
-                              videoRef.current.currentTime - startTime
-                            );
-                            void enhancedAudioRef.current.play().catch(() => undefined);
-                          }
-                          if (
-                            sfxMixTrackActive &&
-                            sfxMixAudioRef.current &&
-                            videoRef.current
-                          ) {
-                            sfxMixAudioRef.current.currentTime = Math.max(
-                              0,
-                              videoRef.current.currentTime - startTime
-                            );
-                            void sfxMixAudioRef.current.play().catch(() => undefined);
-                          }
-                        }}
-                        onPause={() => {
-                          setIsPlaying(false);
-                          dubAudioRef.current?.pause();
-                          enhancedAudioRef.current?.pause();
-                          sfxMixAudioRef.current?.pause();
-                        }}
-                        onTimeUpdate={handleTimeUpdate}
-                        onError={(e) =>
-                          handleVideoElementError(e, 'o vídeo para reprodução')
-                        }
-                        className={`h-full w-full ${
-                          mainStageBoxLayout.fitMode === 'contain'
-                            ? 'object-contain'
-                            : 'object-cover'
-                        }`}
-                        style={{
-                          objectPosition:
-                            mainStageBoxLayout.fitMode === 'contain'
-                              ? '50% 50%'
-                              : `${cropOffsetX * 100}% 50%`,
-                          ...composedLiveTransformStyle,
-                        }}
-                      />
                     )}
                     </div>
 
@@ -9688,10 +9946,39 @@ export function ClipEditorView({
                               key={handle.key}
                               onPointerDown={(e) => startMainCornerResize(handle.key, e)}
                               onClick={(e) => e.stopPropagation()}
-                              title="Arrastar para redimensionar"
+                              title="Arrastar para redimensionar (Shift = manter proporção)"
                               className={`absolute ${handle.pos} z-30 h-3 w-3 rounded-full border-2 border-white bg-[#18181B] shadow-md transition-transform hover:scale-125`}
                             />
                           ))}
+                          {mainStageBoxLayout.fitMode === 'cover' &&
+                            (
+                              [
+                                {
+                                  key: 'n' as const,
+                                  pos: `${mainStageBoxLayout.topPct < 2 ? 'top-1' : '-top-1.5'} left-1/2 -translate-x-1/2 h-2 w-5 cursor-ns-resize`,
+                                },
+                                {
+                                  key: 's' as const,
+                                  pos: `${mainStageBoxLayout.topPct + mainStageBoxLayout.heightPct > 98 ? 'bottom-1' : '-bottom-1.5'} left-1/2 -translate-x-1/2 h-2 w-5 cursor-ns-resize`,
+                                },
+                                {
+                                  key: 'w' as const,
+                                  pos: `${mainStageBoxLayout.leftPct < 2 ? 'left-1' : '-left-1.5'} top-1/2 -translate-y-1/2 h-5 w-2 cursor-ew-resize`,
+                                },
+                                {
+                                  key: 'e' as const,
+                                  pos: `${mainStageBoxLayout.leftPct + mainStageBoxLayout.widthPct > 98 ? 'right-1' : '-right-1.5'} top-1/2 -translate-y-1/2 h-5 w-2 cursor-ew-resize`,
+                                },
+                              ] as const
+                            ).map((edge) => (
+                              <div
+                                key={edge.key}
+                                onPointerDown={(e) => startMainEdgeResize(edge.key, e)}
+                                onClick={(e) => e.stopPropagation()}
+                                title="Arrastar borda para ajustar largura ou altura"
+                                className={`absolute ${edge.pos} z-30 rounded-full border border-white bg-[#18181B] shadow-md transition-transform hover:scale-110`}
+                              />
+                            ))}
                         </>
                       )
                     )}
@@ -9706,11 +9993,20 @@ export function ClipEditorView({
                         onPointerDown={(e) => e.stopPropagation()}
                         className="absolute bottom-3 left-1/2 z-30 flex max-w-[94%] -translate-x-1/2 items-center gap-1.5 rounded-lg border border-white/15 bg-[#18181D]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-md"
                       >
+                        {activeMainTimeSegment && (
+                          <span
+                            title={`Editando cena ${activeMainTimeSegment.startSec.toFixed(1)}s–${activeMainTimeSegment.endSec.toFixed(1)}s`}
+                            className="rounded bg-indigo-500/20 border border-indigo-500/40 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200 whitespace-nowrap"
+                          >
+                            {activeMainTimeSegment.startSec.toFixed(1)}s–
+                            {activeMainTimeSegment.endSec.toFixed(1)}s
+                          </span>
+                        )}
                         <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-200 whitespace-nowrap">
                           <span className="text-zinc-400">Escala</span>
                           <input
                             type="range"
-                            min={20}
+                            min={15}
                             max={100}
                             step={1}
                             value={Math.round(mainStageBoxLayout.scale * 100)}
@@ -9727,22 +10023,71 @@ export function ClipEditorView({
                                 aspectRatio,
                                 mediaWidth: effectiveMainMedia.width,
                                 mediaHeight: effectiveMainMedia.height,
-                                manualCrop,
+                                manualCrop: effectiveMainCrop,
                                 framingMode,
                                 fallbackFitMode: effectiveMainMedia.fitMode,
                               });
                               handleUpdateMainTransform({
                                 scale: nextScale,
+                                width: undefined,
+                                height: undefined,
                                 x: Number((nextBox.maxX / 2).toFixed(3)),
                                 y: Number((nextBox.maxY / 2).toFixed(3)),
                               });
                             }}
                             className="w-20 accent-white cursor-pointer"
                           />
-                          <span className="w-8 text-right font-mono text-[10px] text-zinc-100 tabular-nums">
-                            {Math.round(mainStageBoxLayout.scale * 100)}%
+                          <span className="text-right font-mono text-[10px] text-zinc-100 tabular-nums whitespace-nowrap">
+                            {Math.round(mainStageBoxLayout.widthNorm * 100)}×
+                            {Math.round(mainStageBoxLayout.heightNorm * 100)}%
                           </span>
                         </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isPlaying) togglePlay();
+                            if (activeMainTimeSegment) {
+                              setCropEditorTarget({
+                                kind: 'main_segment',
+                                id: activeMainTimeSegment.id,
+                              });
+                            } else {
+                              setCropEditorTarget({ kind: 'main' });
+                            }
+                          }}
+                          title={
+                            activeMainTimeSegment
+                              ? 'Recortar só a webcam neste trecho'
+                              : 'Recortar área do vídeo (Crop)'
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                            activeMainTimeSegment?.crop || (!activeMainTimeSegment && manualCrop)
+                              ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40'
+                              : 'text-zinc-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <Crop className="h-3 w-3" />
+                          Crop
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreferMainLayout(true);
+                            setSelectedMediaLayer(null);
+                            setInspectorTab('trim');
+                            setInspectorOpen(true);
+                            window.requestAnimationFrame(() => {
+                              document
+                                .getElementById('main-resize-card')
+                                ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                            });
+                          }}
+                          title="Abrir controles completos de tamanho e trechos por tempo"
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/20 cursor-pointer whitespace-nowrap"
+                        >
+                          <Clock className="h-3 w-3" />
+                          Cenas
+                        </button>
                         <div className="h-3.5 w-px bg-white/15" />
                         <button
                           type="button"
@@ -9763,7 +10108,7 @@ export function ClipEditorView({
                               aspectRatio,
                               mediaWidth: effectiveMainMedia.width,
                               mediaHeight: effectiveMainMedia.height,
-                              manualCrop,
+                              manualCrop: effectiveMainCrop,
                               framingMode,
                               fallbackFitMode: nextFit,
                             });
@@ -12980,7 +13325,10 @@ export function ClipEditorView({
                 )}
 
                 {/* Main-Only Resize Controls */}
-                <div className="rounded-xl border border-white/[0.08] bg-[#141418] p-3.5 space-y-3">
+                <div
+                  id="main-resize-card"
+                  className="rounded-xl border border-white/[0.08] bg-[#141418] p-3.5 space-y-3"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <Maximize2 className="h-3.5 w-3.5 text-zinc-300 shrink-0" />
@@ -12988,14 +13336,115 @@ export function ClipEditorView({
                         Redimensionar vídeo principal
                       </span>
                     </div>
-                    <span className="rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-200 tabular-nums">
-                      {Math.round(mainStageBoxLayout.scale * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {activeMainTimeSegment ? (
+                        <span className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-indigo-200">
+                          Trecho {activeMainTimeSegment.startSec.toFixed(1)}s–
+                          {activeMainTimeSegment.endSec.toFixed(1)}s
+                        </span>
+                      ) : hasMainTimeSegments ? (
+                        <span className="rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[9px] text-zinc-400">
+                          Padrão
+                        </span>
+                      ) : null}
+                      <span className="rounded bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-200 tabular-nums">
+                        {Math.round(mainStageBoxLayout.widthNorm * 100)}×
+                        {Math.round(mainStageBoxLayout.heightNorm * 100)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Quick Webcam Size & Position Presets */}
+                  <div className="grid grid-cols-4 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushEditorSnapshot();
+                        handleUpdateMainTransform({
+                          scale: 1,
+                          width: undefined,
+                          height: undefined,
+                          x: 0,
+                          y: 0,
+                          fitMode: 'cover',
+                        });
+                      }}
+                      className={`rounded-md border py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                        mainStageBoxLayout.widthNorm >= 0.99 &&
+                        mainStageBoxLayout.heightNorm >= 0.99
+                          ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
+                          : 'border-zinc-800 bg-[#09090B] text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      Tela Cheia
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushEditorSnapshot();
+                        handleUpdateMainTransform({
+                          scale: 0.48,
+                          width: 0.46,
+                          height: 0.42,
+                          x: 0.02,
+                          y: 0.28,
+                          fitMode: 'cover',
+                        });
+                      }}
+                      className="rounded-md border border-zinc-800 bg-[#09090B] py-1 text-[10px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white transition-colors cursor-pointer"
+                    >
+                      Esq. Menor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushEditorSnapshot();
+                        handleUpdateMainTransform({
+                          scale: 0.48,
+                          width: 0.46,
+                          height: 0.42,
+                          x: 0.52,
+                          y: 0.28,
+                          fitMode: 'cover',
+                        });
+                      }}
+                      className="rounded-md border border-zinc-800 bg-[#09090B] py-1 text-[10px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white transition-colors cursor-pointer"
+                    >
+                      Dir. Menor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushEditorSnapshot();
+                        const canvasRatio = getCanvasAspectNumeric(aspectRatio);
+                        const curW = Math.min(0.85, Math.max(0.2, mainStageBoxLayout.widthNorm));
+                        const sqH = Number(
+                          Math.max(0.15, Math.min(1, curW * canvasRatio)).toFixed(3)
+                        );
+                        const sqW =
+                          curW * canvasRatio > 1
+                            ? Number(Math.max(0.15, 1 / canvasRatio).toFixed(3))
+                            : Number(curW.toFixed(3));
+                        const clampedX = Math.min(mainStageBoxLayout.clampedX, Math.max(0, 1 - sqW));
+                        const clampedY = Math.min(mainStageBoxLayout.clampedY, Math.max(0, 1 - sqH));
+                        handleUpdateMainTransform({
+                          scale: Number(Math.max(sqW, sqH).toFixed(3)),
+                          width: sqW,
+                          height: sqH,
+                          x: Number(clampedX.toFixed(3)),
+                          y: Number(clampedY.toFixed(3)),
+                          fitMode: 'cover',
+                        });
+                      }}
+                      className="rounded-md border border-zinc-800 bg-[#09090B] py-1 text-[10px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white transition-colors cursor-pointer"
+                    >
+                      1:1 Quad.
+                    </button>
                   </div>
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                      <span>Tamanho na tela</span>
+                      <span>Tamanho proporcional (Escala)</span>
                       <button
                         type="button"
                         onClick={() => {
@@ -13011,7 +13460,7 @@ export function ClipEditorView({
                     </div>
                     <input
                       type="range"
-                      min={20}
+                      min={15}
                       max={100}
                       step={1}
                       value={Math.round(mainStageBoxLayout.scale * 100)}
@@ -13028,19 +13477,86 @@ export function ClipEditorView({
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
                           mediaHeight: effectiveMainMedia.height,
-                          manualCrop,
+                          manualCrop: effectiveMainCrop,
                           framingMode,
                           fallbackFitMode: effectiveMainMedia.fitMode,
                         });
                         handleUpdateMainTransform({
                           scale: nextScale,
-                          x: Number((nextBox.maxX / 2).toFixed(3)),
-                          y: Number((nextBox.maxY / 2).toFixed(3)),
+                          width: undefined,
+                          height: undefined,
+                          x: Number(
+                            Math.min(nextBox.maxX, mainStageBoxLayout.clampedX).toFixed(3)
+                          ),
+                          y: Number(
+                            Math.min(nextBox.maxY, mainStageBoxLayout.clampedY).toFixed(3)
+                          ),
                         });
                       }}
                       className="w-full accent-white cursor-pointer"
                     />
                   </div>
+
+                  {mainStageBoxLayout.fitMode === 'cover' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block space-y-1 text-[10px] text-zinc-400">
+                        <span className="flex justify-between">
+                          <span>Largura</span>
+                          <span className="font-mono text-zinc-200 tabular-nums">
+                            {Math.round(mainStageBoxLayout.widthNorm * 100)}%
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          min={15}
+                          max={100}
+                          step={1}
+                          value={Math.round(mainStageBoxLayout.widthNorm * 100)}
+                          onChange={(e) => {
+                            const nextW = Number(e.target.value) / 100;
+                            const curH = mainStageBoxLayout.heightNorm;
+                            handleUpdateMainTransform({
+                              scale: Number(Math.max(nextW, curH).toFixed(3)),
+                              width: Number(nextW.toFixed(3)),
+                              height: Number(curH.toFixed(3)),
+                              x: Number(
+                                Math.min(Math.max(0, 1 - nextW), mainStageBoxLayout.clampedX).toFixed(3)
+                              ),
+                            });
+                          }}
+                          className="w-full accent-white cursor-pointer"
+                        />
+                      </label>
+                      <label className="block space-y-1 text-[10px] text-zinc-400">
+                        <span className="flex justify-between">
+                          <span>Altura</span>
+                          <span className="font-mono text-zinc-200 tabular-nums">
+                            {Math.round(mainStageBoxLayout.heightNorm * 100)}%
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          min={15}
+                          max={100}
+                          step={1}
+                          value={Math.round(mainStageBoxLayout.heightNorm * 100)}
+                          onChange={(e) => {
+                            const nextH = Number(e.target.value) / 100;
+                            const curW = mainStageBoxLayout.widthNorm;
+                            handleUpdateMainTransform({
+                              scale: Number(Math.max(curW, nextH).toFixed(3)),
+                              width: Number(curW.toFixed(3)),
+                              height: Number(nextH.toFixed(3)),
+                              y: Number(
+                                Math.min(Math.max(0, 1 - nextH), mainStageBoxLayout.clampedY).toFixed(3)
+                              ),
+                            });
+                          }}
+                          className="w-full accent-white cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
@@ -13058,7 +13574,7 @@ export function ClipEditorView({
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
                           mediaHeight: effectiveMainMedia.height,
-                          manualCrop,
+                          manualCrop: effectiveMainCrop,
                           framingMode,
                           fallbackFitMode: 'cover',
                         });
@@ -13091,7 +13607,7 @@ export function ClipEditorView({
                           aspectRatio,
                           mediaWidth: effectiveMainMedia.width,
                           mediaHeight: effectiveMainMedia.height,
-                          manualCrop,
+                          manualCrop: effectiveMainCrop,
                           framingMode,
                           fallbackFitMode: 'contain',
                         });
@@ -13496,6 +14012,466 @@ export function ClipEditorView({
                     );
                   })()}
 
+                  {/* Time-Based Main Video Size Segments (Scenes) */}
+                  {(() => {
+                    const segs = mainTransform?.timeSegments ?? [];
+                    const effDur = Math.max(1, clipDuration);
+                    const playheadClamped = Math.max(0, Math.min(effDur, mainRelPlayheadSec));
+
+                    const updateTimeSegments = (nextRawSegs: typeof segs) => {
+                      const nextSegs = sanitizeMainTimeSegments(nextRawSegs, effDur);
+                      pushEditorSnapshot();
+                      const sanitized = sanitizeClientMainTransform({
+                        scale: mainTransform?.scale ?? 1,
+                        ...(mainTransform?.width !== undefined
+                          ? { width: mainTransform.width }
+                          : {}),
+                        ...(mainTransform?.height !== undefined
+                          ? { height: mainTransform.height }
+                          : {}),
+                        x: mainTransform?.x ?? 0,
+                        y: mainTransform?.y ?? 0,
+                        fitMode: mainTransform?.fitMode ?? 'cover',
+                        borderRadius: mainTransform?.borderRadius ?? 0,
+                        borderWidth: mainStageBoxLayout.borderWidth,
+                        borderColor: mainStageBoxLayout.borderColor,
+                        flipX: mainStageBoxLayout.flipX,
+                        flipY: mainStageBoxLayout.flipY,
+                        borderImageRelativePath: mainStageBoxLayout.borderImageRelativePath,
+                        borderImageFilename: mainStageBoxLayout.borderImageFilename,
+                        borderImageTransform: mainStageBoxLayout.borderImageTransform,
+                        timeSegments: nextSegs,
+                      });
+                      setMainTransform(sanitized);
+                      setPreviewMode('live');
+                      setCompareView('after');
+                    };
+
+                    const addMainSegmentFromPlayhead = () => {
+                      const start =
+                        playheadClamped < effDur - 0.3
+                          ? Number(playheadClamped.toFixed(1))
+                          : Number(Math.max(0, effDur - 2).toFixed(1));
+                      const end = Number(effDur.toFixed(1));
+                      const newSeg = {
+                        id: `mts-${Date.now()}-${segs.length + 1}`,
+                        startSec: start,
+                        endSec: Math.max(Number((start + 0.5).toFixed(1)), end),
+                        scale: 0.48,
+                        width: 0.46,
+                        height: 0.42,
+                        x: 0.02,
+                        y: 0.28,
+                        fitMode: 'cover' as const,
+                        borderRadius: mainStageBoxLayout.borderRadius,
+                      };
+                      updateTimeSegments([...segs, newSeg]);
+                      seekToAbsolute(startTime + start);
+                    };
+
+                    const syncFromPipWindows = () => {
+                      const pipWins = pipOverlay.visibilityWindows ?? [];
+                      if (!pipWins.length) return;
+                      const synced = pipWins.map((win, idx) => ({
+                        id: `mts-pip-${win.id || idx + 1}`,
+                        startSec: win.startSec,
+                        endSec: win.endSec,
+                        scale: 0.48,
+                        width: 0.46,
+                        height: 0.42,
+                        x: 0.02,
+                        y: 0.28,
+                        fitMode: 'cover' as const,
+                        borderRadius: mainStageBoxLayout.borderRadius,
+                      }));
+                      updateTimeSegments(synced);
+                      if (synced[0]) {
+                        seekToAbsolute(startTime + synced[0].startSec);
+                      }
+                      flashShortcutToast(
+                        'Webcam reduzida à esquerda sincronizada com os trechos do PiP'
+                      );
+                    };
+
+                    return (
+                      <div className="rounded-lg border border-white/[0.07] bg-[#09090B] p-2.5 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-100">
+                              <Clock className="h-3 w-3 text-indigo-400" />
+                              <span>Tamanho por Tempo (Cenas)</span>
+                            </div>
+                            <p className="text-[10px] leading-snug text-zinc-400">
+                              Mude o tamanho da webcam só em trechos específicos (ex.: tela cheia ao falar e menor à esquerda durante o PiP).
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-[#121216] px-2 py-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-mono text-[10px] text-zinc-300 tabular-nums">
+                              {playheadClamped.toFixed(1)}s
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9px] font-semibold truncate ${
+                                activeMainTimeSegment
+                                  ? 'bg-indigo-500/20 text-indigo-200'
+                                  : 'bg-zinc-800 text-zinc-300'
+                              }`}
+                            >
+                              {activeMainTimeSegment ? 'Editando Trecho' : 'Padrão'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={addMainSegmentFromPlayhead}
+                            className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Plus className="h-2.5 w-2.5" />
+                            <span>+ Trecho da agulha</span>
+                          </button>
+                        </div>
+
+                        {pipOverlay.enabled &&
+                          (pipOverlay.visibilityWindows?.length ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={syncFromPipWindows}
+                              className="w-full rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/20 transition-colors cursor-pointer"
+                            >
+                              Sincronizar trechos com &quot;Quando mostrar o PiP&quot;
+                            </button>
+                          )}
+
+                        {segs.length > 0 && (
+                          <div className="space-y-2">
+                            {segs.map((seg, idx) => {
+                              const isActiveHere = activeMainTimeSegment?.id === seg.id;
+                              const segW = Math.round((seg.width ?? seg.scale) * 100);
+                              const segH = Math.round((seg.height ?? seg.scale) * 100);
+                              return (
+                                <div
+                                  key={seg.id || `mts-${idx}`}
+                                  className={`rounded-md border p-2 space-y-2 ${
+                                    isActiveHere
+                                      ? 'border-indigo-500/60 bg-indigo-950/20'
+                                      : 'border-zinc-800 bg-[#121216]'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-[10px] font-semibold text-zinc-200">
+                                        Trecho #{idx + 1}
+                                      </span>
+                                      <span className="rounded bg-[#09090B] px-1 py-0.5 font-mono text-[9px] text-zinc-400">
+                                        {segW}×{segH}%
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          seekToAbsolute(
+                                            startTime +
+                                              Math.min(
+                                                effDur,
+                                                (seg.startSec + seg.endSec) / 2
+                                              )
+                                          )
+                                        }
+                                        title="Ir para este trecho para editar na prévia"
+                                        className="rounded border border-zinc-700 bg-[#09090B] px-1.5 py-0.5 text-[9px] font-medium text-zinc-200 hover:border-indigo-500/60 cursor-pointer"
+                                      >
+                                        Ir ({seg.startSec.toFixed(1)}s)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateTimeSegments(
+                                            segs.filter((_, sIdx) => sIdx !== idx)
+                                          )
+                                        }
+                                        title="Remover trecho"
+                                        className="rounded p-1 text-zinc-500 hover:bg-red-950/40 hover:text-red-300 cursor-pointer"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[9px] text-zinc-400">Início (s)</span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            updateTimeSegments(
+                                              segs.map((item, sIdx) =>
+                                                sIdx === idx
+                                                  ? {
+                                                      ...item,
+                                                      startSec: Math.min(
+                                                        playheadClamped,
+                                                        Math.max(0, item.endSec - 0.1)
+                                                      ),
+                                                    }
+                                                  : item
+                                              )
+                                            )
+                                          }
+                                          className="text-[9px] text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                                        >
+                                          Agulha
+                                        </button>
+                                      </div>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={Math.max(0.1, effDur - 0.1)}
+                                        step={0.1}
+                                        value={Number(seg.startSec.toFixed(2))}
+                                        onChange={(e) => {
+                                          const v = parseFloat(e.target.value);
+                                          if (!Number.isFinite(v)) return;
+                                          updateTimeSegments(
+                                            segs.map((item, sIdx) =>
+                                              sIdx === idx
+                                                ? {
+                                                    ...item,
+                                                    startSec: Math.min(
+                                                      Math.max(0, v),
+                                                      Math.max(0, item.endSec - 0.1)
+                                                    ),
+                                                  }
+                                                : item
+                                            )
+                                          );
+                                        }}
+                                        className="w-full rounded border border-zinc-700 bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                                      />
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[9px] text-zinc-400">Fim (s)</span>
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateTimeSegments(
+                                                segs.map((item, sIdx) =>
+                                                  sIdx === idx
+                                                    ? {
+                                                        ...item,
+                                                        endSec: Math.max(
+                                                          playheadClamped,
+                                                          item.startSec + 0.1
+                                                        ),
+                                                      }
+                                                    : item
+                                                )
+                                              )
+                                            }
+                                            className="text-[9px] text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                                          >
+                                            Agulha
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateTimeSegments(
+                                                segs.map((item, sIdx) =>
+                                                  sIdx === idx
+                                                    ? { ...item, endSec: effDur }
+                                                    : item
+                                                )
+                                              )
+                                            }
+                                            className="text-[9px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                                          >
+                                            Fim
+                                          </button>
+                                        </div>
+                                      </div>
+                                      <input
+                                        type="number"
+                                        min={0.1}
+                                        max={effDur}
+                                        step={0.1}
+                                        value={Number(seg.endSec.toFixed(2))}
+                                        onChange={(e) => {
+                                          const v = parseFloat(e.target.value);
+                                          if (!Number.isFinite(v)) return;
+                                          updateTimeSegments(
+                                            segs.map((item, sIdx) =>
+                                              sIdx === idx
+                                                ? {
+                                                    ...item,
+                                                    endSec: Math.max(
+                                                      Math.min(effDur, v),
+                                                      item.startSec + 0.1
+                                                    ),
+                                                  }
+                                                : item
+                                            )
+                                          );
+                                        }}
+                                        className="w-full rounded border border-zinc-700 bg-[#09090B] px-1.5 py-0.5 font-mono text-[10px] text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-3 gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        updateTimeSegments(
+                                          segs.map((item, sIdx) =>
+                                            sIdx === idx
+                                              ? {
+                                                  ...item,
+                                                  scale: 0.48,
+                                                  width: 0.46,
+                                                  height: 0.42,
+                                                  x: 0.02,
+                                                  y: 0.28,
+                                                  fitMode: 'cover',
+                                                }
+                                              : item
+                                          )
+                                        );
+                                        seekToAbsolute(startTime + seg.startSec);
+                                      }}
+                                      className="rounded border border-zinc-800 bg-[#09090B] py-0.5 text-[9px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white cursor-pointer"
+                                    >
+                                      Esq. Menor
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const cRatio = getCanvasAspectNumeric(aspectRatio);
+                                        const sqW = 0.46;
+                                        const sqH = Number(
+                                          Math.max(0.15, Math.min(1, sqW * cRatio)).toFixed(3)
+                                        );
+                                        updateTimeSegments(
+                                          segs.map((item, sIdx) =>
+                                            sIdx === idx
+                                              ? {
+                                                  ...item,
+                                                  scale: Number(Math.max(sqW, sqH).toFixed(3)),
+                                                  width: sqW,
+                                                  height: sqH,
+                                                  x: 0.02,
+                                                  y: Number(Math.max(0, (1 - sqH) / 2).toFixed(3)),
+                                                  fitMode: 'cover',
+                                                }
+                                              : item
+                                          )
+                                        );
+                                        seekToAbsolute(startTime + seg.startSec);
+                                      }}
+                                      className="rounded border border-zinc-800 bg-[#09090B] py-0.5 text-[9px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white cursor-pointer"
+                                    >
+                                      1:1 Esq.
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        updateTimeSegments(
+                                          segs.map((item, sIdx) =>
+                                            sIdx === idx
+                                              ? {
+                                                  ...item,
+                                                  scale: 1,
+                                                  width: undefined,
+                                                  height: undefined,
+                                                  x: 0,
+                                                  y: 0,
+                                                  fitMode: 'cover',
+                                                }
+                                              : item
+                                          )
+                                        );
+                                        seekToAbsolute(startTime + seg.startSec);
+                                      }}
+                                      className="rounded border border-zinc-800 bg-[#09090B] py-0.5 text-[9px] font-medium text-zinc-300 hover:border-indigo-500/60 hover:text-white cursor-pointer"
+                                    >
+                                      Tela Cheia
+                                    </button>
+                                  </div>
+
+                                  <div className="flex items-center gap-1 pt-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isPlaying) togglePlay();
+                                        const relCur = Math.max(
+                                          0,
+                                          currentTime - startTime
+                                        );
+                                        if (
+                                          relCur < seg.startSec ||
+                                          relCur > seg.endSec
+                                        ) {
+                                          seekToAbsolute(
+                                            startTime +
+                                              Math.min(
+                                                effDur,
+                                                Math.max(
+                                                  0,
+                                                  (seg.startSec + seg.endSec) / 2
+                                                )
+                                              )
+                                          );
+                                        }
+                                        setCropEditorTarget({
+                                          kind: 'main_segment',
+                                          id: seg.id,
+                                        });
+                                      }}
+                                      title="Recortar apenas a webcam neste trecho (não afeta o resto do vídeo)"
+                                      className={`flex flex-1 items-center justify-center gap-1 rounded border py-1 px-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                                        seg.crop
+                                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                                          : 'border-zinc-800 bg-[#09090B] text-zinc-300 hover:border-indigo-500/60 hover:text-white'
+                                      }`}
+                                    >
+                                      <Crop className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        {seg.crop
+                                          ? `Editar Crop (${Math.round(seg.crop.width * 100)}×${Math.round(seg.crop.height * 100)}%)`
+                                          : 'Recortar só webcam (Crop)'}
+                                      </span>
+                                    </button>
+                                    {seg.crop && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateTimeSegments(
+                                            segs.map((item, sIdx) =>
+                                              sIdx === idx
+                                                ? { ...item, crop: undefined }
+                                                : item
+                                            )
+                                          )
+                                        }
+                                        title="Remover recorte deste trecho"
+                                        className="rounded border border-zinc-800 bg-[#09090B] px-2 py-1 text-[10px] text-zinc-400 hover:text-white cursor-pointer"
+                                      >
+                                        Limpar
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                     <button
                       type="button"
@@ -13514,17 +14490,29 @@ export function ClipEditorView({
                       type="button"
                       onClick={() => {
                         pushEditorSnapshot();
-                        setMainTransform(null);
-                        if (mainSource && mainSource.fitMode !== 'cover') {
-                          setMainSource((prev) =>
-                            prev ? { ...prev, fitMode: 'cover' } : prev
-                          );
+                        if (activeMainTimeSegment) {
+                          handleUpdateMainTransform({
+                            scale: 1,
+                            width: undefined,
+                            height: undefined,
+                            x: 0,
+                            y: 0,
+                            fitMode: 'cover',
+                            borderRadius: 0,
+                          });
+                        } else {
+                          setMainTransform(null);
+                          if (mainSource && mainSource.fitMode !== 'cover') {
+                            setMainSource((prev) =>
+                              prev ? { ...prev, fitMode: 'cover' } : prev
+                            );
+                          }
                         }
                       }}
                       className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-[#09090B] py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-900 hover:text-white transition-colors cursor-pointer"
                     >
                       <RotateCcw className="h-3 w-3" />
-                      Restaurar 100%
+                      {activeMainTimeSegment ? 'Cheia neste trecho' : 'Restaurar 100%'}
                     </button>
                   </div>
                 </div>
@@ -18269,7 +19257,7 @@ export function ClipEditorView({
                             ? 'Smart Layout'
                             : framingMode === 'split_screen'
                               ? 'Tela Dividida'
-                              : manualCrop
+                              : effectiveMainCrop
                                 ? 'Crop Manual'
                                 : framingMode === 'manual'
                                   ? 'Posição Manual'
