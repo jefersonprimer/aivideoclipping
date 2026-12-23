@@ -647,19 +647,13 @@ export function getTimelineSequenceLayoutLabel(
 
 export function createDefaultMediaOverlayFromItem(
   item: MediaLibraryItem,
-  atSec: number,
+  _atSec: number,
   totalDuration: number,
   mode: TimelineMediaOverlayMode = 'overlay'
 ): TimelineMediaOverlayItem {
   const safeTotal = Math.max(1, totalDuration);
-  const defaultSpan =
-    item.kind === 'video' && item.durationSec
-      ? Math.min(Math.max(1.5, item.durationSec), 8)
-      : 4;
-  const startSec = Number(Math.max(0, Math.min(safeTotal - 0.5, atSec)).toFixed(2));
-  const endSec = Number(
-    Math.min(Math.max(safeTotal, startSec + 0.5), startSec + defaultSpan).toFixed(2)
-  );
+  const startSec = 0;
+  const endSec = Number(safeTotal.toFixed(2));
 
   return {
     id: makeLayerId('mov'),
@@ -668,7 +662,7 @@ export function createDefaultMediaOverlayFromItem(
     relativePath: item.relativePath,
     originalFilename: item.originalFilename,
     startSec,
-    endSec: Math.max(startSec + 0.5, endSec),
+    endSec: Math.max(0.5, endSec),
     mode,
     fitMode: 'cover',
     framingMode: 'center',

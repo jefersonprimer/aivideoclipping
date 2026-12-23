@@ -762,9 +762,9 @@ export function evaluatePipSwapFrame(params: {
     const cornerY = clamp(Number(pip.y ?? 0.08) * outH, 0, Math.max(0, outH - cornerH));
     const cornerRadius = Math.max(
       0,
-      Math.round((pip.borderRadius ?? 18) * scaleFactor)
+      Math.round((pip.borderRadius ?? 16) * scaleFactor)
     );
-    const cornerBorderW = Math.max(0, Math.round((pip.borderWidth ?? 2) * scaleFactor));
+    const cornerBorderW = Math.max(0, Math.round((pip.borderWidth ?? 0) * scaleFactor));
 
     type BoxTarget = {
       x: number;
@@ -1044,7 +1044,7 @@ export function evaluatePipSwapFrame(params: {
   const pad = isFloating ? Math.round(minSide * 0.022) : 0;
   const gap = isFloating ? Math.round(minSide * 0.018) : 0;
   const cardRadius = isFloating
-    ? Math.max(8, Math.round((pip.borderRadius ?? 18) * scaleFactor))
+    ? Math.max(8, Math.round((pip.borderRadius ?? 16) * scaleFactor))
     : 0;
 
   const isHorizontal = outW > outH;

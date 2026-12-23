@@ -6883,7 +6883,7 @@ export function ClipEditorView({
   const handleMoveSequenceToOverlay = (
     edge: 'before' | 'after',
     seqId: string,
-    atSec?: number
+    _atSec?: number
   ) => {
     const item = mediaSequence[edge].find((s) => s.id === seqId);
     if (!item) return;
@@ -6900,13 +6900,8 @@ export function ClipEditorView({
       1,
       remainingBeforeDur + clipDuration + remainingAfterDur
     );
-    const span = Math.max(0.4, Number(item.durationSec) || 3);
-    const startSec = Number(
-      Math.max(0, Math.min(Math.max(0, nextTotalDur - 0.4), atSec ?? 0)).toFixed(2)
-    );
-    const endSec = Number(
-      Math.max(startSec + 0.4, Math.min(nextTotalDur, startSec + span)).toFixed(2)
-    );
+    const startSec = 0;
+    const endSec = Number(nextTotalDur.toFixed(2));
 
     const ovItem: TimelineMediaOverlayItem = {
       id: makeEditorLayerId('mov'),

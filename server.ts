@@ -2653,7 +2653,7 @@ async function bootstrap() {
     const aspectRatio: AspectRatio =
       body.aspectRatio && allowedRatios.has(body.aspectRatio)
         ? body.aspectRatio
-        : state.settings.defaultAspectRatio ?? '9:16';
+        : '16:9';
 
     const allowedFraming = new Set<FramingMode>(['center', 'manual', 'split_screen', 'smart_layout']);
     const framingMode: FramingMode =
@@ -2683,6 +2683,13 @@ async function bootstrap() {
       ...(framingMode === 'smart_layout'
         ? { smartLayout: createDefaultSmartLayout(endTime - startTime) }
         : {}),
+      mainTransform: {
+        scale: 1,
+        x: 0,
+        y: 0,
+        fitMode: 'cover',
+        borderRadius: 16,
+      },
       subtitleStyle: {
         ...DEFAULT_SUBTITLE_STYLE,
         ...state.settings.defaultSubtitleStyle,

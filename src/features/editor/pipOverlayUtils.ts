@@ -66,10 +66,10 @@ export function createDefaultClientPipOverlay(
     hasAudio: overrides?.hasAudio,
     x: clamp(Number(overrides?.x ?? 0.62), 0, 0.92, 0.62),
     y: clamp(Number(overrides?.y ?? 0.08), 0, 0.92, 0.08),
-    width: clamp(Number(overrides?.width ?? 0.33), 0.12, 0.88, 0.33),
+    width: clamp(Number(overrides?.width ?? 0.5), 0.12, 0.88, 0.5),
     aspectRatio: overrides?.aspectRatio ?? 'original',
-    borderRadius: Math.round(clamp(Number(overrides?.borderRadius ?? 18), 0, 64, 18)),
-    borderWidth: Math.round(clamp(Number(overrides?.borderWidth ?? 2), 0, 24, 2)),
+    borderRadius: Math.round(clamp(Number(overrides?.borderRadius ?? 16), 0, 64, 16)),
+    borderWidth: Math.round(clamp(Number(overrides?.borderWidth ?? 0), 0, 24, 0)),
     borderColor: normalizePipHexColor(overrides?.borderColor, '#FFFFFF'),
     borderImageRelativePath: overrides?.borderImageRelativePath || undefined,
     borderImageFilename: overrides?.borderImageRelativePath
@@ -83,10 +83,10 @@ export function createDefaultClientPipOverlay(
     loopVideo: overrides?.loopVideo !== false,
     muted: overrides?.muted !== false,
     volume: clamp(Number(overrides?.volume ?? 0.8), 0, 1, 0.8),
-    animationEnabled: Boolean(overrides?.animationEnabled),
+    animationEnabled: overrides?.animationEnabled !== false,
     animationMode:
       overrides?.animationMode === 'swap_focus' ? 'swap_focus' : 'vertical_bounce',
-    cycleDurationSec: clamp(Number(overrides?.cycleDurationSec ?? 10), 2, 120, 10),
+    cycleDurationSec: clamp(Number(overrides?.cycleDurationSec ?? 60), 2, 120, 60),
     topY,
     bottomY,
     swapIntervalSec: clamp(Number(overrides?.swapIntervalSec ?? 5), 1, 60, 5),
@@ -199,7 +199,7 @@ export function computePipBoxLayout(params: {
       : rawSrcH;
   const pipRatio = Math.max(0.25, getPipAspectNumeric(pip.aspectRatio, srcW, srcH));
 
-  const widthNorm = clamp(pip.width, 0.12, 0.88, 0.33);
+  const widthNorm = clamp(pip.width, 0.12, 0.88, 0.5);
   const heightNorm = Math.min(0.98, Math.max(0.05, widthNorm * (canvasRatio / pipRatio)));
 
   const maxX = Math.max(0, 1 - widthNorm);

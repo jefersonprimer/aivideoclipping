@@ -333,7 +333,7 @@ export default function App() {
     try {
       await api.projects.uploadVideo(project.id, file, onProgress);
       const { clip } = await api.projects.createManualClip(project.id, {
-        aspectRatio: settings.defaultAspectRatio,
+        aspectRatio: '16:9',
         framingMode: 'center',
         title: cleanName,
       });
@@ -354,7 +354,7 @@ export default function App() {
     try {
       await api.projects.importUrl(project.id, url);
       const { clip } = await api.projects.createManualClip(project.id, {
-        aspectRatio: settings.defaultAspectRatio,
+        aspectRatio: '16:9',
         framingMode: 'center',
         title: projectTitle,
       });

@@ -1067,7 +1067,7 @@ export function ProjectWorkspace({
       const { clip } = await api.projects.createManualClip(projectId, {
         startTime: sourceStartTime,
         endTime: sourceEndTime,
-        aspectRatio: effectiveAspectRatio,
+        aspectRatio: '16:9',
         framingMode: 'center',
       });
       onProjectsChanged();
@@ -1096,7 +1096,7 @@ export function ProjectWorkspace({
       );
       setMedia(uploaded);
       const { clip } = await api.projects.createManualClip(projectId, {
-        aspectRatio: effectiveAspectRatio,
+        aspectRatio: '16:9',
         framingMode: 'center',
       });
       onProjectsChanged();
@@ -1121,7 +1121,7 @@ export function ProjectWorkspace({
       const { media: imported } = await api.projects.importUrl(projectId, url);
       setMedia(imported);
       const { clip } = await api.projects.createManualClip(projectId, {
-        aspectRatio: effectiveAspectRatio,
+        aspectRatio: '16:9',
         framingMode: 'center',
       });
       onProjectsChanged();
