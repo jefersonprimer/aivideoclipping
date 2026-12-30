@@ -7,6 +7,7 @@ import path from 'path';
 import { generateDemoPortugueseSpeechWav } from './server/ai.ts';
 import {
   createDemoVideoFromAudio,
+  diagnoseVideoPlayback,
   ExportCancelledError,
   extractFilmstrip,
   extractThumbnail,
@@ -321,18 +322,37 @@ function streamVideoWithRange(
       res.status(404).json({ error: 'Arquivo de vídeo indisponível.' });
       return;
     }
+    fs.accessSync(filePath, fs.constants.R_OK);
     const fileSize = stat.size;
     const ext = path.extname(filePath).toLowerCase();
-    const contentType =
+    let contentType =
       ext === '.wav'
         ? 'audio/wav'
         : ext === '.mp3'
           ? 'audio/mpeg'
           : ext === '.webm'
             ? 'video/webm'
-            : ext === '.mov'
-              ? 'video/quicktime'
-              : 'video/mp4';
+            : ext === '.mkv'
+              ? 'video/x-matroska'
+              : ext === '.mov'
+                ? 'video/quicktime'
+                : 'video/mp4';
+
+    if (contentType === 'video/mp4' && fileSize >= 4) {
+      let fd: number | undefined;
+      try {
+        fd = fs.openSync(filePath, 'r');
+        const magic = Buffer.alloc(4);
+        fs.readSync(fd, magic, 0, 4, 0);
+        if (magic[0] === 0x1a && magic[1] === 0x45 && magic[2] === 0xdf && magic[3] === 0xa3) {
+          contentType = 'video/x-matroska';
+        }
+      } catch {
+        // Keep extension-based MIME fallback
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    }
 
     if (downloadName) {
       const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -396,7 +416,7 @@ function streamVideoWithRange(
       const stream = fs.createReadStream(filePath, { start, end });
       attachStreamError(stream);
       res.on('close', () => {
-        if (!stream.destroyed) stream.destroy();
+        if (!res.writableEnded && !stream.destroyed) stream.destroy();
       });
       stream.pipe(res);
     } else {
@@ -413,7 +433,7 @@ function streamVideoWithRange(
       const stream = fs.createReadStream(filePath);
       attachStreamError(stream);
       res.on('close', () => {
-        if (!stream.destroyed) stream.destroy();
+        if (!res.writableEnded && !stream.destroyed) stream.destroy();
       });
       stream.pipe(res);
     }
@@ -1071,6 +1091,17 @@ async function bootstrap() {
     }
     const filePath = storage.getFilePath(media.relativePath);
     streamVideoWithRange(req, res, filePath, undefined, 'private, max-age=3600, no-transform');
+  });
+
+  app.get('/api/v1/media/:id/diagnostics', async (req, res) => {
+    const media = db.get().mediaFiles.find((m) => m.id === req.params.id);
+    if (!media) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    const filePath = storage.getFilePath(media.relativePath);
+    const diag = await diagnoseVideoPlayback(filePath, media.sizeBytes);
+    res.json(diag);
   });
 
   const filmstripTasks = new Map<string, Promise<string[]>>();

@@ -2217,6 +2217,113 @@ export function ClipEditorView({
     }
   };
 
+  const describeVideoPlaybackError = (
+    mediaErr?: MediaError | null,
+    playErr?: unknown
+  ): string => {
+    const parts: string[] = [];
+    if (mediaErr) {
+      if (mediaErr.code === 2) {
+        parts.push('erro de rede ao carregar o vídeo');
+      } else if (mediaErr.code === 3) {
+        parts.push('erro ao decodificar o vídeo (arquivo corrompido ou formato incompatível)');
+      } else if (mediaErr.code === 4) {
+        parts.push('formato/codec não suportado pelo navegador');
+      } else if (mediaErr.message) {
+        parts.push(mediaErr.message);
+      } else {
+        parts.push(`código ${mediaErr.code}`);
+      }
+    } else if (playErr instanceof DOMException) {
+      if (playErr.name === 'NotSupportedError') {
+        parts.push('formato/codec não suportado pelo navegador');
+      } else {
+        parts.push(`${playErr.name}${playErr.message ? `: ${playErr.message}` : ''}`);
+      }
+    } else if (playErr instanceof Error && playErr.message) {
+      parts.push(playErr.message);
+    }
+
+    if (
+      !effectiveMainMedia.isSwapped &&
+      media &&
+      (mediaErr?.code === 3 ||
+        mediaErr?.code === 4 ||
+        (playErr instanceof DOMException && playErr.name === 'NotSupportedError'))
+    ) {
+      const vc = media.videoCodec && media.videoCodec !== 'unknown' ? media.videoCodec : '';
+      const ac = media.audioCodec && media.audioCodec !== 'none' ? media.audioCodec : '';
+      const codecText = [vc ? `vídeo: ${vc}` : '', ac ? `áudio: ${ac}` : '']
+        .filter(Boolean)
+        .join(', ');
+      if (codecText) {
+        parts.push(codecText);
+      }
+    }
+
+    return parts.join(' — ');
+  };
+
+  const runPlaybackDiagnostics = (baseMsg: string) => {
+    const targetMediaId = !effectiveMainMedia.isSwapped ? media?.id : undefined;
+    const targetStreamUrl = effectiveMainMedia.streamUrl;
+    if (!targetMediaId || !targetStreamUrl) return;
+    void (async () => {
+      try {
+        const [probeRes, diagRes] = await Promise.all([
+          fetch(targetStreamUrl, { headers: { Range: 'bytes=0-1' } }).catch(() => null),
+          fetch(`/api/v1/media/${encodeURIComponent(targetMediaId)}/diagnostics`).catch(() => null),
+        ]);
+        const findings: string[] = [];
+        if (probeRes && probeRes.status !== 200 && probeRes.status !== 206) {
+          findings.push(`stream retornou HTTP ${probeRes.status}`);
+        } else if (probeRes) {
+          const ct = probeRes.headers.get('content-type') || '';
+          if (ct && !ct.startsWith('video/')) {
+            findings.push(`Content-Type inesperado: ${ct}`);
+          }
+        }
+        if (diagRes?.ok) {
+          const diag = (await diagRes.json()) as {
+            video?: { codec?: string; profile?: string; pixFmt?: string; width?: number; height?: number };
+            audio?: { codec?: string; channels?: number };
+            moovBeforeMdat?: boolean | null;
+            formatName?: string;
+            issues?: string[];
+          };
+          if (Array.isArray(diag.issues) && diag.issues.length > 0) {
+            findings.push(...diag.issues);
+          } else {
+            const tech: string[] = [];
+            if (diag.formatName) tech.push(`contêiner=${diag.formatName}`);
+            if (diag.video?.codec) {
+              tech.push(
+                `vídeo=${diag.video.codec}${diag.video.profile ? `/${diag.video.profile}` : ''}${diag.video.pixFmt ? `/${diag.video.pixFmt}` : ''}`
+              );
+            }
+            if (diag.audio?.codec) {
+              tech.push(
+                `áudio=${diag.audio.codec}${diag.audio.channels ? `/${diag.audio.channels}ch` : ''}`
+              );
+            }
+            if (diag.moovBeforeMdat === true) tech.push('faststart=sim');
+            if (diag.moovBeforeMdat === false) tech.push('faststart=não');
+            if (tech.length > 0) findings.push(tech.join(', '));
+          }
+        } else if (diagRes) {
+          findings.push(`diagnóstico retornou HTTP ${diagRes.status}`);
+        } else {
+          findings.push('diagnóstico sem resposta do servidor');
+        }
+        if (findings.length > 0) {
+          setError(`${baseMsg} | Diagnóstico: ${findings.join(' · ')}`);
+        }
+      } catch {
+        // Keep base error message
+      }
+    })();
+  };
+
   const handleVideoElementError = (
     event: React.SyntheticEvent<HTMLVideoElement>,
     contextLabel: string
@@ -2228,12 +2335,14 @@ export function ClipEditorView({
       setPreviewMode('rendered');
       return;
     }
-    const detail = mediaErr?.message || (mediaErr?.code ? `código ${mediaErr.code}` : '');
-    setError(
-      detail
-        ? `Erro ao carregar ${contextLabel} (${detail}).`
-        : `Erro ao carregar ${contextLabel}.`
-    );
+    const detail = describeVideoPlaybackError(mediaErr);
+    const msg = detail
+      ? `Erro ao carregar ${contextLabel} (${detail}).`
+      : `Erro ao carregar ${contextLabel}.`;
+    setError(msg);
+    if (mediaErr?.code === 2 || mediaErr?.code === 3 || mediaErr?.code === 4) {
+      runPlaybackDiagnostics(msg);
+    }
   };
 
   const seekToComposed = (nextComposedSec: number) => {
@@ -2433,13 +2542,30 @@ export function ClipEditorView({
             video.muted = true;
             void video.play().catch((retryErr) => {
               if (!(retryErr instanceof DOMException && retryErr.name === 'AbortError')) {
-                setError('Não foi possível iniciar a reprodução do vídeo.');
+                const detail = describeVideoPlaybackError(video.error, retryErr);
+                setError(
+                  detail
+                    ? `Não foi possível iniciar a reprodução do vídeo (${detail}).`
+                    : 'Não foi possível iniciar a reprodução do vídeo.'
+                );
               }
             });
             return;
           }
           if (!(err instanceof DOMException && err.name === 'AbortError')) {
-            setError('Não foi possível reproduzir o vídeo.');
+            const detail = describeVideoPlaybackError(video.error, err);
+            const msg = detail
+              ? `Não foi possível reproduzir o vídeo (${detail}).`
+              : 'Não foi possível reproduzir o vídeo.';
+            setError(msg);
+            if (
+              video.error?.code === 2 ||
+              video.error?.code === 3 ||
+              video.error?.code === 4 ||
+              (err instanceof DOMException && err.name === 'NotSupportedError')
+            ) {
+              runPlaybackDiagnostics(msg);
+            }
           }
         });
       }
@@ -9109,7 +9235,7 @@ export function ClipEditorView({
                   <video
                     ref={videoRef}
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     muted={effectiveMainMedia.muted || usingDubbedAudioTrack || usingEnhancedAudioTrack || sfxMixTrackActive}
                     src={effectiveMainMedia.streamUrl}
                     onLoadedMetadata={(event) => {
@@ -9152,7 +9278,7 @@ export function ClipEditorView({
                 <video
                   ref={videoRef}
                   playsInline
-                  preload="auto"
+                  preload="metadata"
                   src={`/api/v1/clips/${clip.id}/stream?t=${clip.renderedAt || ''}`}
                   onLoadedMetadata={(event) => {
                     const rel = Math.max(0, Math.min(clipDuration, currentTime - startTime));
@@ -9326,7 +9452,7 @@ export function ClipEditorView({
                               <video
                                 ref={videoRef}
                                 playsInline
-                                preload="auto"
+                                preload="metadata"
                                 muted={
                                   effectiveMainMedia.muted ||
                                   usingDubbedAudioTrack ||
@@ -9504,7 +9630,7 @@ export function ClipEditorView({
                                 <video
                                   ref={cellRef}
                                   playsInline
-                                  preload="auto"
+                                  preload="metadata"
                                   muted={
                                     isPrimary
                                       ? effectiveMainMedia.muted ||
@@ -9638,7 +9764,7 @@ export function ClipEditorView({
                           <video
                             ref={videoRef}
                             playsInline
-                            preload="auto"
+                            preload="metadata"
                             muted={
                               effectiveMainMedia.muted ||
                               usingDubbedAudioTrack ||
@@ -9691,7 +9817,7 @@ export function ClipEditorView({
                           <video
                             ref={bottomVideoRef}
                             playsInline
-                            preload="auto"
+                            preload="metadata"
                             muted
                             src={`${effectiveMainMedia.streamUrl}${effectiveMainMedia.streamUrl.includes('?') ? '&' : '?'}layer=bottom`}
                             onLoadedMetadata={(event) => {
@@ -9786,7 +9912,7 @@ export function ClipEditorView({
                                 <video
                                   ref={videoRef}
                                   playsInline
-                                  preload="auto"
+                                  preload="metadata"
                                   muted={
                                     effectiveMainMedia.muted ||
                                     usingDubbedAudioTrack ||
@@ -10442,7 +10568,7 @@ export function ClipEditorView({
                         <video
                           ref={beforeCompareVideoRef}
                           playsInline
-                          preload="auto"
+                          preload="metadata"
                           muted
                           src={`${effectiveMainMedia.streamUrl}${effectiveMainMedia.streamUrl.includes('?') ? '&' : '?'}layer=compare`}
                           onLoadedMetadata={(e) => {
@@ -10601,7 +10727,7 @@ export function ClipEditorView({
                               ref={sequenceVideoRef}
                               src={seqUrl}
                               playsInline
-                              preload="auto"
+                              preload="metadata"
                               loop
                               muted={seqItem.muted}
                               onLoadedMetadata={(ev) => {
@@ -10636,7 +10762,7 @@ export function ClipEditorView({
                           ref={sequenceVideoRef}
                           src={seqUrl}
                           playsInline
-                          preload="auto"
+                          preload="metadata"
                           loop
                           muted={seqItem.muted}
                           onLoadedMetadata={(ev) => {
@@ -10749,7 +10875,7 @@ export function ClipEditorView({
                                   }}
                                   src={assetUrl}
                                   playsInline
-                                  preload="auto"
+                                  preload="metadata"
                                   loop={ov.loopVideo}
                                   muted={ov.muted}
                                   style={fsCropStyle}
@@ -10773,7 +10899,7 @@ export function ClipEditorView({
                               }}
                               src={assetUrl}
                               playsInline
-                              preload="auto"
+                              preload="metadata"
                               loop={ov.loopVideo}
                               muted={ov.muted}
                               style={{ objectPosition: getTimelineLayerObjectPosition(ov) }}
@@ -11097,7 +11223,7 @@ export function ClipEditorView({
                                   }}
                                   src={assetUrl}
                                   playsInline
-                                  preload="auto"
+                                  preload="metadata"
                                   loop={ov.loopVideo}
                                   muted={ov.muted}
                                   style={ovInnerCropStyle}
@@ -11122,7 +11248,7 @@ export function ClipEditorView({
                               }}
                               src={assetUrl}
                               playsInline
-                              preload="auto"
+                              preload="metadata"
                               loop={ov.loopVideo}
                               muted={ov.muted}
                               style={{ objectPosition: getTimelineLayerObjectPosition(ov) }}
@@ -11548,7 +11674,7 @@ export function ClipEditorView({
                                   ref={pipVideoRef}
                                   src={pipStreamUrl}
                                   playsInline
-                                  preload="auto"
+                                  preload="metadata"
                                   loop={pipOverlay.loopVideo}
                                   muted={pipOverlay.muted}
                                   onLoadedMetadata={handlePipMeta}
@@ -11560,7 +11686,7 @@ export function ClipEditorView({
                                 ref={pipVideoRef}
                                 src={pipStreamUrl}
                                 playsInline
-                                preload="auto"
+                                preload="metadata"
                                 loop={pipOverlay.loopVideo}
                                 muted={pipOverlay.muted}
                                 onLoadedMetadata={handlePipMeta}

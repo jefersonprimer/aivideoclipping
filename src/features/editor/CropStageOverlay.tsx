@@ -428,7 +428,7 @@ export function CropStageOverlay({
               ref={videoRef}
               src={srcUrl}
               playsInline
-              preload="auto"
+              preload="metadata"
               muted
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;

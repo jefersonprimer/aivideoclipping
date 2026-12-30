@@ -305,24 +305,262 @@ export async function probeVideo(filePath: string): Promise<VideoProbeResult> {
   };
 }
 
+export interface VideoPlaybackDiagnostics {
+  exists: boolean;
+  sizeBytes: number;
+  expectedSizeBytes?: number;
+  magicFormat?: string;
+  formatName?: string;
+  moovBeforeMdat?: boolean | null;
+  video?: {
+    codec?: string;
+    profile?: string;
+    pixFmt?: string;
+    codecTag?: string;
+    level?: number;
+    width?: number;
+    height?: number;
+  };
+  audio?: {
+    codec?: string;
+    profile?: string;
+    channels?: number;
+    sampleRate?: string;
+  };
+  issues: string[];
+}
+
+export async function diagnoseVideoPlayback(
+  filePath: string,
+  expectedSizeBytes?: number
+): Promise<VideoPlaybackDiagnostics> {
+  const issues: string[] = [];
+  if (!fs.existsSync(filePath)) {
+    return {
+      exists: false,
+      sizeBytes: 0,
+      expectedSizeBytes,
+      issues: ['Arquivo de vídeo não encontrado no servidor.'],
+    };
+  }
+
+  const stat = await fs.promises.stat(filePath);
+  const sizeBytes = stat.size;
+  if (sizeBytes <= 0) {
+    return {
+      exists: true,
+      sizeBytes: 0,
+      expectedSizeBytes,
+      issues: ['O arquivo no servidor está vazio (0 bytes).'],
+    };
+  }
+
+  if (
+    typeof expectedSizeBytes === 'number' &&
+    expectedSizeBytes > 0 &&
+    Math.abs(sizeBytes - expectedSizeBytes) > 1024
+  ) {
+    issues.push(
+      `Tamanho no servidor (${(sizeBytes / 1024 / 1024).toFixed(1)} MB) difere do arquivo original (${(expectedSizeBytes / 1024 / 1024).toFixed(1)} MB) — upload possivelmente incompleto.`
+    );
+  }
+
+  let magicFormat: string | undefined;
+  let moovBeforeMdat: boolean | null = null;
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    const headerLen = Math.min(sizeBytes, 128 * 1024);
+    const buf = Buffer.alloc(headerLen);
+    const { bytesRead } = await fh.read(buf, 0, headerLen, 0);
+    if (bytesRead >= 4) {
+      if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+        magicFormat = 'matroska/webm';
+      } else if (bytesRead >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') {
+        magicFormat = `mp4:${buf.toString('ascii', 8, 12).trim()}`;
+      }
+    }
+
+    if (magicFormat?.startsWith('mp4:')) {
+      // Walk top-level MP4 boxes within the file (seeking across mdat up to 16 hops)
+      let offset = 0;
+      let moovPos = -1;
+      let mdatPos = -1;
+      const hdr = Buffer.alloc(16);
+      for (let hop = 0; hop < 24 && offset + 8 <= sizeBytes; hop++) {
+        const readRes = await fh.read(hdr, 0, Math.min(16, sizeBytes - offset), offset);
+        if (readRes.bytesRead < 8) break;
+        const size32 = hdr.readUInt32BE(0);
+        const type = hdr.toString('ascii', 4, 8);
+        let boxSize = size32;
+        if (size32 === 1) {
+          if (readRes.bytesRead < 16) break;
+          const big = hdr.readBigUInt64BE(8);
+          if (big > BigInt(Number.MAX_SAFE_INTEGER)) break;
+          boxSize = Number(big);
+        } else if (size32 === 0) {
+          boxSize = sizeBytes - offset;
+        }
+        if (type === 'moov' && moovPos < 0) moovPos = offset;
+        if (type === 'mdat' && mdatPos < 0) mdatPos = offset;
+        if (moovPos >= 0 && mdatPos >= 0) break;
+        if (boxSize < 8) break;
+        offset += boxSize;
+      }
+      if (moovPos >= 0 && (mdatPos < 0 || moovPos < mdatPos)) {
+        moovBeforeMdat = true;
+      } else if (mdatPos >= 0 && moovPos > mdatPos) {
+        moovBeforeMdat = false;
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+
+  let formatName: string | undefined;
+  let video: VideoPlaybackDiagnostics['video'];
+  let audio: VideoPlaybackDiagnostics['audio'];
+
+  try {
+    const { stdout } = await execFileAsync(FFPROBE_PATH, [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ]);
+    const data = JSON.parse(stdout) as {
+      format?: { format_name?: string };
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        profile?: string;
+        pix_fmt?: string;
+        codec_tag_string?: string;
+        level?: number;
+        width?: number;
+        height?: number;
+        channels?: number;
+        sample_rate?: string;
+      }>;
+    };
+    formatName = data.format?.format_name;
+    const vs = data.streams?.find((s) => s.codec_type === 'video');
+    const as = data.streams?.find((s) => s.codec_type === 'audio');
+    if (vs) {
+      video = {
+        codec: vs.codec_name,
+        profile: vs.profile,
+        pixFmt: vs.pix_fmt,
+        codecTag: vs.codec_tag_string,
+        level: vs.level,
+        width: vs.width,
+        height: vs.height,
+      };
+    }
+    if (as) {
+      audio = {
+        codec: as.codec_name,
+        profile: as.profile,
+        channels: as.channels,
+        sampleRate: as.sample_rate,
+      };
+    }
+  } catch {
+    issues.push('Não foi possível ler os metadados do arquivo com ffprobe.');
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.mp4' && formatName && !formatName.includes('mp4') && !formatName.includes('mov')) {
+    issues.push(`Contêiner real é "${formatName}", não MP4.`);
+  }
+  if (video?.pixFmt && video.pixFmt !== 'yuv420p' && video.pixFmt !== 'yuvj420p') {
+    issues.push(
+      `Formato de cor ${video.pixFmt}${video.profile ? ` (${video.profile})` : ''} não é suportado pela maioria dos navegadores (exige yuv420p 8-bit).`
+    );
+  }
+  if (
+    video?.profile &&
+    /high\s*10|4:2:2|4:4:4/i.test(video.profile) &&
+    !issues.some((i) => i.includes('Formato de cor'))
+  ) {
+    issues.push(`Perfil H.264 "${video.profile}" não é suportado pelo navegador.`);
+  }
+  if (audio?.codec && ['ac3', 'eac3', 'dts', 'truehd', 'mlp'].includes(audio.codec.toLowerCase())) {
+    issues.push(`Áudio "${audio.codec}" não é suportado nativamente pelo navegador.`);
+  }
+  if (audio?.channels && audio.channels > 2) {
+    issues.push(`Áudio multicanal (${audio.channels} canais) pode impedir a reprodução no navegador.`);
+  }
+  if (moovBeforeMdat === false) {
+    issues.push('Índice MP4 (moov) está no final do arquivo — pode causar falha/lentidão em arquivos grandes.');
+  }
+
+  return {
+    exists: true,
+    sizeBytes,
+    expectedSizeBytes,
+    magicFormat,
+    formatName,
+    moovBeforeMdat,
+    video,
+    audio,
+    issues,
+  };
+}
+
 export async function extractThumbnail(
   videoPath: string,
   outImagePath: string,
   timestampSec: number = 1
 ): Promise<void> {
   await fs.promises.mkdir(path.dirname(outImagePath), { recursive: true });
-  await execFileAsync(FFMPEG_PATH, [
-    '-y',
-    '-ss',
-    String(Math.max(0, timestampSec)),
-    '-i',
-    videoPath,
-    '-vframes',
-    '1',
-    '-q:v',
-    '2',
-    outImagePath,
-  ]);
+  await execFileAsync(
+    FFMPEG_PATH,
+    [
+      '-nostdin',
+      '-y',
+      '-threads',
+      '1',
+      '-ss',
+      String(Math.max(0, timestampSec)),
+      '-i',
+      videoPath,
+      '-an',
+      '-sn',
+      '-dn',
+      '-vframes',
+      '1',
+      '-q:v',
+      '2',
+      outImagePath,
+    ],
+    { maxBuffer: 1024 * 1024 * 4, timeout: 30_000 }
+  );
+}
+
+let activeFilmstripJobs = 0;
+const filmstripQueue: Array<() => void> = [];
+
+function runWithFilmstripSlot<T>(maxConcurrent: number, task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeFilmstripJobs += 1;
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeFilmstripJobs = Math.max(0, activeFilmstripJobs - 1);
+          const next = filmstripQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeFilmstripJobs < maxConcurrent) {
+      start();
+    } else {
+      filmstripQueue.push(start);
+    }
+  });
 }
 
 export async function extractFilmstrip(
@@ -356,35 +594,57 @@ export async function extractFilmstrip(
     return filenames;
   }
 
-  await Promise.all(
-    filenames.map(async (name, index) => {
-      const outPath = path.join(outDir, name);
-      if (fs.existsSync(outPath)) return;
-      const ratio = (index + 0.5) / safeCount;
-      const ts = Math.max(
-        safeStart,
-        Math.min(safeEnd - 0.08, safeStart + windowSpan * ratio)
+  let fileSize = 0;
+  try {
+    fileSize = (await fs.promises.stat(videoPath)).size;
+  } catch {
+    return [];
+  }
+  const maxConcurrent = fileSize >= 300 * 1024 * 1024 ? 1 : 2;
+  const effectiveIndices = filenames
+    .map((name, index) => ({ name, index }))
+    .filter(({ name }) => !fs.existsSync(path.join(outDir, name)));
+
+  await runWithFilmstripSlot(maxConcurrent, async () => {
+    for (let i = 0; i < effectiveIndices.length; i += maxConcurrent) {
+      const batch = effectiveIndices.slice(i, i + maxConcurrent);
+      await Promise.all(
+        batch.map(async ({ name, index }) => {
+          const outPath = path.join(outDir, name);
+          if (fs.existsSync(outPath)) return;
+          const ratio = (index + 0.5) / safeCount;
+          const ts = Math.max(
+            safeStart,
+            Math.min(safeEnd - 0.08, safeStart + windowSpan * ratio)
+          );
+          await execFileAsync(
+            FFMPEG_PATH,
+            [
+              '-nostdin',
+              '-y',
+              '-threads',
+              '1',
+              '-ss',
+              ts.toFixed(2),
+              '-i',
+              videoPath,
+              '-an',
+              '-sn',
+              '-dn',
+              '-vframes',
+              '1',
+              '-vf',
+              'scale=180:-2',
+              '-q:v',
+              '5',
+              outPath,
+            ],
+            { maxBuffer: 1024 * 1024 * 2, timeout: 20_000 }
+          ).catch(() => undefined);
+        })
       );
-      await execFileAsync(
-        FFMPEG_PATH,
-        [
-          '-y',
-          '-ss',
-          ts.toFixed(2),
-          '-i',
-          videoPath,
-          '-vframes',
-          '1',
-          '-vf',
-          'scale=180:-2',
-          '-q:v',
-          '5',
-          outPath,
-        ],
-        { maxBuffer: 1024 * 1024 * 4 }
-      ).catch(() => undefined);
-    })
-  );
+    }
+  });
 
   return filenames.filter((name) => fs.existsSync(path.join(outDir, name)));
 }
